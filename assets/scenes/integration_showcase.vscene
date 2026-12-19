@@ -1,0 +1,862 @@
+{
+  "entities": [
+    {
+      "components": {
+        "Environment": {
+          "drawSkybox": true,
+          "hdriPath": "assets/hdri/studio_small_08_1k.hdr",
+          "intensity": 0.8500000238418579,
+          "rotationYawDeg": 0.0,
+          "skyboxExposure": 0.550000011920929
+        },
+        "Tag": {
+          "active": true,
+          "name": "Environment",
+          "tag": "Default",
+          "uuid": "237ae51dfdf7cf58"
+        },
+        "Transform": {
+          "eulerDegrees": [
+            0.0,
+            -0.0,
+            0.0
+          ],
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rotation": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      },
+      "name": "Environment",
+      "parentUuid": "",
+      "uuid": "237ae51dfdf7cf58"
+    },
+    {
+      "components": {
+        "AudioListener": {
+          "isPrimary": true,
+          "masterGain": 1.0
+        },
+        "Camera": {
+          "clearColor": [
+            0.07999999821186066,
+            0.09000000357627869,
+            0.11999999731779099,
+            1.0
+          ],
+          "farPlane": 1000.0,
+          "fovDegrees": 52.0,
+          "isPrimary": true,
+          "nearPlane": 0.10000000149011612,
+          "orthoSize": 10.0,
+          "projectionType": 0
+        },
+        "Tag": {
+          "active": true,
+          "name": "MainCamera",
+          "tag": "Default",
+          "uuid": "87c8446a3bd6bd3c"
+        },
+        "Transform": {
+          "eulerDegrees": [
+            -14.036243438720703,
+            -0.0,
+            0.0
+          ],
+          "position": [
+            0.0,
+            2.799999952316284,
+            7.599999904632568
+          ],
+          "rotation": [
+            0.9925075769424438,
+            -0.12218326330184937,
+            -0.0,
+            -0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      },
+      "name": "MainCamera",
+      "parentUuid": "",
+      "uuid": "87c8446a3bd6bd3c"
+    },
+    {
+      "components": {
+        "Light": {
+          "castShadows": true,
+          "color": [
+            1.0,
+            0.9599999785423279,
+            0.8999999761581421
+          ],
+          "intensity": 3.200000047683716,
+          "range": 25.0,
+          "shadowBias": 0.001500000013038516,
+          "shadowNormalBias": 0.019999999552965164,
+          "spotInnerAngleDeg": 20.0,
+          "spotOuterAngleDeg": 35.0,
+          "type": 0
+        },
+        "Tag": {
+          "active": true,
+          "name": "SunLight",
+          "tag": "Default",
+          "uuid": "4d118cfd8b787f45"
+        },
+        "Transform": {
+          "eulerDegrees": [
+            -45.999996185302734,
+            38.00000762939453,
+            0.0
+          ],
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rotation": [
+            0.870354413986206,
+            -0.36944353580474854,
+            0.29968705773353577,
+            0.1272096037864685
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      },
+      "name": "SunLight",
+      "parentUuid": "",
+      "uuid": "4d118cfd8b787f45"
+    },
+    {
+      "components": {
+        "Light": {
+          "castShadows": false,
+          "color": [
+            1.0,
+            0.7200000286102295,
+            0.44999998807907104
+          ],
+          "intensity": 6.0,
+          "range": 14.0,
+          "shadowBias": 0.001500000013038516,
+          "shadowNormalBias": 0.019999999552965164,
+          "spotInnerAngleDeg": 20.0,
+          "spotOuterAngleDeg": 35.0,
+          "type": 1
+        },
+        "Tag": {
+          "active": true,
+          "name": "WarmPointLight",
+          "tag": "Default",
+          "uuid": "301e8b57d3b95498"
+        },
+        "Transform": {
+          "eulerDegrees": [
+            0.0,
+            -0.0,
+            0.0
+          ],
+          "position": [
+            -3.200000047683716,
+            2.799999952316284,
+            2.4000000953674316
+          ],
+          "rotation": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      },
+      "name": "WarmPointLight",
+      "parentUuid": "",
+      "uuid": "301e8b57d3b95498"
+    },
+    {
+      "components": {
+        "Collider": {
+          "boxHalfExtents": [
+            9.0,
+            0.10000000149011612,
+            9.0
+          ],
+          "capsuleHalfHeight": 0.5,
+          "capsuleRadius": 0.3499999940395355,
+          "centerOffset": [
+            0.0,
+            -0.10000000149011612,
+            0.0
+          ],
+          "isTrigger": false,
+          "shapeType": 0,
+          "sphereRadius": 0.5
+        },
+        "MeshRenderer": {
+          "castShadows": false,
+          "material": {
+            "alphaCutoff": 0.5,
+            "alphaMode": 0,
+            "baseColorFactor": [
+              0.3799999952316284,
+              0.4000000059604645,
+              0.4399999976158142,
+              1.0
+            ],
+            "baseColorTexture": "",
+            "doubleSided": false,
+            "emissiveFactor": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "emissiveTexture": "",
+            "metallicFactor": 0.05000000074505806,
+            "metallicRoughnessTexture": "",
+            "name": "DefaultMaterial",
+            "normalScale": 1.0,
+            "normalTexture": "",
+            "occlusionStrength": 1.0,
+            "occlusionTexture": "",
+            "roughnessFactor": 0.7200000286102295
+          },
+          "meshPath": "",
+          "primitive": 3,
+          "receiveShadows": true,
+          "submeshIndex": 0,
+          "visible": true
+        },
+        "RigidBody": {
+          "allowSleep": true,
+          "angularDamping": 0.05000000074505806,
+          "friction": 0.5,
+          "gravityFactor": 1.0,
+          "initialAngularVelocity": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "initialLinearVelocity": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "linearDamping": 0.05000000074505806,
+          "mass": 1.0,
+          "motionType": 0,
+          "restitution": 0.25,
+          "useGravity": true
+        },
+        "Tag": {
+          "active": true,
+          "name": "Ground",
+          "tag": "Default",
+          "uuid": "f0e8452a1dd82219"
+        },
+        "Transform": {
+          "eulerDegrees": [
+            0.0,
+            -0.0,
+            0.0
+          ],
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rotation": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.7999999523162842,
+            1.0,
+            1.7999999523162842
+          ]
+        }
+      },
+      "name": "Ground",
+      "parentUuid": "",
+      "uuid": "f0e8452a1dd82219"
+    },
+    {
+      "components": {
+        "MeshRenderer": {
+          "castShadows": true,
+          "material": {
+            "alphaCutoff": 0.5,
+            "alphaMode": 0,
+            "baseColorFactor": [
+              0.949999988079071,
+              0.75,
+              0.30000001192092896,
+              1.0
+            ],
+            "baseColorTexture": "",
+            "doubleSided": false,
+            "emissiveFactor": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "emissiveTexture": "",
+            "metallicFactor": 1.0,
+            "metallicRoughnessTexture": "",
+            "name": "DefaultMaterial",
+            "normalScale": 1.0,
+            "normalTexture": "",
+            "occlusionStrength": 1.0,
+            "occlusionTexture": "",
+            "roughnessFactor": 0.11999999731779099
+          },
+          "meshPath": "",
+          "primitive": 2,
+          "receiveShadows": true,
+          "submeshIndex": 0,
+          "visible": true
+        },
+        "Tag": {
+          "active": true,
+          "name": "PbrSphere_0",
+          "tag": "Default",
+          "uuid": "fc8f6354bc8ed959"
+        },
+        "Transform": {
+          "eulerDegrees": [
+            0.0,
+            -0.0,
+            0.0
+          ],
+          "position": [
+            -2.5999999046325684,
+            0.6499999761581421,
+            -1.600000023841858
+          ],
+          "rotation": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      },
+      "name": "PbrSphere_0",
+      "parentUuid": "",
+      "uuid": "fc8f6354bc8ed959"
+    },
+    {
+      "components": {
+        "MeshRenderer": {
+          "castShadows": true,
+          "material": {
+            "alphaCutoff": 0.5,
+            "alphaMode": 0,
+            "baseColorFactor": [
+              0.18000000715255737,
+              0.5600000023841858,
+              0.8999999761581421,
+              1.0
+            ],
+            "baseColorTexture": "",
+            "doubleSided": false,
+            "emissiveFactor": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "emissiveTexture": "",
+            "metallicFactor": 0.10000000149011612,
+            "metallicRoughnessTexture": "",
+            "name": "DefaultMaterial",
+            "normalScale": 1.0,
+            "normalTexture": "",
+            "occlusionStrength": 1.0,
+            "occlusionTexture": "",
+            "roughnessFactor": 0.35999998450279236
+          },
+          "meshPath": "",
+          "primitive": 2,
+          "receiveShadows": true,
+          "submeshIndex": 0,
+          "visible": true
+        },
+        "Tag": {
+          "active": true,
+          "name": "PbrSphere_1",
+          "tag": "Default",
+          "uuid": "a3479e4289e6f12d"
+        },
+        "Transform": {
+          "eulerDegrees": [
+            0.0,
+            -0.0,
+            0.0
+          ],
+          "position": [
+            -0.869999885559082,
+            0.6499999761581421,
+            -1.600000023841858
+          ],
+          "rotation": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      },
+      "name": "PbrSphere_1",
+      "parentUuid": "",
+      "uuid": "a3479e4289e6f12d"
+    },
+    {
+      "components": {
+        "MeshRenderer": {
+          "castShadows": true,
+          "material": {
+            "alphaCutoff": 0.5,
+            "alphaMode": 0,
+            "baseColorFactor": [
+              0.949999988079071,
+              0.75,
+              0.30000001192092896,
+              1.0
+            ],
+            "baseColorTexture": "",
+            "doubleSided": false,
+            "emissiveFactor": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "emissiveTexture": "",
+            "metallicFactor": 1.0,
+            "metallicRoughnessTexture": "",
+            "name": "DefaultMaterial",
+            "normalScale": 1.0,
+            "normalTexture": "",
+            "occlusionStrength": 1.0,
+            "occlusionTexture": "",
+            "roughnessFactor": 0.5999999642372131
+          },
+          "meshPath": "",
+          "primitive": 2,
+          "receiveShadows": true,
+          "submeshIndex": 0,
+          "visible": true
+        },
+        "Tag": {
+          "active": true,
+          "name": "PbrSphere_2",
+          "tag": "Default",
+          "uuid": "105bc2e2f5dd9e53"
+        },
+        "Transform": {
+          "eulerDegrees": [
+            0.0,
+            -0.0,
+            0.0
+          ],
+          "position": [
+            0.8600001335144043,
+            0.6499999761581421,
+            -1.600000023841858
+          ],
+          "rotation": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      },
+      "name": "PbrSphere_2",
+      "parentUuid": "",
+      "uuid": "105bc2e2f5dd9e53"
+    },
+    {
+      "components": {
+        "MeshRenderer": {
+          "castShadows": true,
+          "material": {
+            "alphaCutoff": 0.5,
+            "alphaMode": 0,
+            "baseColorFactor": [
+              0.18000000715255737,
+              0.5600000023841858,
+              0.8999999761581421,
+              1.0
+            ],
+            "baseColorTexture": "",
+            "doubleSided": false,
+            "emissiveFactor": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "emissiveTexture": "",
+            "metallicFactor": 0.10000000149011612,
+            "metallicRoughnessTexture": "",
+            "name": "DefaultMaterial",
+            "normalScale": 1.0,
+            "normalTexture": "",
+            "occlusionStrength": 1.0,
+            "occlusionTexture": "",
+            "roughnessFactor": 0.8399999737739563
+          },
+          "meshPath": "",
+          "primitive": 2,
+          "receiveShadows": true,
+          "submeshIndex": 0,
+          "visible": true
+        },
+        "Tag": {
+          "active": true,
+          "name": "PbrSphere_3",
+          "tag": "Default",
+          "uuid": "931c76df085096dc"
+        },
+        "Transform": {
+          "eulerDegrees": [
+            0.0,
+            -0.0,
+            0.0
+          ],
+          "position": [
+            2.5900001525878906,
+            0.6499999761581421,
+            -1.600000023841858
+          ],
+          "rotation": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      },
+      "name": "PbrSphere_3",
+      "parentUuid": "",
+      "uuid": "931c76df085096dc"
+    },
+    {
+      "components": {
+        "Collider": {
+          "boxHalfExtents": [
+            0.5,
+            0.5,
+            0.5
+          ],
+          "capsuleHalfHeight": 0.5,
+          "capsuleRadius": 0.3499999940395355,
+          "centerOffset": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "isTrigger": false,
+          "shapeType": 1,
+          "sphereRadius": 0.5
+        },
+        "MeshRenderer": {
+          "castShadows": true,
+          "material": {
+            "alphaCutoff": 0.5,
+            "alphaMode": 0,
+            "baseColorFactor": [
+              0.9200000166893005,
+              0.25999999046325684,
+              0.23999999463558197,
+              1.0
+            ],
+            "baseColorTexture": "",
+            "doubleSided": false,
+            "emissiveFactor": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "emissiveTexture": "",
+            "metallicFactor": 0.25,
+            "metallicRoughnessTexture": "",
+            "name": "DefaultMaterial",
+            "normalScale": 1.0,
+            "normalTexture": "",
+            "occlusionStrength": 1.0,
+            "occlusionTexture": "",
+            "roughnessFactor": 0.2800000011920929
+          },
+          "meshPath": "",
+          "primitive": 2,
+          "receiveShadows": true,
+          "submeshIndex": 0,
+          "visible": true
+        },
+        "RigidBody": {
+          "allowSleep": true,
+          "angularDamping": 0.05000000074505806,
+          "friction": 0.5,
+          "gravityFactor": 1.0,
+          "initialAngularVelocity": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "initialLinearVelocity": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "linearDamping": 0.05000000074505806,
+          "mass": 2.0,
+          "motionType": 1,
+          "restitution": 0.44999998807907104,
+          "useGravity": true
+        },
+        "Tag": {
+          "active": true,
+          "name": "FallingPhysicsBall",
+          "tag": "Default",
+          "uuid": "32c63d514d7ea37e"
+        },
+        "Transform": {
+          "eulerDegrees": [
+            0.0,
+            -0.0,
+            0.0
+          ],
+          "position": [
+            0.0,
+            3.799999952316284,
+            0.800000011920929
+          ],
+          "rotation": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      },
+      "name": "FallingPhysicsBall",
+      "parentUuid": "",
+      "uuid": "32c63d514d7ea37e"
+    },
+    {
+      "components": {
+        "Collider": {
+          "boxHalfExtents": [
+            1.5,
+            1.0,
+            1.5
+          ],
+          "capsuleHalfHeight": 0.5,
+          "capsuleRadius": 0.3499999940395355,
+          "centerOffset": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "isTrigger": true,
+          "shapeType": 0,
+          "sphereRadius": 0.5
+        },
+        "RigidBody": {
+          "allowSleep": true,
+          "angularDamping": 0.05000000074505806,
+          "friction": 0.5,
+          "gravityFactor": 1.0,
+          "initialAngularVelocity": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "initialLinearVelocity": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "linearDamping": 0.05000000074505806,
+          "mass": 1.0,
+          "motionType": 0,
+          "restitution": 0.25,
+          "useGravity": true
+        },
+        "Tag": {
+          "active": true,
+          "name": "GoalTrigger",
+          "tag": "Default",
+          "uuid": "4bc80f136f6f69ab"
+        },
+        "Transform": {
+          "eulerDegrees": [
+            0.0,
+            -0.0,
+            0.0
+          ],
+          "position": [
+            0.0,
+            1.0,
+            0.800000011920929
+          ],
+          "rotation": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      },
+      "name": "GoalTrigger",
+      "parentUuid": "",
+      "uuid": "4bc80f136f6f69ab"
+    },
+    {
+      "components": {
+        "AudioSource": {
+          "clipPath": "assets/audio/ambient_pad.wav",
+          "loop": true,
+          "maxDistance": 50.0,
+          "minDistance": 1.0,
+          "pitch": 1.0,
+          "playOnStart": true,
+          "spatial3D": true,
+          "volume": 0.4000000059604645
+        },
+        "Tag": {
+          "active": true,
+          "name": "AmbientAudioEmitter",
+          "tag": "Default",
+          "uuid": "aaa837794d23cec2"
+        },
+        "Transform": {
+          "eulerDegrees": [
+            0.0,
+            -0.0,
+            0.0
+          ],
+          "position": [
+            2.0,
+            1.2000000476837158,
+            0.5
+          ],
+          "rotation": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      },
+      "name": "AmbientAudioEmitter",
+      "parentUuid": "",
+      "uuid": "aaa837794d23cec2"
+    },
+    {
+      "components": {
+        "Script": {
+          "enabled": true,
+          "inlineSource": "",
+          "scriptPath": "assets/scripts/integration_suite.lua"
+        },
+        "Tag": {
+          "active": true,
+          "name": "IntegrationController",
+          "tag": "Default",
+          "uuid": "b77e02cf8584aec1"
+        },
+        "Transform": {
+          "eulerDegrees": [
+            0.0,
+            -0.0,
+            0.0
+          ],
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rotation": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      },
+      "name": "IntegrationController",
+      "parentUuid": "",
+      "uuid": "b77e02cf8584aec1"
+    }
+  ],
+  "format": "vipterra.scene",
+  "version": 1
+}

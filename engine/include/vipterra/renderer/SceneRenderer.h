@@ -1,0 +1,192 @@
+#pragma once
+/**
+ * @file SceneRenderer.h
+ * @brief VIPTERRA 生产级 3D 前向 PBR 渲染器
+ * @details
+ *  每帧完整执行 6 个标准渲染 Pass：
+ *   1. Shadow Pass        （2048² D32F 方向光软阴影贴图 + Texel Snapping）
+ *   2. Depth-Normal Pass  （视图空间法线 RGBA16F + 硬件深度 D32F）
+ *   3. SSAO + Blur Pass   （32 样本半球核 + 随机旋转噪声 + 法线双边滤波）
+ *   4. HDR PBR Pass       （Cook-Torrance GGX + IBL + 多光源 + Poisson PCF + 透明排序）
+ *   5. Skybox & DebugDraw （环境天空盒 + 网格/碰撞体/3D Gizmo 叠加）
+ *   6. Tone Mapping Pass  （ACES / Reinhard / Neutral + 曝光 + Gamma -> RGBA8 LDR）
+ */
+
+#include "vipterra/asset/AssetManager.h"
+#include "vipterra/ecs/World.h"
+#include "vipterra/renderer/DebugDraw.h"
+#include "vipterra/renderer/IblBaker.h"
+#include "vipterra/renderer/RenderSettings.h"
+#include "vipterra/rhi/VulkanContext.h"
+
+#include <nvrhi/nvrhi.h>
+#include <string>
+#include <unordered_map>
+
+namespace vipterra {
+
+class SceneRenderer {
+public:
+    SceneRenderer() = default;
+    ~SceneRenderer();
+
+    SceneRenderer(const SceneRenderer&) = delete;
+    SceneRenderer& operator=(const SceneRenderer&) = delete;
+
+    bool Initialize(VulkanContext* context, AssetManager* assets, std::uint32_t width, std::uint32_t height);
+    void Shutdown();
+
+    /// 动态调整视口分辨率（自动重建 HDR/LDR/深度/法线/SSAO 全部中间目标）
+    bool Resize(std::uint32_t width, std::uint32_t height);
+
+    /// 加载并烘焙指定 Poly Haven HDRI 环境贴图
+    bool LoadHdriEnvironment(const std::string& hdriPath);
+
+    /// 执行一帧完整场景渲染，结果写入内部 LDR 纹理 GetOutputTexture()
+    void RenderScene(
+        World& world,
+        const CameraViewOverride* cameraOverride = nullptr,
+        DebugDraw* debugDraw = nullptr
+    );
+
+    /// 获取最终色调映射后的 RGBA8 LDR 视口纹理（可直接供编辑器 ImGui::Image 显示或 Blit 到交换链）
+    nvrhi::TextureHandle GetOutputTexture() const noexcept { return m_ldrColorTex; }
+
+    /// 获取当前渲染的深度纹理（或 SSAO 纹理，便于调试检验）
+    nvrhi::TextureHandle GetSsaoTexture() const noexcept { return m_ssaoBlurTex; }
+
+    /// 将最终渲染结果复制（或全屏绘制）到交换链后备缓冲区
+    void CopyToBackBuffer(nvrhi::ITexture* backBuffer);
+
+    /// 将当前渲染输出回读并保存为 PNG
+    bool CaptureViewportToPng(const std::string& path);
+
+    /// 读取像素统计（用于单元测试自动化校验明暗分布与对比差异）
+    bool ReadbackOutputRGBA8(ImageDataRGBA8& outImage);
+
+    RenderSettings& GetSettings() noexcept { return m_settings; }
+    const RenderSettings& GetSettings() const noexcept { return m_settings; }
+    const RenderStats& GetStats() const noexcept { return m_stats; }
+    const std::string& GetActiveHdriPath() const noexcept { return m_ibl.sourceHdriPath; }
+
+    /// 生成 Vulkan 兼容的右手透视投影矩阵（depth [0,1] 且翻转 Y 以保持 CCW 正面）
+    static Mat4 BuildVulkanPerspective(float fovDegrees, float aspect, float nearPlane, float farPlane);
+    static Mat4 BuildVulkanOrtho(float left, float right, float bottom, float top, float nearPlane, float farPlane);
+
+private:
+    struct GpuMesh {
+        nvrhi::BufferHandle vertexBuffer;
+        nvrhi::BufferHandle indexBuffer;
+        std::uint32_t indexCount = 0;
+        AABB bounds;
+    };
+
+    bool CreateSamplersAndDefaults();
+    bool CreatePipelines();
+    bool CreateRenderTargets(std::uint32_t width, std::uint32_t height);
+    bool CreateShadowTarget(std::uint32_t resolution);
+    bool CreateSsaoKernelAndNoise();
+
+    const GpuMesh* GetOrUploadMesh(const std::string& key, PrimitiveMeshType primitive);
+    nvrhi::TextureHandle GetOrUploadTexture(const std::string& key, bool srgb, bool isNormalMap = false);
+
+    VulkanContext* m_context = nullptr;
+    nvrhi::IDevice* m_device = nullptr;
+    AssetManager* m_assets = nullptr;
+
+    RenderSettings m_settings;
+    RenderStats m_stats;
+    IblBaker m_iblBaker;
+    IblResources m_ibl;
+
+    std::uint32_t m_width = 1280;
+    std::uint32_t m_height = 720;
+    std::uint32_t m_shadowResolution = 2048;
+
+    // 采样器与默认 1x1 占位纹理
+    nvrhi::SamplerHandle m_linearClampSampler;
+    nvrhi::SamplerHandle m_linearRepeatSampler;
+    nvrhi::SamplerHandle m_shadowSampler;
+    nvrhi::TextureHandle m_whiteTex;
+    nvrhi::TextureHandle m_flatNormalTex;
+    nvrhi::TextureHandle m_blackTex;
+    nvrhi::TextureHandle m_ssaoNoiseTex;
+    Vec4 m_ssaoKernel[32]{};
+
+    // GPU 资源缓存
+    std::unordered_map<std::string, GpuMesh> m_meshCache;
+    std::unordered_map<std::string, nvrhi::TextureHandle> m_textureCache;
+
+    // 离屏渲染目标
+    nvrhi::TextureHandle m_shadowDepthTex;
+    nvrhi::FramebufferHandle m_shadowFb;
+
+    nvrhi::TextureHandle m_viewNormalTex;
+    nvrhi::TextureHandle m_mainDepthTex;
+    nvrhi::FramebufferHandle m_depthNormalFb;
+
+    nvrhi::TextureHandle m_ssaoRawTex;
+    nvrhi::TextureHandle m_ssaoBlurTex;
+    nvrhi::FramebufferHandle m_ssaoRawFb;
+    nvrhi::FramebufferHandle m_ssaoBlurFb;
+
+    nvrhi::TextureHandle m_hdrColorTex;
+    nvrhi::FramebufferHandle m_hdrFb;
+
+    nvrhi::TextureHandle m_ldrColorTex;
+    nvrhi::FramebufferHandle m_ldrFb;
+
+    // 顶点布局与管线状态对象
+    nvrhi::InputLayoutHandle m_meshInputLayout;
+    nvrhi::InputLayoutHandle m_debugInputLayout;
+
+    nvrhi::BindingLayoutHandle m_shadowLayout;
+    nvrhi::GraphicsPipelineHandle m_shadowPipeline;
+
+    nvrhi::BindingLayoutHandle m_depthNormalLayout;
+    nvrhi::GraphicsPipelineHandle m_depthNormalPipeline;
+
+    nvrhi::BindingLayoutHandle m_ssaoLayout;
+    nvrhi::GraphicsPipelineHandle m_ssaoPipeline;
+
+    nvrhi::BindingLayoutHandle m_ssaoBlurLayout;
+    nvrhi::GraphicsPipelineHandle m_ssaoBlurPipeline;
+
+    nvrhi::BindingLayoutHandle m_pbrSceneLayout;
+    nvrhi::BindingLayoutHandle m_pbrObjectLayout;
+    nvrhi::GraphicsPipelineHandle m_pbrOpaquePipeline;
+    nvrhi::GraphicsPipelineHandle m_pbrBlendPipeline;
+    nvrhi::GraphicsPipelineHandle m_pbrDoubleSidedPipeline;
+
+    nvrhi::BindingLayoutHandle m_skyboxLayout;
+    nvrhi::GraphicsPipelineHandle m_skyboxPipeline;
+    GpuMesh m_skyboxCube;
+
+    nvrhi::BindingLayoutHandle m_tonemapLayout;
+    nvrhi::GraphicsPipelineHandle m_tonemapPipeline;
+    nvrhi::GraphicsPipelineHandle m_blitPipeline;
+    nvrhi::Format m_blitCachedFormat = nvrhi::Format::UNKNOWN;
+    nvrhi::ShaderHandle m_fullscreenVS;
+    nvrhi::ShaderHandle m_tonemapPS;
+
+    nvrhi::BindingLayoutHandle m_debugLayout;
+    nvrhi::GraphicsPipelineHandle m_debugDepthPipeline;
+    nvrhi::GraphicsPipelineHandle m_debugOverlayPipeline;
+
+    // 常量缓冲区（持久化 volatile UBO，避免单帧反复创建缓冲）
+    nvrhi::BufferHandle m_shadowUbo;
+    nvrhi::BufferHandle m_depthNormalUbo;
+    nvrhi::BufferHandle m_objectUbo;
+    nvrhi::BufferHandle m_sceneUbo;
+    nvrhi::BufferHandle m_ssaoUbo;
+    nvrhi::BufferHandle m_blurUbo;
+    nvrhi::BufferHandle m_skyboxUbo;
+    nvrhi::BufferHandle m_tonemapUbo;
+    nvrhi::BufferHandle m_debugUbo;
+    nvrhi::BufferHandle m_debugVertexBuffer;
+    std::size_t m_debugVertexCapacity = 0;
+
+    bool m_initialized = false;
+};
+
+} // namespace vipterra

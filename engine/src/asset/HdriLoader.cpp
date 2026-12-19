@@ -1,0 +1,101 @@
+/**
+ * @file HdriLoader.cpp
+ * @brief HDRI 环境贴图与常规图像读写实现
+ */
+
+#include "vipterra/asset/HdriLoader.h"
+#include "vipterra/core/FileSystem.h"
+#include "vipterra/core/Log.h"
+
+#include <stb_image.h>
+#include <stb_image_write.h>
+
+#include <cstring>
+
+namespace vipterra {
+
+bool ImageIO::LoadHdriRGBA32F(const std::string& path, ImageDataRGBA32F& outImage, bool flipY) {
+    const std::string resolved = FileSystem::ResolveAssetPath(path);
+    std::vector<std::uint8_t> bytes;
+    if (!FileSystem::ReadBinaryFile(resolved, bytes) || bytes.empty()) {
+        VIPTERRA_LOG_ERROR("ImageIO", "读取 HDRI 文件失败: ", resolved);
+        return false;
+    }
+
+    stbi_set_flip_vertically_on_load(flipY ? 1 : 0);
+    int w = 0, h = 0, comp = 0;
+    float* raw = stbi_loadf_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &comp, 4);
+    if (!raw || w <= 0 || h <= 0) {
+        VIPTERRA_LOG_ERROR("ImageIO", "解码 HDRI 失败: ", resolved, " -> ", stbi_failure_reason() ? stbi_failure_reason() : "unknown");
+        return false;
+    }
+
+    outImage.width = w;
+    outImage.height = h;
+    outImage.pixels.resize(static_cast<std::size_t>(w) * h * 4);
+    std::memcpy(outImage.pixels.data(), raw, outImage.pixels.size() * sizeof(float));
+    stbi_image_free(raw);
+    return true;
+}
+
+bool ImageIO::LoadImageRGBA8(const std::string& path, ImageDataRGBA8& outImage, bool srgb, bool flipY) {
+    const std::string resolved = FileSystem::ResolveAssetPath(path);
+    std::vector<std::uint8_t> bytes;
+    if (!FileSystem::ReadBinaryFile(resolved, bytes) || bytes.empty()) {
+        VIPTERRA_LOG_ERROR("ImageIO", "读取图像文件失败: ", resolved);
+        return false;
+    }
+
+    stbi_set_flip_vertically_on_load(flipY ? 1 : 0);
+    int w = 0, h = 0, comp = 0;
+    stbi_uc* raw = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &comp, 4);
+    if (!raw || w <= 0 || h <= 0) {
+        VIPTERRA_LOG_ERROR("ImageIO", "解码图像失败: ", resolved);
+        return false;
+    }
+
+    outImage.width = w;
+    outImage.height = h;
+    outImage.srgb = srgb;
+    outImage.pixels.assign(raw, raw + static_cast<std::size_t>(w) * h * 4);
+    stbi_image_free(raw);
+    return true;
+}
+
+bool ImageIO::LoadImageRGBA8FromMemory(const std::uint8_t* data, std::size_t sizeBytes, ImageDataRGBA8& outImage, bool srgb) {
+    if (!data || sizeBytes == 0) return false;
+    stbi_set_flip_vertically_on_load(0);
+    int w = 0, h = 0, comp = 0;
+    stbi_uc* raw = stbi_load_from_memory(data, static_cast<int>(sizeBytes), &w, &h, &comp, 4);
+    if (!raw || w <= 0 || h <= 0) return false;
+
+    outImage.width = w;
+    outImage.height = h;
+    outImage.srgb = srgb;
+    outImage.pixels.assign(raw, raw + static_cast<std::size_t>(w) * h * 4);
+    stbi_image_free(raw);
+    return true;
+}
+
+bool ImageIO::SavePngRGBA8(const std::string& path, int width, int height, const std::uint8_t* rgbaPixels) {
+    if (!rgbaPixels || width <= 0 || height <= 0) return false;
+    const fs::path p = fs::u8path(path);
+    if (p.has_parent_path()) {
+        std::error_code ec;
+        fs::create_directories(p.parent_path(), ec);
+    }
+
+    std::vector<std::uint8_t> encoded;
+    auto writeFunc = [](void* context, void* data, int size) {
+        auto* buf = static_cast<std::vector<std::uint8_t>*>(context);
+        const auto* ptr = static_cast<const std::uint8_t*>(data);
+        buf->insert(buf->end(), ptr, ptr + size);
+    };
+
+    if (!stbi_write_png_to_func(writeFunc, &encoded, width, height, 4, rgbaPixels, width * 4)) {
+        return false;
+    }
+    return FileSystem::WriteBinaryFile(path, encoded.data(), encoded.size());
+}
+
+} // namespace vipterra

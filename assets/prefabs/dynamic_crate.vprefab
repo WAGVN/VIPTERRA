@@ -1,0 +1,115 @@
+{
+  "entities": [
+    {
+      "components": {
+        "Collider": {
+          "boxHalfExtents": [
+            0.5,
+            0.5,
+            0.5
+          ],
+          "capsuleHalfHeight": 0.5,
+          "capsuleRadius": 0.3499999940395355,
+          "centerOffset": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "isTrigger": false,
+          "shapeType": 0,
+          "sphereRadius": 0.5
+        },
+        "MeshRenderer": {
+          "castShadows": true,
+          "material": {
+            "alphaCutoff": 0.5,
+            "alphaMode": 0,
+            "baseColorFactor": [
+              0.8600000143051147,
+              0.5600000023841858,
+              0.2199999988079071,
+              1.0
+            ],
+            "baseColorTexture": "",
+            "doubleSided": false,
+            "emissiveFactor": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "emissiveTexture": "",
+            "metallicFactor": 0.6499999761581421,
+            "metallicRoughnessTexture": "",
+            "name": "DefaultMaterial",
+            "normalScale": 1.0,
+            "normalTexture": "",
+            "occlusionStrength": 1.0,
+            "occlusionTexture": "",
+            "roughnessFactor": 0.3199999928474426
+          },
+          "meshPath": "",
+          "primitive": 1,
+          "receiveShadows": true,
+          "submeshIndex": 0,
+          "visible": true
+        },
+        "RigidBody": {
+          "allowSleep": true,
+          "angularDamping": 0.05000000074505806,
+          "friction": 0.5,
+          "gravityFactor": 1.0,
+          "initialAngularVelocity": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "initialLinearVelocity": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "linearDamping": 0.05000000074505806,
+          "mass": 2.0,
+          "motionType": 1,
+          "restitution": 0.3499999940395355,
+          "useGravity": true
+        },
+        "Tag": {
+          "active": true,
+          "name": "DynamicCrate",
+          "tag": "Default",
+          "uuid": "163042d02ca86bc6"
+        },
+        "Transform": {
+          "eulerDegrees": [
+            0.0,
+            -0.0,
+            0.0
+          ],
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rotation": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        }
+      },
+      "name": "DynamicCrate",
+      "parentUuid": "",
+      "uuid": "163042d02ca86bc6"
+    }
+  ],
+  "format": "vipterra.prefab",
+  "rootUuid": "163042d02ca86bc6",
+  "version": 1
+}

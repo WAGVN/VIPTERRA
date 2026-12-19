@@ -1,0 +1,61 @@
+# ==============================================================================
+# VIPTERRA 3D 游戏引擎 Git 忽略规则
+# ==============================================================================
+
+# 构建输出目录
+/build/
+/build-*/
+/out/
+/export_test/
+/dist/
+/install/
+
+# CMake / FetchContent 临时文件
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+_deps/
+*.cmake.user
+
+# IDE 与编辑器配置
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln.docstates
+*.opensdf
+*.sdf
+*.VC.db
+*.VC.VC.opendb
+*.swp
+*~
+
+# 编译产物与调试符号
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+
+# 着色器运行时 SPIR-V 缓存
+/assets/shaders/cache/
+*.spv
+
+# 测试临时渲染截帧与导出目录
+/test_output/
+/screenshots_tmp/
+*.tmp
+
+# 操作系统元数据
+.DS_Store
+Thumbs.db
+desktop.ini

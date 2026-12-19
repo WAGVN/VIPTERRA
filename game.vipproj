@@ -1,0 +1,17 @@
+{
+  "defaultHdri": "assets/hdri/studio_small_08_1k.hdr",
+  "entryScene": "assets/scenes/integration_showcase.vscene",
+  "format": "vipterra.project",
+  "name": "VIPTERRA Showcase",
+  "render": {
+    "enableIBL": true,
+    "enableSSAO": true,
+    "enableShadows": true,
+    "exposure": 0.949999988079071,
+    "tonemapMode": 0
+  },
+  "version": "1.0.0",
+  "vsync": true,
+  "windowHeight": 720,
+  "windowWidth": 1280
+}

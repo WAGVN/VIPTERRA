@@ -1,0 +1,122 @@
+#pragma once
+/**
+ * @file EngineApp.h
+ * @brief VIPTERRA 核心运行时宿主（支持纯发布无编辑器运行与嵌入编辑器运行）
+ * @details 通过 IEngineOverlay 钩子彻底解耦运行时与编辑器：发布构建不链接任何编辑器/ImGui 代码
+ */
+
+#include "vipterra/asset/AssetManager.h"
+#include "vipterra/audio/AudioEngine.h"
+#include "vipterra/core/Clock.h"
+#include "vipterra/core/EventBus.h"
+#include "vipterra/ecs/World.h"
+#include "vipterra/physics/PhysicsWorld.h"
+#include "vipterra/platform/Window.h"
+#include "vipterra/renderer/DebugDraw.h"
+#include "vipterra/renderer/SceneRenderer.h"
+#include "vipterra/rhi/VulkanContext.h"
+#include "vipterra/runtime/ProjectConfig.h"
+#include "vipterra/script/ScriptEngine.h"
+
+#include <string>
+
+namespace vipterra {
+
+class EngineApp;
+
+/// 编辑器覆盖层抽象接口（由 vipterra_editor_lib 实现，核心库绝不包含 ImGui）
+class IEngineOverlay {
+public:
+    virtual ~IEngineOverlay() = default;
+    virtual bool OnAttach(EngineApp& app) = 0;
+    virtual void OnDetach() = 0;
+    virtual void OnUpdate(float deltaTime) = 0;
+    virtual void OnBeforeSceneRender(CameraViewOverride& outCameraOverride, DebugDraw& outDebugDraw) = 0;
+    virtual void OnRenderUI(nvrhi::ITexture* backBuffer) = 0;
+    virtual bool ShouldSimulateGame() const = 0;
+    virtual bool ShouldRenderDirectlyToBackBuffer() const { return false; }
+};
+
+struct EngineConfig {
+    ProjectConfig project;
+    std::string projectPath;
+    std::string sceneOverride;
+    bool headless = false;
+    bool enableValidation = true;
+    bool enableAudioNullFallback = false;
+    bool startPlaying = true;
+    int maxFrames = -1; // >0 时运行指定帧数后自动退出（用于自动化冒烟测试）
+};
+
+class EngineApp {
+public:
+    EngineApp() = default;
+    ~EngineApp();
+
+    EngineApp(const EngineApp&) = delete;
+    EngineApp& operator=(const EngineApp&) = delete;
+
+    bool Initialize(const EngineConfig& config);
+    void Shutdown();
+
+    /// 注册可选的编辑器覆盖层（发布态不调用）
+    void SetOverlay(IEngineOverlay* overlay);
+
+    /// 运行完整主循环
+    int Run();
+
+    /// 手动推进一帧（用于确定性测试、AI sim.step 与编辑器单步调试）
+    bool TickFrame(float fixedDtOverride = -1.0f);
+
+    /// 控制仿真状态
+    void SetSimulationRunning(bool running);
+    bool IsSimulationRunning() const noexcept { return m_simulationRunning; }
+
+    /// 导出当前场景并重置物理/脚本（进入 Play 前后使用）
+    void CapturePlayModeSnapshot();
+    void RestorePlayModeSnapshot();
+
+    // ---------------- 子系统访问器 ----------------
+    World& GetWorld() noexcept { return m_world; }
+    const World& GetWorld() const noexcept { return m_world; }
+    AssetManager& GetAssets() noexcept { return m_assets; }
+    Window& GetWindow() noexcept { return m_window; }
+    VulkanContext& GetVulkan() noexcept { return m_vulkan; }
+    SceneRenderer& GetRenderer() noexcept { return m_renderer; }
+    PhysicsWorld& GetPhysics() noexcept { return m_physics; }
+    AudioEngine& GetAudio() noexcept { return m_audio; }
+    ScriptEngine& GetScripts() noexcept { return m_scripts; }
+    Clock& GetClock() noexcept { return m_clock; }
+    EventBus& GetEventBus() noexcept { return m_eventBus; }
+    const EngineConfig& GetConfig() const noexcept { return m_config; }
+
+    bool IsInitialized() const noexcept { return m_initialized; }
+    void RequestQuit() noexcept { m_quitRequested = true; }
+    std::string GetActiveScenePath() const noexcept { return m_activeScenePath; }
+    void SetActiveScenePath(const std::string& p) { m_activeScenePath = p; }
+
+private:
+    EngineConfig m_config;
+    std::string m_activeScenePath;
+
+    EventBus m_eventBus;
+    Clock m_clock;
+    World m_world;
+    AssetManager m_assets;
+    Window m_window;
+    VulkanContext m_vulkan;
+    SceneRenderer m_renderer;
+    PhysicsWorld m_physics;
+    AudioEngine m_audio;
+    ScriptEngine m_scripts;
+
+    IEngineOverlay* m_overlay = nullptr;
+    std::string m_playSnapshotJson;
+
+    bool m_initialized = false;
+    bool m_simulationRunning = true;
+    bool m_quitRequested = false;
+    int m_executedFrames = 0;
+};
+
+} // namespace vipterra
