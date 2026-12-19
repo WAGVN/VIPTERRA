@@ -10,10 +10,14 @@
 #include "vipterra/core/FileSystem.h"
 #include "vipterra/editor/AiAutomationBridge.h"
 #include "vipterra/editor/EditorCommandRegistry.h"
+#include "vipterra/editor/EditorLayer.h"
 #include "vipterra/editor/GameExporter.h"
+#include "vipterra/editor/ImGuiNvrhiBackend.h"
 #include "vipterra/editor/TransformGizmo.h"
 #include "vipterra/editor/UndoRedo.h"
 #include "vipterra/runtime/EngineApp.h"
+
+#include <nvrhi/utils.h>
 
 using namespace vipterra;
 using namespace vipterra::editor;
@@ -163,6 +167,106 @@ TEST_CASE("Editor - GameExporter 导出纯发布可执行游戏并独立启动�
 
     std::error_code ec;
     fs::remove_all("export_test", ec);
+}
+
+TEST_CASE("Editor - 中文字体加载与 NVRHI 离屏编辑器 UI 渲染验证") {
+    const std::string fontPath = EditorLayer::FindChineseFontPath();
+    REQUIRE_FALSE(fontPath.empty());
+    CHECK(FileSystem::Exists(fontPath));
+
+    EngineConfig cfg;
+    cfg.headless = true;
+    cfg.enableAudioNullFallback = true;
+    cfg.enableValidation = true;
+    cfg.project.windowWidth = 1280;
+    cfg.project.windowHeight = 720;
+    cfg.project.entryScene = "assets/scenes/integration_showcase.vscene";
+    cfg.startPlaying = false;
+
+    EngineApp app;
+    REQUIRE(app.Initialize(cfg));
+
+    // 先渲染一帧 3D 场景，确保 3D 视口纹理内容就绪
+    app.GetRenderer().GetSettings().drawGrid = true;
+    app.GetRenderer().RenderScene(app.GetWorld());
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+    io.DisplaySize = ImVec2(1280.0f, 720.0f);
+    io.DeltaTime = 1.0f / 60.0f;
+    EditorLayer::ApplyEditorTheme();
+
+    REQUIRE(EditorLayer::LoadChineseFont(io, 18.0f, fontPath));
+    REQUIRE(io.FontDefault != nullptr);
+    // 校验关键汉字与符号字形均已真正载入，非回退占位符
+    CHECK(io.FontDefault->FindGlyphNoFallback(0x6587) != nullptr); // 文
+    CHECK(io.FontDefault->FindGlyphNoFallback(0x573A) != nullptr); // 场
+    CHECK(io.FontDefault->FindGlyphNoFallback(0x68C0) != nullptr); // 检
+    CHECK(io.FontDefault->FindGlyphNoFallback(0x89C6) != nullptr); // 视
+    CHECK(io.FontDefault->FindGlyphNoFallback(0x00B0) != nullptr); // °
+
+    {
+        ImGuiNvrhiBackend backend;
+        REQUIRE(backend.Initialize(app.GetVulkan().GetDevice(), nvrhi::Format::RGBA8_UNORM));
+
+        nvrhi::TextureDesc td;
+        td.width = 1280;
+        td.height = 720;
+        td.format = nvrhi::Format::RGBA8_UNORM;
+        td.isRenderTarget = true;
+        td.initialState = nvrhi::ResourceStates::RenderTarget;
+        td.keepInitialState = true;
+        td.debugName = "EditorUiPreviewRT";
+        nvrhi::TextureHandle uiRt = app.GetVulkan().GetDevice()->createTexture(td);
+        nvrhi::FramebufferHandle uiFb = app.GetVulkan().GetDevice()->createFramebuffer(
+            nvrhi::FramebufferDesc().addColorAttachment(uiRt)
+        );
+
+        EditorLayer previewLayer;
+        REQUIRE(previewLayer.OnAttach(app));
+        previewLayer.GetCommandRegistry().Execute("gizmo.select_entity", { {"name", "FallingPhysicsBall"} });
+
+        // 连续渲染两帧使 DockBuilder 布局稳定，并在 3D 视口内真实呈现 PBR 场景与 3D Gizmo
+        for (int f = 0; f < 2; ++f) {
+            CameraViewOverride camOv;
+            DebugDraw dbg;
+            previewLayer.OnBeforeSceneRender(camOv, dbg);
+            app.GetRenderer().RenderScene(app.GetWorld(), nullptr, &dbg);
+
+            auto cmd = app.GetVulkan().GetDevice()->createCommandList();
+            cmd->open();
+            nvrhi::utils::ClearColorAttachment(cmd, uiFb, 0, nvrhi::Color(0.08f, 0.09f, 0.11f, 1.0f));
+            cmd->close();
+            app.GetVulkan().GetDevice()->executeCommandList(cmd);
+
+            ImGui::NewFrame();
+            previewLayer.BuildEditorUi();
+            // 将实时渲染的 3D 视口纹理内嵌到 3D 视口面板
+            ImGui::Begin("3D 视口");
+            ImTextureID vpTex = backend.RegisterTexture(app.GetRenderer().GetOutputTexture().Get());
+            const ImVec2 avail = ImGui::GetContentRegionAvail();
+            if (avail.x > 10.0f && avail.y > 10.0f) {
+                ImGui::Image(vpTex, avail);
+            }
+            ImGui::End();
+            ImGui::Render();
+
+            backend.RenderDrawData(ImGui::GetDrawData(), uiRt);
+        }
+
+        app.GetVulkan().WaitIdle();
+        REQUIRE(app.GetVulkan().SaveTextureToPng(uiRt, "test_output/editor_chinese_ui.png"));
+        CHECK(FileSystem::Exists("test_output/editor_chinese_ui.png"));
+
+        previewLayer.OnDetach();
+        backend.Shutdown();
+    }
+
+    ImGui::DestroyContext();
+    CHECK(app.GetVulkan().GetValidationErrorCount() == 0);
+    app.Shutdown();
 }
 
 #endif // VIPTERRA_HAS_EDITOR_TESTS

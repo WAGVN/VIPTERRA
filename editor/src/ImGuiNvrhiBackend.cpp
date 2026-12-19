@@ -195,12 +195,13 @@ void ImGuiNvrhiBackend::RenderDrawData(ImDrawData* drawData, nvrhi::ITexture* ta
     cmd->writeBuffer(m_vertexBuffer, vtxUpload.data(), reqVbSize);
     cmd->writeBuffer(m_indexBuffer, idxUpload.data(), reqIbSize);
 
-    // 正交投影映射到 Vulkan NDC [-1, 1]（Y 向下）
+    // 正交投影映射到 NVRHI NDC（NVRHI 对齐 D3D 约定：y=+1 为屏幕顶部，y=-1 为屏幕底部）
+    // 将 ImGui 屏幕坐标 (0,0)=左上、(W,H)=右下 正确映射至 (-1,+1) .. (+1,-1)
     ImGuiUboData ubo{};
     ubo.scale[0] = 2.0f / drawData->DisplaySize.x;
-    ubo.scale[1] = 2.0f / drawData->DisplaySize.y;
+    ubo.scale[1] = -2.0f / drawData->DisplaySize.y;
     ubo.translate[0] = -1.0f - drawData->DisplayPos.x * ubo.scale[0];
-    ubo.translate[1] = -1.0f - drawData->DisplayPos.y * ubo.scale[1];
+    ubo.translate[1] = 1.0f - drawData->DisplayPos.y * ubo.scale[1];
     cmd->writeBuffer(m_constantBuffer, &ubo, sizeof(ubo));
 
     auto fb = m_device->createFramebuffer(nvrhi::FramebufferDesc().addColorAttachment(targetTexture));

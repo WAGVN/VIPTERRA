@@ -206,9 +206,14 @@ return Player
 
 ---
 
-## 8. 编辑器 UI 与内置 3D 变换 Gizmo
+## 8. 编辑器 UI、中文字体与内置 3D 变换 Gizmo
 
-- **界面面板**：主菜单栏、工具栏（Play / Pause / Stop / Step / Gizmo 切换 / 一键导出发布游戏）、场景层级（Hierarchy）、3D 视口（Viewport）、检视器（Inspector）、渲染与资产（Render & Assets）、控制台与 AI 指令（Console & AI RPC）。
+- **跨平台中文字体与高 DPI 支持**：
+  - 编辑器启动时通过 `EditorLayer::LoadChineseFont` 自动加载包含完整中文与常用符号的字形图集，并依据系统 DPI 缩放自动调节字号与控件尺寸。
+  - 字体查找优先级：
+    1. 项目自定义字体：`assets/fonts/NotoSansSC-Regular.ttf` / `assets/fonts/editor_ui.ttf` / `assets/fonts/editor_ui.ttc`
+    2. 操作系统自带无衬线中文字体：Windows（`msyh.ttc` 微软雅黑 / `Deng.ttf` / `simhei.ttf`）、macOS（`PingFang.ttc` 苹方 / `STHeiti Medium.ttc`）、Linux（`NotoSansCJK-Regular.ttc` / `wqy-microhei.ttc`）
+- **界面面板与默认布局**：首次启动自动按五区专业 DockSpace 排布——顶部工具栏（运行 / 暂停 / 停止 / 单步 / 变换工具 / 局部坐标 / 网格吸附 / 导出发布游戏）、左侧场景层级（Hierarchy）、中央 3D 视口（Viewport）、右侧检视器（Inspector，支持全组件编辑与 `+ 添加组件`）与渲染与资产标签页、底部控制台与 AI 指令（Console & AI RPC）。可在顶部菜单 **视图 -> 重置默认布局** 一键恢复。
 - **快捷键**：
   - `W`：平移 Gizmo (`Translate`)
   - `E`：旋转 Gizmo (`Rotate`)

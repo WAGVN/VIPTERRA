@@ -1,13 +1,17 @@
 /**
  * @file EditorLayer.cpp
- * @brief VIPTERRA 专业 3D 编辑器 UI 层实现（DockSpace + 视口 + 3D Gizmo + Inspector + AI 控制台 + 导出）
+ * @brief VIPTERRA 专业 3D 编辑器 UI 层实现（中文字体 + 自动 DockSpace 布局 + 3D 视口/Gizmo + 全组件 Inspector + AI 控制台 + 导出）
  */
 
 #include "vipterra/editor/EditorLayer.h"
 #include "vipterra/asset/SceneSerializer.h"
+#include "vipterra/core/FileSystem.h"
 #include "vipterra/core/Log.h"
 #include "vipterra/ecs/TransformSystem.h"
 #include "vipterra/editor/GameExporter.h"
+
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
 
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
@@ -16,11 +20,108 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 namespace vipterra::editor {
 
 EditorLayer::~EditorLayer() {
     OnDetach();
+}
+
+std::string EditorLayer::FindChineseFontPath(const std::string& customFontPath) {
+    // 1. 优先尝试调用方显式指定或项目内置的自定义字体（确保跨平台分发风格统一）
+    std::vector<std::string> candidates;
+    if (!customFontPath.empty()) {
+        candidates.push_back(FileSystem::ResolveAssetPath(customFontPath));
+    }
+    candidates.push_back(FileSystem::ResolveAssetPath("assets/fonts/NotoSansSC-Regular.ttf"));
+    candidates.push_back(FileSystem::ResolveAssetPath("assets/fonts/NotoSansSC-Regular.otf"));
+    candidates.push_back(FileSystem::ResolveAssetPath("assets/fonts/editor_ui.ttf"));
+    candidates.push_back(FileSystem::ResolveAssetPath("assets/fonts/editor_ui.ttc"));
+
+    // 2. 自动探测各操作系统自带的高质量无衬线中文字体
+#if defined(_WIN32)
+    candidates.push_back("C:/Windows/Fonts/msyh.ttc");    // 微软雅黑（Windows 10/11 默认）
+    candidates.push_back("C:/Windows/Fonts/msyh.ttf");
+    candidates.push_back("C:/Windows/Fonts/Deng.ttf");    // 等线
+    candidates.push_back("C:/Windows/Fonts/simhei.ttf");  // 黑体
+    candidates.push_back("C:/Windows/Fonts/simsun.ttc");  // 宋体
+#elif defined(__APPLE__)
+    candidates.push_back("/System/Library/Fonts/PingFang.ttc");
+    candidates.push_back("/System/Library/Fonts/STHeiti Medium.ttc");
+    candidates.push_back("/System/Library/Fonts/Hiragino Sans GB.ttc");
+    candidates.push_back("/Library/Fonts/Arial Unicode.ttf");
+#else
+    candidates.push_back("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc");
+    candidates.push_back("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc");
+    candidates.push_back("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc");
+    candidates.push_back("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc");
+    candidates.push_back("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc");
+    candidates.push_back("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf");
+#endif
+
+    for (const auto& path : candidates) {
+        if (!path.empty() && FileSystem::Exists(path)) {
+            return FileSystem::NormalizePath(path);
+        }
+    }
+    return {};
+}
+
+bool EditorLayer::LoadChineseFont(ImGuiIO& io, float fontSizePx, const std::string& customFontPath) {
+    const std::string fontPath = FindChineseFontPath(customFontPath);
+    if (fontPath.empty()) {
+        VIPTERRA_LOG_WARN("EditorLayer", "未在系统或 assets/fonts/ 中找到中文字体，将回退至默认 ASCII 字体");
+        io.Fonts->AddFontDefault();
+        io.Fonts->Build();
+        return false;
+    }
+
+    std::vector<std::uint8_t> bytes;
+    if (!FileSystem::ReadBinaryFile(fontPath, bytes) || bytes.empty()) {
+        VIPTERRA_LOG_WARN("EditorLayer", "读取中文字体文件失败: ", fontPath);
+        io.Fonts->AddFontDefault();
+        io.Fonts->Build();
+        return false;
+    }
+
+    // 组合完整中文字符集（含 ASCII、全角/半角中文标点、简体/繁体汉字及常用符号 °）
+    ImFontGlyphRangesBuilder builder;
+    builder.AddRanges(io.Fonts->GetGlyphRangesDefault());
+    builder.AddRanges(io.Fonts->GetGlyphRangesChineseFull());
+    builder.AddText("°±×÷•—…【】《》“”‘’（）、，。：；？！");
+    ImVector<ImWchar> ranges;
+    builder.BuildRanges(&ranges);
+
+    // 交由 ImGui 接管字体内存（IM_ALLOC 分配，避免 Windows UTF-8 路径下 fopen 失败）
+    void* ownedData = IM_ALLOC(bytes.size());
+    std::memcpy(ownedData, bytes.data(), bytes.size());
+
+    ImFontConfig cfg;
+    cfg.FontDataOwnedByAtlas = true;
+    cfg.OversampleH = 1; // 1x1 + PixelSnapH 对中文字体更锐利，同时大幅减小图集显存占用
+    cfg.OversampleV = 1;
+    cfg.PixelSnapH = true;
+    cfg.FontNo = 0;
+
+    ImFont* font = io.Fonts->AddFontFromMemoryTTF(ownedData, static_cast<int>(bytes.size()), fontSizePx, &cfg, ranges.Data);
+    if (!font) {
+        VIPTERRA_LOG_ERROR("EditorLayer", "ImGui 解析中文字体失败: ", fontPath);
+        io.Fonts->AddFontDefault();
+        io.Fonts->Build();
+        return false;
+    }
+
+    io.FontDefault = font;
+    // 立即烘焙图集，确保局部 ranges 离开作用域前完成所有字形光栅化
+    if (!io.Fonts->Build()) {
+        VIPTERRA_LOG_ERROR("EditorLayer", "构建中文字体图集失败");
+        return false;
+    }
+
+    VIPTERRA_LOG_INFO("EditorLayer", "已加载编辑器中文字体: ", fontPath,
+                      " (字号=", fontSizePx, "px, 图集=", io.Fonts->TexWidth, "x", io.Fonts->TexHeight, ")");
+    return true;
 }
 
 void EditorLayer::ApplyEditorTheme() {
@@ -31,6 +132,7 @@ void EditorLayer::ApplyEditorTheme() {
     style.TabRounding = 3.0f;
     style.WindowBorderSize = 1.0f;
     style.FramePadding = ImVec2(6.0f, 4.0f);
+    style.ItemSpacing = ImVec2(8.0f, 5.0f);
 
     ImVec4* c = style.Colors;
     c[ImGuiCol_WindowBg]         = ImVec4(0.11f, 0.12f, 0.14f, 1.00f);
@@ -48,6 +150,7 @@ void EditorLayer::ApplyEditorTheme() {
     c[ImGuiCol_Tab]              = ImVec4(0.12f, 0.14f, 0.17f, 1.00f);
     c[ImGuiCol_TabSelected]      = ImVec4(0.22f, 0.36f, 0.58f, 1.00f);
     c[ImGuiCol_DockingPreview]   = ImVec4(0.28f, 0.52f, 0.88f, 0.70f);
+    c[ImGuiCol_Text]             = ImVec4(0.92f, 0.94f, 0.97f, 1.00f);
 }
 
 bool EditorLayer::OnAttach(EngineApp& app) {
@@ -79,7 +182,25 @@ bool EditorLayer::OnAttach(EngineApp& app) {
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+
+    // 根据系统 DPI 缩放系数自动调整中文字号与控件尺寸
+    m_dpiScale = 1.0f;
+    if (GLFWwindow* win = m_app->GetWindow().GetNativeHandle()) {
+        float xscale = 1.0f, yscale = 1.0f;
+        glfwGetWindowContentScale(win, &xscale, &yscale);
+        m_dpiScale = std::clamp(std::max(xscale, yscale), 1.0f, 2.0f);
+    }
+
     ApplyEditorTheme();
+    if (m_dpiScale > 1.01f) {
+        ImGui::GetStyle().ScaleAllSizes(m_dpiScale);
+    }
+
+    // 关键：必须在 ImGuiNvrhiBackend::Initialize 上传字体纹理之前加载中文字体
+    const std::string foundFont = FindChineseFontPath();
+    if (LoadChineseFont(io, std::round(17.0f * m_dpiScale), foundFont)) {
+        m_loadedFontPath = foundFont;
+    }
 
     ImGui_ImplGlfw_InitForOther(m_app->GetWindow().GetNativeHandle(), true);
     if (!m_imguiBackend.Initialize(m_app->GetVulkan().GetDevice(), m_app->GetVulkan().GetSwapChainFormat())) {
@@ -88,6 +209,7 @@ bool EditorLayer::OnAttach(EngineApp& app) {
     }
 
     m_app->GetRenderer().GetSettings().drawGrid = true;
+    m_dockLayoutInitialized = false;
     m_imguiInitialized = true;
     return true;
 }
@@ -100,6 +222,7 @@ void EditorLayer::OnDetach() {
         ImGui::DestroyContext();
         m_imguiInitialized = false;
     }
+    m_loadedFontPath.clear();
     m_app = nullptr;
 }
 
@@ -107,7 +230,7 @@ void EditorLayer::UpdateEditorCamera(float dt) {
     if (!m_app || m_isPlaying || !m_visible) return;
     auto& input = m_app->GetWindow().GetInput();
 
-    // 右键按住时自由旋转与 WASD 漫游
+    // 右键按住时自由旋转与 WASD/QE 漫游
     if (m_viewportHovered && input.IsMouseDown(MouseButton::Right)) {
         const Vec2 delta = input.GetMouseDelta();
         m_editorCamYaw += delta.x * 0.18f;
@@ -134,7 +257,6 @@ void EditorLayer::UpdateEditorCamera(float dt) {
 void EditorLayer::OnUpdate(float deltaTime) {
     if (!m_app) return;
 
-    // 排空来自 AI HTTP 服务的异步指令
     m_aiBridge.PumpPendingRequests(m_commands);
 
     auto& input = m_app->GetWindow().GetInput();
@@ -156,6 +278,16 @@ void EditorLayer::OnUpdate(float deltaTime) {
 void EditorLayer::OnBeforeSceneRender(CameraViewOverride& outCameraOverride, DebugDraw& outDebugDraw) {
     if (!m_app) return;
 
+    // 延迟到场景渲染前统一应用视口尺寸变更，避免拖拽面板边界时出现单帧黑屏闪烁
+    if (m_pendingViewportSize.x >= 64.0f && m_pendingViewportSize.y >= 64.0f) {
+        m_viewportSize = m_pendingViewportSize;
+        m_app->GetRenderer().Resize(
+            static_cast<std::uint32_t>(m_viewportSize.x),
+            static_cast<std::uint32_t>(m_viewportSize.y)
+        );
+        m_pendingViewportSize = Vec2(0.0f);
+    }
+
     if (!m_isPlaying && m_visible) {
         const float yawRad = glm::radians(m_editorCamYaw);
         const float pitchRad = glm::radians(m_editorCamPitch);
@@ -171,7 +303,6 @@ void EditorLayer::OnBeforeSceneRender(CameraViewOverride& outCameraOverride, Deb
         m_editorCameraOverride.proj = SceneRenderer::BuildVulkanPerspective(60.0f, aspect, 0.1f, 500.0f);
         outCameraOverride = m_editorCameraOverride;
 
-        // 为选中实体绘制 3D 变换 Gizmo
         if (m_app->GetWorld().IsAlive(m_selectedEntity)) {
             auto* tf = m_app->GetWorld().GetComponent<TransformComponent>(m_selectedEntity);
             if (tf) {
@@ -188,7 +319,7 @@ void EditorLayer::OnBeforeSceneRender(CameraViewOverride& outCameraOverride, Deb
                         const TransformComponent after = *tf;
                         const Entity target = m_selectedEntity;
                         m_undoStack.Push({
-                            "Gizmo Transform",
+                            "Gizmo 变换",
                             [this, target, before]() { if (m_app && m_app->GetWorld().IsAlive(target)) *m_app->GetWorld().GetComponent<TransformComponent>(target) = before; },
                             [this, target, after]()  { if (m_app && m_app->GetWorld().IsAlive(target)) *m_app->GetWorld().GetComponent<TransformComponent>(target) = after; }
                         });
@@ -201,6 +332,32 @@ void EditorLayer::OnBeforeSceneRender(CameraViewOverride& outCameraOverride, Deb
         m_editorCameraOverride.enabled = false;
         outCameraOverride.enabled = false;
     }
+}
+
+void EditorLayer::BuildDefaultDockLayout(unsigned int dockId) {
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::DockBuilderRemoveNode(dockId);
+    ImGui::DockBuilderAddNode(dockId, ImGuiDockNodeFlags_DockSpace);
+    ImGui::DockBuilderSetNodeSize(dockId, vp->WorkSize);
+
+    // 顶部工具栏 -> 下方主区（左侧层级 + 中间视口 + 右侧检视器/渲染 + 底部控制台）
+    ImGuiID dockMain = dockId;
+    ImGuiID dockTop = ImGui::DockBuilderSplitNode(dockMain, ImGuiDir_Up, 0.065f, nullptr, &dockMain);
+    ImGuiID dockLeft = ImGui::DockBuilderSplitNode(dockMain, ImGuiDir_Left, 0.19f, nullptr, &dockMain);
+    ImGuiID dockRight = ImGui::DockBuilderSplitNode(dockMain, ImGuiDir_Right, 0.26f, nullptr, &dockMain);
+    ImGuiID dockBottom = ImGui::DockBuilderSplitNode(dockMain, ImGuiDir_Down, 0.26f, nullptr, &dockMain);
+
+    ImGui::DockBuilderDockWindow("工具栏", dockTop);
+    ImGui::DockBuilderDockWindow("场景层级", dockLeft);
+    ImGui::DockBuilderDockWindow("3D 视口", dockMain);
+    ImGui::DockBuilderDockWindow("检视器", dockRight);
+    ImGui::DockBuilderDockWindow("渲染与资产", dockRight);
+    ImGui::DockBuilderDockWindow("控制台与 AI 指令", dockBottom);
+
+    if (ImGuiDockNode* topNode = ImGui::DockBuilderGetNode(dockTop)) {
+        topNode->LocalFlags |= ImGuiDockNodeFlags_NoTabBar;
+    }
+    ImGui::DockBuilderFinish(dockId);
 }
 
 void EditorLayer::DrawMenuBar() {
@@ -226,9 +383,24 @@ void EditorLayer::DrawMenuBar() {
             if (ImGui::MenuItem("球体")) {
                 m_commands.Execute("entity.create", { {"name", "Sphere"}, {"components", { {"MeshRenderer", { {"primitive", 2} }} }} });
             }
+            if (ImGui::MenuItem("平面")) {
+                m_commands.Execute("entity.create", { {"name", "Plane"}, {"components", { {"MeshRenderer", { {"primitive", 3} }} }} });
+            }
             if (ImGui::MenuItem("方向光")) {
                 m_commands.Execute("entity.create", { {"name", "DirectionalLight"}, {"components", { {"Light", { {"type", 0}, {"castShadows", true} }} }} });
             }
+            if (ImGui::MenuItem("点光源")) {
+                m_commands.Execute("entity.create", { {"name", "PointLight"}, {"components", { {"Light", { {"type", 1}, {"intensity", 5.0} }} }} });
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("视图")) {
+            ImGui::MenuItem("场景层级", nullptr, &m_showHierarchy);
+            ImGui::MenuItem("检视器", nullptr, &m_showInspector);
+            ImGui::MenuItem("渲染与资产", nullptr, &m_showRenderPanel);
+            ImGui::MenuItem("控制台与 AI 指令", nullptr, &m_showConsole);
+            ImGui::Separator();
+            if (ImGui::MenuItem("重置默认布局")) m_dockLayoutInitialized = false;
             ImGui::EndMenu();
         }
         ImGui::EndMenuBar();
@@ -238,15 +410,15 @@ void EditorLayer::DrawMenuBar() {
 void EditorLayer::DrawToolbar() {
     ImGui::Begin("工具栏", nullptr, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoTitleBar);
     if (!m_isPlaying) {
-        if (ImGui::Button("▶ 运行")) {
+        if (ImGui::Button("运行")) {
             m_app->CapturePlayModeSnapshot();
             m_isPlaying = true;
             m_isPaused = false;
         }
     } else {
-        if (ImGui::Button(m_isPaused ? "▶ 继续" : "⏸ 暂停")) m_isPaused = !m_isPaused;
+        if (ImGui::Button(m_isPaused ? "继续" : "暂停")) m_isPaused = !m_isPaused;
         ImGui::SameLine();
-        if (ImGui::Button("■ 停止")) {
+        if (ImGui::Button("停止")) {
             m_isPlaying = false;
             m_isPaused = false;
             m_app->RestorePlayModeSnapshot();
@@ -256,7 +428,7 @@ void EditorLayer::DrawToolbar() {
     if (ImGui::Button("单步")) m_commands.Execute("sim.step", { {"frames", 1} });
 
     ImGui::SameLine();
-    ImGui::TextUnformatted("|  Gizmo:");
+    ImGui::TextUnformatted("|  变换工具:");
     ImGui::SameLine();
     if (ImGui::RadioButton("平移(W)", m_gizmo.GetMode() == GizmoMode::Translate)) m_gizmo.SetMode(GizmoMode::Translate);
     ImGui::SameLine();
@@ -265,8 +437,14 @@ void EditorLayer::DrawToolbar() {
     if (ImGui::RadioButton("缩放(R)", m_gizmo.GetMode() == GizmoMode::Scale)) m_gizmo.SetMode(GizmoMode::Scale);
 
     ImGui::SameLine();
+    bool localSpace = (m_gizmo.GetSpace() == GizmoSpace::Local);
+    if (ImGui::Checkbox("局部坐标", &localSpace)) {
+        m_gizmo.SetSpace(localSpace ? GizmoSpace::Local : GizmoSpace::World);
+    }
+
+    ImGui::SameLine();
     bool snap = m_gizmo.IsSnapEnabled();
-    if (ImGui::Checkbox("吸附", &snap)) m_gizmo.SetSnapEnabled(snap);
+    if (ImGui::Checkbox("网格吸附", &snap)) m_gizmo.SetSnapEnabled(snap);
 
     ImGui::SameLine();
     if (ImGui::Button("导出发布游戏")) {
@@ -285,6 +463,7 @@ void EditorLayer::DrawToolbar() {
 }
 
 void EditorLayer::DrawHierarchyPanel() {
+    if (!m_showHierarchy) return;
     ImGui::Begin("场景层级");
     auto& world = m_app->GetWorld();
     for (Entity e : world.GetAliveEntities()) {
@@ -313,23 +492,26 @@ void EditorLayer::DrawViewportPanel() {
     ImGui::Begin("3D 视口");
     m_viewportHovered = ImGui::IsWindowHovered();
     const ImVec2 avail = ImGui::GetContentRegionAvail();
-    if (avail.x >= 64.0f && avail.y >= 64.0f) {
-        m_viewportSize = Vec2(avail.x, avail.y);
-        m_app->GetRenderer().Resize(static_cast<std::uint32_t>(avail.x), static_cast<std::uint32_t>(avail.y));
+    if (avail.x >= 64.0f && avail.y >= 64.0f &&
+        (std::fabs(avail.x - m_viewportSize.x) >= 1.0f || std::fabs(avail.y - m_viewportSize.y) >= 1.0f)) {
+        m_pendingViewportSize = Vec2(avail.x, avail.y);
     }
     const ImVec2 cursor = ImGui::GetCursorScreenPos();
     m_viewportMin = Vec2(cursor.x, cursor.y);
-    ImTextureID texId = m_imguiBackend.RegisterTexture(m_app->GetRenderer().GetOutputTexture().Get());
-    ImGui::Image(texId, ImVec2(m_viewportSize.x, m_viewportSize.y));
+    if (m_imguiInitialized && avail.x > 1.0f && avail.y > 1.0f) {
+        ImTextureID texId = m_imguiBackend.RegisterTexture(m_app->GetRenderer().GetOutputTexture().Get());
+        ImGui::Image(texId, avail);
+    }
     ImGui::End();
     ImGui::PopStyleVar();
 }
 
 void EditorLayer::DrawInspectorPanel() {
+    if (!m_showInspector) return;
     ImGui::Begin("检视器");
     auto& world = m_app->GetWorld();
     if (!world.IsAlive(m_selectedEntity)) {
-        ImGui::TextDisabled("请选择场景中的实体");
+        ImGui::TextDisabled("请在左侧“场景层级”中选择一个实体");
         ImGui::End();
         return;
     }
@@ -337,12 +519,12 @@ void EditorLayer::DrawInspectorPanel() {
     if (auto* tag = world.GetComponent<TagComponent>(m_selectedEntity)) {
         char nameBuf[128]{};
         std::strncpy(nameBuf, tag->name.c_str(), sizeof(nameBuf) - 1);
-        if (ImGui::InputText("名称", nameBuf, sizeof(nameBuf))) tag->name = nameBuf;
-        ImGui::Checkbox("启用", &tag->active);
+        if (ImGui::InputText("实体名称", nameBuf, sizeof(nameBuf))) tag->name = nameBuf;
+        ImGui::Checkbox("启用状态", &tag->active);
     }
 
     if (auto* tf = world.GetComponent<TransformComponent>(m_selectedEntity)) {
-        if (ImGui::CollapsingHeader("Transform", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (ImGui::CollapsingHeader("空间变换 (Transform)", ImGuiTreeNodeFlags_DefaultOpen)) {
             if (ImGui::DragFloat3("位置", &tf->position.x, 0.05f)) tf->dirty = true;
             Vec3 euler = tf->GetEulerDegrees();
             if (ImGui::DragFloat3("旋转(°)", &euler.x, 0.5f)) tf->SetEulerDegrees(euler);
@@ -350,12 +532,21 @@ void EditorLayer::DrawInspectorPanel() {
         }
     }
 
+    if (auto* cam = world.GetComponent<CameraComponent>(m_selectedEntity)) {
+        if (ImGui::CollapsingHeader("相机 (Camera)", ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::Checkbox("主相机", &cam->isPrimary);
+            ImGui::SliderFloat("视野角 (FOV)", &cam->fovDegrees, 15.0f, 120.0f);
+            ImGui::DragFloat("近裁剪面", &cam->nearPlane, 0.01f, 0.01f, 10.0f);
+            ImGui::DragFloat("远裁剪面", &cam->farPlane, 1.0f, 10.0f, 5000.0f);
+        }
+    }
+
     if (auto* mr = world.GetComponent<MeshRendererComponent>(m_selectedEntity)) {
-        if (ImGui::CollapsingHeader("MeshRenderer (PBR)", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (ImGui::CollapsingHeader("网格与 PBR 材质 (MeshRenderer)", ImGuiTreeNodeFlags_DefaultOpen)) {
             ImGui::Checkbox("可见", &mr->visible);
             ImGui::Checkbox("投射阴影", &mr->castShadows);
             ImGui::Checkbox("接收阴影", &mr->receiveShadows);
-            ImGui::ColorEdit4("BaseColor", &mr->material.baseColorFactor.x);
+            ImGui::ColorEdit4("基础色", &mr->material.baseColorFactor.x);
             ImGui::SliderFloat("金属度", &mr->material.metallicFactor, 0.0f, 1.0f);
             ImGui::SliderFloat("粗糙度", &mr->material.roughnessFactor, 0.04f, 1.0f);
             ImGui::ColorEdit3("自发光", &mr->material.emissiveFactor.x);
@@ -363,7 +554,10 @@ void EditorLayer::DrawInspectorPanel() {
     }
 
     if (auto* lt = world.GetComponent<LightComponent>(m_selectedEntity)) {
-        if (ImGui::CollapsingHeader("Light", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (ImGui::CollapsingHeader("光源 (Light)", ImGuiTreeNodeFlags_DefaultOpen)) {
+            int ltype = static_cast<int>(lt->type);
+            const char* types[] = { "方向光", "点光源", "聚光灯" };
+            if (ImGui::Combo("类型", &ltype, types, 3)) lt->type = static_cast<LightType>(ltype);
             ImGui::ColorEdit3("颜色", &lt->color.x);
             ImGui::DragFloat("强度", &lt->intensity, 0.1f, 0.0f, 100.0f);
             ImGui::DragFloat("范围", &lt->range, 0.5f, 0.5f, 200.0f);
@@ -371,51 +565,129 @@ void EditorLayer::DrawInspectorPanel() {
         }
     }
 
-    if (auto* rb = world.GetComponent<RigidBodyComponent>(m_selectedEntity)) {
-        if (ImGui::CollapsingHeader("RigidBody")) {
-            int mt = static_cast<int>(rb->motionType);
-            const char* items[] = { "Static", "Dynamic", "Kinematic" };
-            if (ImGui::Combo("运动类型", &mt, items, 3)) rb->motionType = static_cast<BodyMotionType>(mt);
-            ImGui::DragFloat("质量", &rb->mass, 0.1f, 0.01f, 1000.0f);
-            ImGui::SliderFloat("摩擦", &rb->friction, 0.0f, 2.0f);
-            ImGui::SliderFloat("弹性", &rb->restitution, 0.0f, 1.0f);
-            ImGui::Checkbox("重力", &rb->useGravity);
+    if (auto* env = world.GetComponent<EnvironmentComponent>(m_selectedEntity)) {
+        if (ImGui::CollapsingHeader("环境与 IBL (Environment)")) {
+            ImGui::Text("HDRI: %s", env->hdriPath.c_str());
+            ImGui::SliderFloat("环境光强度", &env->intensity, 0.0f, 3.0f);
+            ImGui::SliderFloat("天空盒曝光", &env->skyboxExposure, 0.0f, 3.0f);
+            ImGui::SliderFloat("环境旋转(°)", &env->rotationYawDeg, -180.0f, 180.0f);
+            ImGui::Checkbox("显示天空盒", &env->drawSkybox);
         }
     }
+
+    if (auto* rb = world.GetComponent<RigidBodyComponent>(m_selectedEntity)) {
+        if (ImGui::CollapsingHeader("刚体 (RigidBody)")) {
+            int mt = static_cast<int>(rb->motionType);
+            const char* items[] = { "静态 (Static)", "动态 (Dynamic)", "运动学 (Kinematic)" };
+            if (ImGui::Combo("运动类型", &mt, items, 3)) rb->motionType = static_cast<BodyMotionType>(mt);
+            ImGui::DragFloat("质量", &rb->mass, 0.1f, 0.01f, 1000.0f);
+            ImGui::SliderFloat("摩擦系数", &rb->friction, 0.0f, 2.0f);
+            ImGui::SliderFloat("恢复弹性", &rb->restitution, 0.0f, 1.0f);
+            ImGui::Checkbox("启用重力", &rb->useGravity);
+        }
+    }
+
+    if (auto* col = world.GetComponent<ColliderComponent>(m_selectedEntity)) {
+        if (ImGui::CollapsingHeader("碰撞体 (Collider)")) {
+            int st = static_cast<int>(col->shapeType);
+            const char* shapes[] = { "盒体 (Box)", "球体 (Sphere)", "胶囊体 (Capsule)" };
+            if (ImGui::Combo("形状", &st, shapes, 3)) col->shapeType = static_cast<ColliderShapeType>(st);
+            if (col->shapeType == ColliderShapeType::Box) {
+                ImGui::DragFloat3("半尺寸", &col->boxHalfExtents.x, 0.05f, 0.01f, 100.0f);
+            } else if (col->shapeType == ColliderShapeType::Sphere) {
+                ImGui::DragFloat("半径", &col->sphereRadius, 0.05f, 0.01f, 100.0f);
+            } else {
+                ImGui::DragFloat("胶囊半径", &col->capsuleRadius, 0.05f, 0.01f, 50.0f);
+                ImGui::DragFloat("胶囊半高", &col->capsuleHalfHeight, 0.05f, 0.01f, 50.0f);
+            }
+            ImGui::Checkbox("触发器区域", &col->isTrigger);
+        }
+    }
+
+    if (auto* as = world.GetComponent<AudioSourceComponent>(m_selectedEntity)) {
+        if (ImGui::CollapsingHeader("音频源 (AudioSource)")) {
+            ImGui::Text("音频文件: %s", as->clipPath.c_str());
+            ImGui::SliderFloat("音量", &as->volume, 0.0f, 2.0f);
+            ImGui::SliderFloat("音调", &as->pitch, 0.25f, 2.0f);
+            ImGui::Checkbox("循环播放", &as->loop);
+            ImGui::Checkbox("3D 空间化", &as->spatial3D);
+        }
+    }
+
+    if (auto* sc = world.GetComponent<ScriptComponent>(m_selectedEntity)) {
+        if (ImGui::CollapsingHeader("Lua 脚本 (Script)")) {
+            ImGui::Text("脚本路径: %s", sc->scriptPath.c_str());
+            ImGui::Checkbox("启用脚本", &sc->enabled);
+            if (ImGui::Button("热重载脚本")) m_commands.Execute("script.reload");
+        }
+    }
+
+    ImGui::Separator();
+    if (ImGui::Button("+ 添加组件")) {
+        ImGui::OpenPopup("AddComponentPopup");
+    }
+    if (ImGui::BeginPopup("AddComponentPopup")) {
+        if (!world.HasComponent<MeshRendererComponent>(m_selectedEntity) && ImGui::MenuItem("网格渲染器 (MeshRenderer)")) {
+            world.AddComponent<MeshRendererComponent>(m_selectedEntity).primitive = PrimitiveMeshType::Cube;
+        }
+        if (!world.HasComponent<LightComponent>(m_selectedEntity) && ImGui::MenuItem("光源 (Light)")) {
+            world.AddComponent<LightComponent>(m_selectedEntity);
+        }
+        if (!world.HasComponent<CameraComponent>(m_selectedEntity) && ImGui::MenuItem("相机 (Camera)")) {
+            world.AddComponent<CameraComponent>(m_selectedEntity);
+        }
+        if (!world.HasComponent<RigidBodyComponent>(m_selectedEntity) && ImGui::MenuItem("刚体 (RigidBody)")) {
+            world.AddComponent<RigidBodyComponent>(m_selectedEntity);
+        }
+        if (!world.HasComponent<ColliderComponent>(m_selectedEntity) && ImGui::MenuItem("碰撞体 (Collider)")) {
+            world.AddComponent<ColliderComponent>(m_selectedEntity);
+        }
+        if (!world.HasComponent<AudioSourceComponent>(m_selectedEntity) && ImGui::MenuItem("音频源 (AudioSource)")) {
+            world.AddComponent<AudioSourceComponent>(m_selectedEntity);
+        }
+        if (!world.HasComponent<ScriptComponent>(m_selectedEntity) && ImGui::MenuItem("Lua 脚本 (Script)")) {
+            world.AddComponent<ScriptComponent>(m_selectedEntity);
+        }
+        ImGui::EndPopup();
+    }
+
     ImGui::End();
 }
 
 void EditorLayer::DrawRenderSettingsPanel() {
+    if (!m_showRenderPanel) return;
     ImGui::Begin("渲染与资产");
     auto& s = m_app->GetRenderer().GetSettings();
     const auto& st = m_app->GetRenderer().GetStats();
-    ImGui::Text("DrawCalls: %u | 三角形: %u", st.drawCalls, st.triangleCount);
+    ImGui::Text("绘制调用: %u | 三角形数: %u", st.drawCalls, st.triangleCount);
+    ImGui::TextDisabled("字体: %s", m_loadedFontPath.empty() ? "默认 ASCII" : m_loadedFontPath.c_str());
     ImGui::Separator();
     ImGui::Checkbox("软阴影贴图", &s.enableShadows);
-    ImGui::Checkbox("SSAO 环境遮蔽", &s.enableSSAO);
+    ImGui::Checkbox("SSAO 环境光遮蔽", &s.enableSSAO);
     ImGui::SliderFloat("SSAO 强度", &s.ssaoStrength, 0.0f, 1.5f);
     ImGui::Checkbox("IBL 图像照明", &s.enableIBL);
     ImGui::SliderFloat("IBL 强度", &s.iblIntensity, 0.0f, 3.0f);
-    ImGui::Checkbox("天空盒", &s.drawSkybox);
-    ImGui::Checkbox("显示网格", &s.drawGrid);
-    ImGui::Checkbox("显示碰撞体", &s.drawColliders);
-    ImGui::SliderFloat("曝光", &s.exposure, 0.1f, 4.0f);
+    ImGui::Checkbox("环境天空盒", &s.drawSkybox);
+    ImGui::Checkbox("显示世界网格", &s.drawGrid);
+    ImGui::Checkbox("显示碰撞体线框", &s.drawColliders);
+    ImGui::SliderFloat("HDR 曝光", &s.exposure, 0.1f, 4.0f);
     int mode = static_cast<int>(s.tonemapMode);
     const char* modes[] = { "ACES Filmic", "Reinhard", "Neutral" };
     if (ImGui::Combo("色调映射", &mode, modes, 3)) s.tonemapMode = static_cast<TonemapMode>(mode);
 
     ImGui::Separator();
     ImGui::InputText("glTF 路径", m_gltfPathBuf, sizeof(m_gltfPathBuf));
-    if (ImGui::Button("导入 glTF")) m_commands.Execute("asset.import_gltf", { {"path", m_gltfPathBuf} });
+    if (ImGui::Button("导入 glTF 模型")) m_commands.Execute("asset.import_gltf", { {"path", m_gltfPathBuf} });
     ImGui::InputText("HDRI 路径", m_hdriPathBuf, sizeof(m_hdriPathBuf));
-    if (ImGui::Button("加载 HDRI")) m_commands.Execute("asset.load_hdri", { {"path", m_hdriPathBuf} });
+    if (ImGui::Button("加载 Poly Haven HDRI")) m_commands.Execute("asset.load_hdri", { {"path", m_hdriPathBuf} });
     ImGui::InputText("导出目录", m_exportDirBuf, sizeof(m_exportDirBuf));
     ImGui::End();
 }
 
 void EditorLayer::DrawConsoleAndAiPanel() {
+    if (!m_showConsole) return;
     ImGui::Begin("控制台与 AI 指令");
-    ImGui::InputTextMultiline("JSON-RPC", m_aiRpcBuf, sizeof(m_aiRpcBuf), ImVec2(-1, 56));
+    ImGui::InputTextMultiline("##JSON-RPC", m_aiRpcBuf, sizeof(m_aiRpcBuf), ImVec2(-1, 56));
     if (ImGui::Button("执行 AI 指令")) {
         try {
             const Json req = Json::parse(m_aiRpcBuf);
@@ -443,12 +715,7 @@ void EditorLayer::DrawConsoleAndAiPanel() {
     ImGui::End();
 }
 
-void EditorLayer::OnRenderUI(nvrhi::ITexture* backBuffer) {
-    if (!m_imguiInitialized || !backBuffer || !m_visible) return;
-
-    ImGui_ImplGlfw_NewFrame();
-    ImGui::NewFrame();
-
+void EditorLayer::BuildEditorUi() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->WorkPos);
     ImGui::SetNextWindowSize(vp->WorkSize);
@@ -462,7 +729,11 @@ void EditorLayer::OnRenderUI(nvrhi::ITexture* backBuffer) {
     ImGui::Begin("VIPTERRA_DockHost", nullptr, flags);
     ImGui::PopStyleVar(2);
 
-    ImGuiID dockId = ImGui::GetID("VIPTERRA_MainDock");
+    const ImGuiID dockId = ImGui::GetID("VIPTERRA_MainDock");
+    if (!m_dockLayoutInitialized) {
+        BuildDefaultDockLayout(dockId);
+        m_dockLayoutInitialized = true;
+    }
     ImGui::DockSpace(dockId, ImVec2(0.0f, 0.0f), ImGuiDockNodeFlags_None);
     DrawMenuBar();
     ImGui::End();
@@ -473,7 +744,14 @@ void EditorLayer::OnRenderUI(nvrhi::ITexture* backBuffer) {
     DrawInspectorPanel();
     DrawRenderSettingsPanel();
     DrawConsoleAndAiPanel();
+}
 
+void EditorLayer::OnRenderUI(nvrhi::ITexture* backBuffer) {
+    if (!m_imguiInitialized || !backBuffer || !m_visible) return;
+
+    ImGui_ImplGlfw_NewFrame();
+    ImGui::NewFrame();
+    BuildEditorUi();
     ImGui::Render();
     m_imguiBackend.RenderDrawData(ImGui::GetDrawData(), backBuffer);
 }
