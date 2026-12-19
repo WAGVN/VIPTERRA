@@ -54,6 +54,7 @@ _deps/
 /test_output/
 /screenshots_tmp/
 *.tmp
+imgui.ini
 
 # 操作系统元数据
 .DS_Store

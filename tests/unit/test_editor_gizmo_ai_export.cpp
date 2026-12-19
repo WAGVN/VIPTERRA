@@ -193,6 +193,7 @@ TEST_CASE("Editor - 中文字体加载与 NVRHI 离屏编辑器 UI 渲染验证"
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr; // 单元测试不向工作区写入 imgui.ini
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     io.DisplaySize = ImVec2(1280.0f, 720.0f);
     io.DeltaTime = 1.0f / 60.0f;
