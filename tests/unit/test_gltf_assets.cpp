@@ -52,13 +52,13 @@ TEST_CASE("Assets - glTF 2.0 (.glb) 写出、解析与材质纹理保留") {
     fs::remove_all("test_output", ec);
 }
 
-TEST_CASE("Assets - Poly Haven HDRI 环境贴图加载校验") {
-    if (!FileSystem::Exists("assets/hdri/studio_small_08_1k.hdr")) {
-        MESSAGE("跳过 HDRI 测试：未找到 assets/hdri/studio_small_08_1k.hdr");
+TEST_CASE("Assets - 自研 HDRI 环境贴图加载校验") {
+    if (!FileSystem::Exists("assets/hdri/monument_twilight.hdr")) {
+        MESSAGE("跳过 HDRI 测试：未找到 assets/hdri/monument_twilight.hdr");
         return;
     }
     ImageDataRGBA32F hdri;
-    REQUIRE(ImageIO::LoadHdriRGBA32F("assets/hdri/studio_small_08_1k.hdr", hdri));
+    REQUIRE(ImageIO::LoadHdriRGBA32F("assets/hdri/monument_twilight.hdr", hdri));
     CHECK(hdri.width > 0);
     CHECK(hdri.height > 0);
     CHECK(hdri.IsValid());

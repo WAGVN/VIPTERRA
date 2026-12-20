@@ -36,7 +36,7 @@ TEST_CASE("Serialization - 全组件场景往返与父子 UUID 还原") {
     col.boxHalfExtents = Vec3(0.5f, 1.0f, 0.5f);
 
     auto& audio = src.AddComponent<AudioSourceComponent>(child);
-    audio.clipPath = "assets/audio/chime.wav";
+    audio.clipPath = "assets/audio/sfx_plate_activate.wav";
     audio.loop = true;
 
     const std::string scenePath = "test_output/roundtrip_test.vscene";

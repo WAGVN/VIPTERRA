@@ -9,6 +9,7 @@
 #include "vipterra/core/FileSystem.h"
 #include "vipterra/core/Log.h"
 #include "vipterra/ecs/TransformSystem.h"
+#include "vipterra/platform/Window.h"
 #include "vipterra/renderer/SceneRenderer.h"
 
 #include <sol/sol.hpp>
@@ -134,6 +135,7 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
     lua.new_enum("PrimitiveMesh", "None", PrimitiveMeshType::None, "Cube", PrimitiveMeshType::Cube,
                  "Sphere", PrimitiveMeshType::Sphere, "Plane", PrimitiveMeshType::Plane,
                  "Cylinder", PrimitiveMeshType::Cylinder, "Capsule", PrimitiveMeshType::Capsule);
+    lua.new_enum("ProjectionType", "Perspective", ProjectionType::Perspective, "Orthographic", ProjectionType::Orthographic);
     lua.new_enum("TonemapMode", "ACES", TonemapMode::ACES, "Reinhard", TonemapMode::Reinhard, "Neutral", TonemapMode::Neutral);
 
     lua.new_usertype<PbrMaterialData>("Material",
@@ -158,7 +160,9 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
         "get_forward", &TransformComponent::GetForward
     );
     lua.new_usertype<CameraComponent>("CameraComponent",
+        "projection_type", &CameraComponent::projectionType,
         "fov", &CameraComponent::fovDegrees,
+        "ortho_size", &CameraComponent::orthoSize,
         "near_plane", &CameraComponent::nearPlane,
         "far_plane", &CameraComponent::farPlane,
         "is_primary", &CameraComponent::isPrimary
@@ -309,6 +313,12 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
     worldMod["get_children"] = [this](Entity e) {
         return m_ctx.world ? m_ctx.world->GetChildren(e) : std::vector<Entity>{};
     };
+    worldMod["get_primary_camera"] = [this]() {
+        return m_ctx.world ? m_ctx.world->GetPrimaryCamera() : Entity::Null();
+    };
+    worldMod["update_transforms"] = [this]() {
+        if (m_ctx.world) TransformSystem::UpdateAll(*m_ctx.world);
+    };
     worldMod["save_prefab"] = [this](Entity root, const std::string& path) {
         return m_ctx.world && SceneSerializer::SavePrefab(*m_ctx.world, root, path).ok;
     };
@@ -358,6 +368,9 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
     physMod["overlap_sphere"] = [this](const Vec3& center, float radius) {
         return m_ctx.physics ? m_ctx.physics->OverlapSphere(center, radius) : std::vector<Entity>{};
     };
+    physMod["teleport_body"] = [this](Entity e, const Vec3& pos, const Quat& rot) {
+        return (m_ctx.physics && m_ctx.world) && m_ctx.physics->TeleportBody(*m_ctx.world, e, pos, rot);
+    };
 
     // -------------------------------------------------------------------------
     // 6. Audio / Input / Renderer / Time / Log 模块
@@ -373,11 +386,23 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
     inputMod["is_key_down"] = [this](int key) { return m_ctx.input && m_ctx.input->IsKeyDown(key); };
     inputMod["is_key_pressed"] = [this](int key) { return m_ctx.input && m_ctx.input->IsKeyPressed(key); };
     inputMod["is_mouse_down"] = [this](int btn) { return m_ctx.input && m_ctx.input->IsMouseDown(btn); };
+    inputMod["is_mouse_pressed"] = [this](int btn) { return m_ctx.input && m_ctx.input->IsMousePressed(btn); };
+    inputMod["is_mouse_released"] = [this](int btn) { return m_ctx.input && m_ctx.input->IsMouseReleased(btn); };
     inputMod["get_mouse_position"] = [this]() { return m_ctx.input ? m_ctx.input->GetMousePosition() : Vec2(0.0f); };
     inputMod["get_mouse_delta"] = [this]() { return m_ctx.input ? m_ctx.input->GetMouseDelta() : Vec2(0.0f); };
+    inputMod["get_scroll_delta"] = [this]() { return m_ctx.input ? m_ctx.input->GetScrollDelta() : Vec2(0.0f); };
+    inputMod["get_window_size"] = [this]() {
+        if (m_ctx.window) return Vec2(static_cast<float>(m_ctx.window->GetWidth()), static_cast<float>(m_ctx.window->GetHeight()));
+        if (m_ctx.renderer) return Vec2(static_cast<float>(m_ctx.renderer->GetStats().viewportWidth), static_cast<float>(m_ctx.renderer->GetStats().viewportHeight));
+        return Vec2(1280.0f, 720.0f);
+    };
 
     auto keyMod = lua.create_named_table("Key");
     keyMod["Space"] = static_cast<int>(KeyCode::Space);
+    keyMod["Num1"] = static_cast<int>(KeyCode::Num1);
+    keyMod["Num2"] = static_cast<int>(KeyCode::Num2);
+    keyMod["Num3"] = static_cast<int>(KeyCode::Num3);
+    keyMod["Num4"] = static_cast<int>(KeyCode::Num4);
     keyMod["W"] = static_cast<int>(KeyCode::W);
     keyMod["A"] = static_cast<int>(KeyCode::A);
     keyMod["S"] = static_cast<int>(KeyCode::S);
@@ -386,7 +411,65 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
     keyMod["E"] = static_cast<int>(KeyCode::E);
     keyMod["R"] = static_cast<int>(KeyCode::R);
     keyMod["F"] = static_cast<int>(KeyCode::F);
+    keyMod["Tab"] = static_cast<int>(KeyCode::Tab);
+    keyMod["Enter"] = static_cast<int>(KeyCode::Enter);
+    keyMod["Left"] = static_cast<int>(KeyCode::Left);
+    keyMod["Right"] = static_cast<int>(KeyCode::Right);
+    keyMod["Up"] = static_cast<int>(KeyCode::Up);
+    keyMod["Down"] = static_cast<int>(KeyCode::Down);
     keyMod["Escape"] = static_cast<int>(KeyCode::Escape);
+
+    auto winMod = lua.create_named_table("Window");
+    winMod["set_title"] = [this](const std::string& title) {
+        if (m_ctx.window) m_ctx.window->SetTitle(title);
+    };
+
+    auto camMod = lua.create_named_table("Camera");
+    camMod["screen_to_ray"] = [this](float screenX, float screenY) -> sol::table {
+        sol::table tbl = m_impl->lua.create_table();
+        if (!m_ctx.world) {
+            tbl["origin"] = Vec3(0.0f);
+            tbl["direction"] = Vec3(0.0f, 0.0f, -1.0f);
+            return tbl;
+        }
+        const Entity camEnt = m_ctx.world->GetPrimaryCamera();
+        const auto* cam = m_ctx.world->GetComponent<CameraComponent>(camEnt);
+        if (!m_ctx.world->IsAlive(camEnt) || !cam) {
+            tbl["origin"] = Vec3(0.0f);
+            tbl["direction"] = Vec3(0.0f, 0.0f, -1.0f);
+            return tbl;
+        }
+
+        float w = 1280.0f, h = 720.0f;
+        if (m_ctx.window && m_ctx.window->GetWidth() > 0 && m_ctx.window->GetHeight() > 0) {
+            w = static_cast<float>(m_ctx.window->GetWidth());
+            h = static_cast<float>(m_ctx.window->GetHeight());
+        } else if (m_ctx.renderer && m_ctx.renderer->GetStats().viewportWidth > 0) {
+            w = static_cast<float>(m_ctx.renderer->GetStats().viewportWidth);
+            h = static_cast<float>(m_ctx.renderer->GetStats().viewportHeight);
+        }
+        const float aspect = std::max(0.01f, w / std::max(1.0f, h));
+        const float ndcX = (screenX / w) * 2.0f - 1.0f;
+        const float ndcY = 1.0f - (screenY / h) * 2.0f;
+
+        const Mat4 worldMat = TransformSystem::ComputeWorldMatrix(*m_ctx.world, camEnt);
+        const Vec3 camPos(worldMat[3]);
+        const Vec3 camRight = glm::normalize(Mat3(worldMat) * Vec3(1.0f, 0.0f, 0.0f));
+        const Vec3 camUp    = glm::normalize(Mat3(worldMat) * Vec3(0.0f, 1.0f, 0.0f));
+        const Vec3 camFwd   = glm::normalize(Mat3(worldMat) * Vec3(0.0f, 0.0f, -1.0f));
+
+        if (cam->projectionType == ProjectionType::Orthographic) {
+            const float halfH = cam->orthoSize * 0.5f;
+            const float halfW = halfH * aspect;
+            tbl["origin"] = camPos + camRight * (ndcX * halfW) + camUp * (ndcY * halfH);
+            tbl["direction"] = camFwd;
+        } else {
+            const float tanHalfFov = std::tan(glm::radians(cam->fovDegrees) * 0.5f);
+            tbl["origin"] = camPos;
+            tbl["direction"] = glm::normalize(camFwd + camRight * (ndcX * tanHalfFov * aspect) + camUp * (ndcY * tanHalfFov));
+        }
+        return tbl;
+    };
 
     auto rMod = lua.create_named_table("Renderer");
     rMod["set_exposure"] = [this](float v) { if (m_ctx.renderer) m_ctx.renderer->GetSettings().exposure = v; };

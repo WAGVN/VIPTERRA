@@ -280,7 +280,13 @@ bool GltfLoader::LoadFromFile(const std::string& path, GltfAsset& outAsset, std:
     }
 
     outAsset = GltfAsset{};
-    outAsset.sourcePath = FileSystem::NormalizePath(resolved);
+    // 优先使用相对于工作目录的可移植路径（包含 assets/ 时截取相对片段），保证 .vscene 跨机器复用
+    std::string portablePath = FileSystem::NormalizePath(path);
+    const std::size_t assetsPos = FileSystem::NormalizePath(resolved).rfind("/assets/");
+    if (assetsPos != std::string::npos) {
+        portablePath = FileSystem::NormalizePath(resolved).substr(assetsPos + 1);
+    }
+    outAsset.sourcePath = portablePath;
 
     // 1. 提取全部 mesh -> primitive 并记录每个 mesh 对应的 primitiveIndex 列表
     std::vector<std::vector<std::uint32_t>> meshToPrims(model.meshes.size());

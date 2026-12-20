@@ -12,10 +12,10 @@
 namespace vipterra {
 
 struct ProjectConfig {
-    std::string name = "VIPTERRA Game";
+    std::string name = "镜塔回响 - VIPTERRA";
     std::string version = "1.0.0";
-    std::string entryScene = "assets/scenes/integration_showcase.vscene";
-    std::string defaultHdri = "assets/hdri/studio_small_08_1k.hdr";
+    std::string entryScene = "assets/scenes/mirror_spire.vscene";
+    std::string defaultHdri = "assets/hdri/monument_twilight.hdr";
     int windowWidth = 1280;
     int windowHeight = 720;
     bool vsync = true;

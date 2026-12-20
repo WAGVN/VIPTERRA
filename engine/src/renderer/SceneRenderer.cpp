@@ -134,8 +134,8 @@ bool SceneRenderer::Initialize(VulkanContext* context, AssetManager* assets, std
         return false;
     }
 
-    // 默认优先加载内置 Poly Haven HDRI，缺失或失败时退回程序化保底天空
-    const std::string defaultHdri = "assets/hdri/studio_small_08_1k.hdr";
+    // 默认优先加载内置原创晨昏 HDRI，缺失或失败时退回程序化保底天空
+    const std::string defaultHdri = "assets/hdri/monument_twilight.hdr";
     bool iblReady = false;
     if (FileSystem::Exists(FileSystem::ResolveAssetPath(defaultHdri))) {
         iblReady = LoadHdriEnvironment(defaultHdri);
@@ -956,6 +956,8 @@ void SceneRenderer::RenderScene(World& world, const CameraViewOverride* cameraOv
     // Pass 4：Main HDR Forward PBR Pass
     // -------------------------------------------------------------------------
     cmd->clearTextureFloat(m_hdrColorTex, nvrhi::AllSubresources, nvrhi::Color(clearColor.r, clearColor.g, clearColor.b, clearColor.a));
+    // 清除 Prepass 深度以消除正交投影下的浮点深度冲突条纹（Pass 3 已完成 SSAO 采样）
+    cmd->clearDepthStencilTexture(m_mainDepthTex, nvrhi::AllSubresources, true, 1.0f, false, 0);
 
     SceneUboData sceneData{};
     sceneData.viewProj = viewProj;

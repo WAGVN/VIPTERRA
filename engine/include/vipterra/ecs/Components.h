@@ -192,7 +192,7 @@ struct LightComponent {
 
 /// 7. 环境与 IBL 照明组件（默认接入 Poly Haven HDRI 素材）
 struct EnvironmentComponent {
-    std::string hdriPath = "assets/hdri/studio_small_08_1k.hdr";
+    std::string hdriPath = "assets/hdri/monument_twilight.hdr";
     float intensity = 1.0f;
     float skyboxExposure = 1.0f;
     float rotationYawDeg = 0.0f;

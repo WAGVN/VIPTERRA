@@ -158,7 +158,11 @@ endif()
 # 资产生成工具（仅开发态使用）
 # ==============================================================================
 if(VIPTERRA_BUILD_TOOLS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/asset_gen/main_asset_gen.cpp")
-    add_executable(vipterra_asset_gen "${CMAKE_CURRENT_SOURCE_DIR}/tools/asset_gen/main_asset_gen.cpp")
+    file(GLOB VIPTERRA_ASSET_GEN_SOURCES CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/asset_gen/*.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/asset_gen/*.cpp"
+    )
+    add_executable(vipterra_asset_gen ${VIPTERRA_ASSET_GEN_SOURCES})
     vipterra_configure_target(vipterra_asset_gen)
     target_link_libraries(vipterra_asset_gen PRIVATE vipterra_core)
     set_target_properties(vipterra_asset_gen PROPERTIES FOLDER "Tools")

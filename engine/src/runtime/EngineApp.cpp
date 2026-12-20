@@ -80,6 +80,7 @@ bool EngineApp::Initialize(const EngineConfig& config) {
     sctx.clock = &m_clock;
     sctx.assets = &m_assets;
     sctx.renderer = &m_renderer;
+    sctx.window = &m_window;
     if (!m_scripts.Initialize(sctx)) {
         VIPTERRA_LOG_ERROR("EngineApp", "ScriptEngine 初始化失败");
         Shutdown();

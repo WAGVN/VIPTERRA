@@ -26,6 +26,9 @@ struct AudioEngine::Impl {
         bool initialized = false;
     };
     std::unordered_map<std::uint64_t, std::unique_ptr<ActiveSound>> entitySounds;
+    static constexpr std::size_t kOneShotPoolSize = 16;
+    ActiveSound oneShotPool[kOneShotPoolSize];
+    std::size_t nextOneShotSlot = 0;
 };
 
 AudioEngine::AudioEngine() : m_impl(std::make_unique<Impl>()) {}
@@ -166,9 +169,40 @@ bool AudioEngine::PlayOneShot(const std::string& clipPath, float volume, const V
     if (!m_initialized || clipPath.empty()) return false;
     const std::string resolved = FileSystem::ResolveAssetPath(clipPath);
     if (!FileSystem::Exists(resolved)) return false;
-    (void)volume;
-    (void)worldPos;
-    return ma_engine_play_sound(&m_impl->engine, resolved.c_str(), nullptr) == MA_SUCCESS;
+
+    // 选用已播完的空闲槽位或按环形指针覆盖最旧槽位，实现真实独立音量与 3D 定位
+    Impl::ActiveSound* slot = nullptr;
+    for (std::size_t i = 0; i < Impl::kOneShotPoolSize; ++i) {
+        const std::size_t idx = (m_impl->nextOneShotSlot + i) % Impl::kOneShotPoolSize;
+        auto& candidate = m_impl->oneShotPool[idx];
+        if (!candidate.initialized || ma_sound_is_playing(&candidate.sound) == MA_FALSE) {
+            slot = &candidate;
+            m_impl->nextOneShotSlot = (idx + 1) % Impl::kOneShotPoolSize;
+            break;
+        }
+    }
+    if (!slot) {
+        slot = &m_impl->oneShotPool[m_impl->nextOneShotSlot];
+        m_impl->nextOneShotSlot = (m_impl->nextOneShotSlot + 1) % Impl::kOneShotPoolSize;
+    }
+    if (slot->initialized) {
+        ma_sound_uninit(&slot->sound);
+        slot->initialized = false;
+    }
+
+    if (ma_sound_init_from_file(&m_impl->engine, resolved.c_str(), MA_SOUND_FLAG_DECODE, nullptr, nullptr, &slot->sound) != MA_SUCCESS) {
+        return false;
+    }
+    slot->initialized = true;
+    slot->clipPath = resolved;
+    ma_sound_set_volume(&slot->sound, std::max(0.0f, volume));
+    if (worldPos) {
+        ma_sound_set_spatialization_enabled(&slot->sound, MA_TRUE);
+        ma_sound_set_position(&slot->sound, worldPos->x, worldPos->y, worldPos->z);
+    } else {
+        ma_sound_set_spatialization_enabled(&slot->sound, MA_FALSE);
+    }
+    return ma_sound_start(&slot->sound) == MA_SUCCESS;
 }
 
 void AudioEngine::SetMasterVolume(float volume) {
@@ -184,6 +218,12 @@ void AudioEngine::StopAll() {
         if (kv.second && kv.second->initialized) {
             ma_sound_uninit(&kv.second->sound);
             kv.second->initialized = false;
+        }
+    }
+    for (auto& slot : m_impl->oneShotPool) {
+        if (slot.initialized) {
+            ma_sound_uninit(&slot.sound);
+            slot.initialized = false;
         }
     }
     m_impl->entitySounds.clear();

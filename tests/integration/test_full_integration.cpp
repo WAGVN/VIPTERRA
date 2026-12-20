@@ -1,13 +1,12 @@
 /**
  * @file test_full_integration.cpp
- * @brief VIPTERRA 全功能端到端集成测试
+ * @brief 《镜塔回响》(Echoes of the Mirror Spire) 全流程自动化通关与渲染集成测试
  * @details
  *  完整验证：
- *   1. 加载全功能集成场景 assets/scenes/integration_showcase.vscene
- *   2. 真实运行 NVRHI-Vulkan + JoltPhysics + miniaudio + Lua 90 帧
- *   3. 验证全部 Lua API 套件 100% 通过、物理落体与碰撞/触发器回调触发、零验证错误
- *   4. 导出 3 张关键截帧供人工视觉核验（完整 PBR+IBL+软阴影+SSAO+ACES / 关闭 SSAO / 编辑器 Gizmo 视角）
- *   5. 端到端 AI JSON-RPC 独立完成：建场景 -> 导入 glTF -> 加载 HDRI -> 物理步进 -> 截帧 -> 导出纯发布游戏 -> 冒烟运行通过
+ *   1. 加载自研精品纪念碑谷风关卡 assets/scenes/mirror_spire.vscene
+ *   2. 依次完成全四幕真实解谜通关（星盘旋转 -> 符文升桥 -> 错觉桥I -> 回响分身压开关 -> 图腾电梯 -> 90°相机折叠 -> 错觉桥II -> 登顶圣坛）
+ *   3. 导出 4 张高清关键游戏截帧（开篇全景 / 错觉桥I对齐 / 90°折叠与错觉桥II / 登顶星瓣祝祷）供视觉核验
+ *   4. 验证全部核心引擎模块零错误运行，并通过 AI JSON-RPC 独立完成建场与纯净发布游戏导出冒烟测试
  */
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
@@ -25,8 +24,10 @@
 #endif
 
 #include <cmath>
+#include <filesystem>
 
 using namespace vipterra;
+namespace fs = std::filesystem;
 
 namespace {
 double MeanAbsDiff(const ImageDataRGBA8& a, const ImageDataRGBA8& b) {
@@ -37,18 +38,30 @@ double MeanAbsDiff(const ImageDataRGBA8& a, const ImageDataRGBA8& b) {
     }
     return sum / static_cast<double>(a.pixels.size());
 }
+
+void ExecAndSync(EngineApp& app, const std::string& luaCode, int ticks = 4) {
+    const Result r = app.GetScripts().ExecuteString(luaCode);
+    INFO("Lua Code: " << luaCode << " Err: " << r.message);
+    REQUIRE(r.ok);
+    REQUIRE(app.GetScripts().ExecuteString("mv_api_instant_sync()").ok);
+    for (int i = 0; i < ticks; ++i) {
+        REQUIRE(app.TickFrame(1.0f / 60.0f));
+    }
+}
 } // namespace
 
-TEST_CASE("Integration - 全功能场景 90 帧完整运行与多视角视觉截帧") {
-    REQUIRE(FileSystem::Exists("assets/scenes/integration_showcase.vscene"));
-    REQUIRE(FileSystem::Exists("assets/hdri/studio_small_08_1k.hdr"));
-    REQUIRE(FileSystem::Exists("assets/models/pbr_showcase_orb.glb"));
+TEST_CASE("Integration - 《镜塔回响》全四幕解谜通关与多视角视觉截帧") {
+    REQUIRE(FileSystem::Exists("assets/scenes/mirror_spire.vscene"));
+    REQUIRE(FileSystem::Exists("assets/hdri/monument_twilight.hdr"));
+    REQUIRE(FileSystem::Exists("assets/models/mv_altar_monument.glb"));
+    REQUIRE(FileSystem::Exists("assets/prefabs/star_petal.vprefab"));
+    REQUIRE(FileSystem::Exists("assets/scripts/mirror_spire_game.lua"));
 
     EngineConfig cfg;
-    cfg.project.name = "VIPTERRA Integration";
-    cfg.project.entryScene = "assets/scenes/integration_showcase.vscene";
-    cfg.project.windowWidth = 960;
-    cfg.project.windowHeight = 540;
+    cfg.project.name = "Echoes of the Mirror Spire";
+    cfg.project.entryScene = "assets/scenes/mirror_spire.vscene";
+    cfg.project.windowWidth = 1280;
+    cfg.project.windowHeight = 720;
     cfg.headless = true;
     cfg.enableValidation = true;
     cfg.enableAudioNullFallback = true;
@@ -57,77 +70,86 @@ TEST_CASE("Integration - 全功能场景 90 帧完整运行与多视角视觉截
     EngineApp app;
     REQUIRE(app.Initialize(cfg));
 
-    // 导入 glTF PBR 模型到场景中心，验证完整纹理与法线贴图渲染效果
-    const Entity orb = app.GetAssets().ImportGltfIntoWorld(app.GetWorld(), "assets/models/pbr_showcase_orb.glb", "ShowcaseOrb");
-    REQUIRE(app.GetWorld().IsAlive(orb));
-    app.GetWorld().GetComponent<TransformComponent>(orb)->position = Vec3(0.0f, 0.95f, 0.2f);
-    TransformSystem::UpdateAll(app.GetWorld());
-
-    // 监听物理碰撞与触发器事件
-    int collisionCount = 0;
-    int triggerCount = 0;
-    app.GetEventBus().Subscribe<PhysicsContactEvent>([&](const PhysicsContactEvent& ev) {
-        if (ev.type == PhysicsEventType::CollisionEnter) ++collisionCount;
-        if (ev.type == PhysicsEventType::TriggerEnter) ++triggerCount;
-    });
-
-    const Entity fallingBall = app.GetWorld().FindEntityByName("FallingPhysicsBall");
-    REQUIRE(app.GetWorld().IsAlive(fallingBall));
-    const float startY = app.GetWorld().GetComponent<TransformComponent>(fallingBall)->position.y;
-
-    for (int i = 0; i < 90; ++i) {
-        REQUIRE(app.TickFrame(1.0f / 60.0f));
-    }
-
-    // 1. 校验 Lua 全 API 集成测试套件 100% 通过
-    CHECK(app.GetScripts().GetGlobalBool("g_suite_created"));
-    CHECK(app.GetScripts().GetGlobalBool("g_suite_started"));
-    CHECK(app.GetScripts().GetGlobalBool("g_suite_api_checked"));
-    CHECK(app.GetScripts().GetGlobalNumber("g_suite_passed") >= 18.0);
-    CHECK(app.GetScripts().GetGlobalNumber("g_suite_failed") == 0.0);
-    CHECK(app.GetScripts().GetErrorCount() == 0);
-
-    // 2. 校验真实 Jolt 物理落体、碰撞与触发器回调
-    const float endY = app.GetWorld().GetComponent<TransformComponent>(fallingBall)->position.y;
-    CHECK(endY < startY - 2.0f);
-    CHECK(collisionCount >= 1);
-    CHECK(triggerCount >= 1);
-
-    // 3. 导出完整 PBR + Poly Haven IBL + 软阴影 + SSAO + ACES 截帧
     app.GetRenderer().GetSettings().enableShadows = true;
     app.GetRenderer().GetSettings().enableSSAO = true;
     app.GetRenderer().GetSettings().tonemapMode = TonemapMode::ACES;
+
+    // 预热运行 10 帧并截取开篇全景
+    for (int i = 0; i < 10; ++i) {
+        REQUIRE(app.TickFrame(1.0f / 60.0f));
+    }
     app.GetRenderer().RenderScene(app.GetWorld());
-    ImageDataRGBA8 imgFull;
-    REQUIRE(app.GetRenderer().ReadbackOutputRGBA8(imgFull));
-    REQUIRE(app.GetRenderer().CaptureViewportToPng("test_output/integration_pbr_full.png"));
+    ImageDataRGBA8 imgOpen;
+    REQUIRE(app.GetRenderer().ReadbackOutputRGBA8(imgOpen));
+    REQUIRE(app.GetRenderer().CaptureViewportToPng("test_output/mv_shot_1_opening.png"));
 
-    // 4. 关闭 SSAO 对比截帧
-    app.GetRenderer().GetSettings().enableSSAO = false;
+    // ---------------- 第一幕：涉过南水榭 -> 西廊激活符文 I ----------------
+    ExecAndSync(app, R"(assert(mv_api_move_to("West_Plate")))");
+    CHECK(app.GetScripts().GetGlobalBool("g_mv_plate1_active"));
+    CHECK(app.GetScripts().GetGlobalString("g_mv_hero_node") == "West_Plate");
+
+    // 退回门廊，顺时针旋转星盘 (+1 -> 步态 1) 连通北桥与石阶
+    ExecAndSync(app, R"(assert(mv_api_move_to("West_Gate")))");
+    ExecAndSync(app, R"(mv_api_rotate_rotor(1))");
+    CHECK(app.GetScripts().GetGlobalNumber("g_mv_rotor_step") == doctest::Approx(1.0));
+
+    // ---------------- 第二幕：登北阶 -> 二度转盘合龙高空悬梁 -> 抵错觉端点 A ----------------
+    ExecAndSync(app, R"(assert(mv_api_move_to("North_m3_m4")))");
+    ExecAndSync(app, R"(mv_api_rotate_rotor(1))");
+    CHECK(app.GetScripts().GetGlobalNumber("g_mv_rotor_step") == doctest::Approx(2.0));
+    ExecAndSync(app, R"(assert(mv_api_move_to("Mid_IllusionA")))");
     app.GetRenderer().RenderScene(app.GetWorld());
-    ImageDataRGBA8 imgNoSsao;
-    REQUIRE(app.GetRenderer().ReadbackOutputRGBA8(imgNoSsao));
-    REQUIRE(app.GetRenderer().CaptureViewportToPng("test_output/integration_no_ssao.png"));
-    CHECK(MeanAbsDiff(imgFull, imgNoSsao) > 0.2);
+    REQUIRE(app.GetRenderer().CaptureViewportToPng("test_output/mv_shot_2_illusion1.png"));
 
-    // 5. 导出带编辑器网格与 3D 变换 Gizmo 的视图截帧
-#ifdef VIPTERRA_HAS_EDITOR_TESTS
-    app.GetRenderer().GetSettings().enableSSAO = true;
-    app.GetRenderer().GetSettings().drawGrid = true;
-    editor::TransformGizmo gizmo;
-    gizmo.SetMode(editor::GizmoMode::Translate);
-    DebugDraw dbg;
-    gizmo.Draw(dbg, *app.GetWorld().GetComponent<TransformComponent>(orb), Vec3(0.0f, 2.8f, 7.6f));
-    app.GetRenderer().RenderScene(app.GetWorld(), nullptr, &dbg);
-    REQUIRE(app.GetRenderer().CaptureViewportToPng("test_output/integration_editor_gizmo.png"));
-#endif
+    // 跨越埃舍尔错觉桥 I 登上珊瑚露台，布置回响分身压住金符文 II
+    ExecAndSync(app, R"(assert(mv_api_move_to("Terrace_B")))");
+    CHECK(app.GetScripts().GetGlobalBool("g_mv_illusion1_used"));
 
+    ExecAndSync(app, R"(assert(mv_api_move_to("Terrace_PlateWing")))");
+    CHECK(app.GetScripts().GetGlobalBool("g_mv_plate2_held"));
+    ExecAndSync(app, R"(mv_api_toggle_echo())");
+    CHECK(app.GetScripts().GetGlobalBool("g_mv_echo_active"));
+
+    // 艾拉行至露台东端，由分身持续稳压金符文 II
+    ExecAndSync(app, R"(assert(mv_api_move_to("Terrace_E")))");
+    CHECK(app.GetScripts().GetGlobalBool("g_mv_plate2_held"));
+
+    // ---------------- 第三幕：图腾棱柱载人升顶 -> 90°相机空间折叠（方位 1 = 135°）----------------
+    ExecAndSync(app, R"(mv_api_move_totem(1))");
+    CHECK(app.GetScripts().GetGlobalNumber("g_mv_totem_level") == doctest::Approx(4.0));
+    ExecAndSync(app, R"(assert(mv_api_move_to("TotemLift")))");
+    ExecAndSync(app, R"(mv_api_move_totem(1))");
+    CHECK(app.GetScripts().GetGlobalNumber("g_mv_totem_level") == doctest::Approx(5.0));
+
+    ExecAndSync(app, R"(mv_api_set_angle(1))");
+    CHECK(app.GetScripts().GetGlobalNumber("g_mv_camera_angle") == doctest::Approx(1.0));
+    app.GetRenderer().RenderScene(app.GetWorld());
+    ImageDataRGBA8 imgFold;
+    REQUIRE(app.GetRenderer().ReadbackOutputRGBA8(imgFold));
+    REQUIRE(app.GetRenderer().CaptureViewportToPng("test_output/mv_shot_3_fold_illusion2.png"));
+    CHECK(MeanAbsDiff(imgOpen, imgFold) > 2.0);
+
+    // ---------------- 第四幕：跨越错觉桥 II -> 登顶星晷圣坛触发星瓣雨 ----------------
+    ExecAndSync(app, R"(assert(mv_api_move_to("Summit_BridgeD")))");
+    CHECK(app.GetScripts().GetGlobalBool("g_mv_illusion2_used"));
+
+    ExecAndSync(app, R"(assert(mv_api_move_to("Summit_Altar")))", 30);
+    app.GetRenderer().RenderScene(app.GetWorld());
+    REQUIRE(app.GetRenderer().CaptureViewportToPng("test_output/mv_shot_4_victory.png"));
+
+    CHECK(app.GetScripts().GetGlobalBool("g_mv_victory"));
+    CHECK(app.GetScripts().GetGlobalBool("g_mv_illusion1_used"));
+    CHECK(app.GetScripts().GetGlobalBool("g_mv_illusion2_used"));
+    CHECK(app.GetScripts().GetGlobalBool("g_mv_echo_active"));
+    CHECK(app.GetScripts().GetGlobalNumber("g_mv_star_petals_spawned") >= 12.0);
+    CHECK(app.GetScripts().GetErrorCount() == 0);
     CHECK(app.GetVulkan().GetValidationErrorCount() == 0);
+
     app.Shutdown();
 }
 
 #ifdef VIPTERRA_HAS_EDITOR_TESTS
-TEST_CASE("Integration - AI 代理全自动工作流与独立发布游戏导出运行验证") {
+TEST_CASE("Integration - AI 代理全自动工作流与《镜塔回响》独立游戏导出冒烟验证") {
     EngineConfig cfg;
     cfg.headless = true;
     cfg.enableAudioNullFallback = true;
@@ -154,23 +176,23 @@ TEST_CASE("Integration - AI 代理全自动工作流与独立发布游戏导出�
     };
 
     rpc("scene.new", {});
-    rpc("entity.create", { {"name", "MainCam"}, {"position", {0, 2.5, 6.5}}, {"components", { {"Camera", { {"isPrimary", true} }} }} });
+    rpc("entity.create", { {"name", "MainCam"}, {"position", {4.5, 4.5, 4.5}}, {"components", { {"Camera", { {"isPrimary", true} }} }} });
     rpc("entity.create", { {"name", "Sun"}, {"components", { {"Transform", { {"eulerDegrees", {-45, 30, 0}} }}, {"Light", { {"type", 0}, {"intensity", 3.2}, {"castShadows", true} }} }} });
-    rpc("entity.create", { {"name", "Env"}, {"components", { {"Environment", { {"hdriPath", "assets/hdri/studio_small_08_1k.hdr"} }} }} });
-    rpc("asset.import_gltf", { {"path", "assets/models/pbr_crate.glb"}, {"name", "HeroCrate"}, {"position", {0, 1.5, 0}} });
-    rpc("component.set", { {"name", "HeroCrate"}, {"component", "RigidBody"}, {"data", { {"motionType", 1}, {"mass", 2.0} }} });
-    rpc("component.set", { {"name", "HeroCrate"}, {"component", "Collider"}, {"data", { {"shapeType", 0}, {"boxHalfExtents", {0.5, 0.5, 0.5}} }} });
-    rpc("sim.step", { {"frames", 30} });
+    rpc("entity.create", { {"name", "Env"}, {"components", { {"Environment", { {"hdriPath", "assets/hdri/monument_twilight.hdr"} }} }} });
+    rpc("asset.import_gltf", { {"path", "assets/models/mv_altar_monument.glb"}, {"name", "AltarSample"}, {"position", {0, 0.5, 0}} });
+    rpc("component.set", { {"name", "AltarSample"}, {"component", "RigidBody"}, {"data", { {"motionType", 0} }} });
+    rpc("component.set", { {"name", "AltarSample"}, {"component", "Collider"}, {"data", { {"shapeType", 0}, {"boxHalfExtents", {0.5, 0.5, 0.5}} }} });
+    rpc("sim.step", { {"frames", 20} });
     rpc("scene.save", { {"path", "test_output/ai_generated.vscene"} });
     rpc("renderer.capture_screenshot", { {"path", "test_output/integration_ai_workflow.png"} });
 
     if (!editor::GameExporter::LocateShippingRuntimeBinary().empty()) {
         const auto exportRes = rpc("project.export_game", {
-            {"gameName", "VipterraAiGame"},
-            {"entryScene", "assets/scenes/integration_showcase.vscene"},
+            {"gameName", "EchoesOfTheMirrorSpire"},
+            {"entryScene", "assets/scenes/mirror_spire.vscene"},
             {"outputDir", "export_test"},
             {"smokeTest", true},
-            {"smokeTestFrames", 6}
+            {"smokeTestFrames", 8}
         });
         CHECK(exportRes["exported"].get<bool>());
         CHECK(exportRes["smokeTestPassed"].get<bool>());

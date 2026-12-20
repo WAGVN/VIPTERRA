@@ -36,12 +36,29 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.
 # 2. 编译全部目标（Windows MSVC / Linux / macOS 通用）
 cmake --build build --config Release --parallel
 
-# 3. 生成内置标准演示资产（.glb / .wav / .vprefab / .vscene）
+# 3. 生成《镜塔回响》全部原创 3D 美术、HDRI、音乐与关卡资产
 ./build/bin/Release/vipterra_asset_gen   # Linux/macOS 为 ./build/bin/vipterra_asset_gen
 
-# 4. 运行全部单元测试与全功能集成测试
+# 4. 启动《镜塔回响》纯发布态游戏，或运行全量单元测试与全四幕集成测试
+./build/bin/Release/vipterra_runtime --project game.vipproj
 ctest --test-dir build -C Release --output-on-failure
 ```
+
+---
+
+## 内置完整 3D 游戏：《镜塔回响》(Echoes of the Mirror Spire)
+
+围绕 VIPTERRA 引擎打造的单关深度纪念碑谷风立体解谜游戏，包含 **16 套自研多材质 PBR `.glb` 模型**、**256×256 程序化大理石/拉丝黄金/丝滑水面纹理**、**1024×512 晨昏 Radiance HDRI 天空盒** 与 **10 首立体声 D Lydian 空灵配乐/拟音**：
+
+- **等距正交视口与 90° 空间折叠**：按 `A / D`（或 `1-4`）绕神庙中轴线在 4 个精确等距视角间折叠；仅在指定视角下，高低错层的断桥会在屏幕空间呈现出 **0 像素接缝的埃舍尔视错觉连通**。
+- **旋转星盘与图腾棱柱**：鼠标点击中央星盘旋钮（或按 `Q / E`）旋转跨层星盘通道；点击东侧图腾（或按 `W / S`）将其在三档高度间升降，载着主角艾拉跨层通行。
+- **回响水晶分身协奏**：到达高空珊瑚露台后按 `Space` 在金符文开关 `Plate_Gold` 处留下回响水晶分身，吸引渡鸦守卫目光并持续锁定顶层黄金悬臂桥。
+- **操作指南**：
+  - `鼠标左键`：正交射线智能寻路行走、点击星盘旋转或点击图腾升降
+  - `A / D` 或 `← / →` 或 `1-4`：90° 等距视口空间折叠
+  - `Q / E`：逆时针 / 顺时针旋转中央星盘桥
+  - `W / S` 或 `↑ / ↓`：升降东侧图腾棱柱
+  - `Space`：在当前地砖放置或收回回响水晶分身
 
 ---
 
@@ -49,4 +66,4 @@ ctest --test-dir build -C Release --output-on-failure
 
 - [VIPTERRA 开发规范（AGENTS.md）](AGENTS.md)
 - [VIPTERRA 中文使用说明书](docs/VIPTERRA使用说明书.md)
-- [Poly Haven HDRI 资源归属说明](assets/hdri/ATTRIBUTION.md)
+- [原创 HDRI 环境贴图说明](assets/hdri/ATTRIBUTION.md)

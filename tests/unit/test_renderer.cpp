@@ -59,7 +59,7 @@ TEST_CASE("Renderer - PBR + Poly Haven IBL + 软阴影 + SSAO + ToneMap 完整�
     World world;
     Entity env = world.CreateEntity("Env");
     auto& envComp = world.AddComponent<EnvironmentComponent>(env);
-    envComp.hdriPath = "assets/hdri/studio_small_08_1k.hdr";
+    envComp.hdriPath = "assets/hdri/monument_twilight.hdr";
     envComp.intensity = 0.75f;
     envComp.skyboxExposure = 0.55f;
 

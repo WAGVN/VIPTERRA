@@ -11,8 +11,8 @@
 namespace vipterra::editor {
 
 struct ExportOptions {
-    std::string gameName = "MyVipterraGame";
-    std::string entryScene = "assets/scenes/integration_showcase.vscene";
+    std::string gameName = "EchoesOfTheMirrorSpire";
+    std::string entryScene = "assets/scenes/mirror_spire.vscene";
     std::string outputDir = "export_test";
     std::string runtimeBinaryOverride; // 可选：显式指定编译好的 vipterra_runtime 路径
     std::string assetsSourceDir = "assets";

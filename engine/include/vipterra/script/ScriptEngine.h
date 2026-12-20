@@ -23,6 +23,7 @@ namespace vipterra {
 
 class AssetManager;
 class SceneRenderer;
+class Window;
 
 struct ScriptContext {
     World* world = nullptr;
@@ -32,6 +33,7 @@ struct ScriptContext {
     Clock* clock = nullptr;
     AssetManager* assets = nullptr;
     SceneRenderer* renderer = nullptr;
+    Window* window = nullptr;
 };
 
 class ScriptEngine {

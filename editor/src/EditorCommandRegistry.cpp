@@ -594,8 +594,8 @@ void EditorCommandRegistry::RegisterDefaults(const EditorStateRefs& refs) {
         { {"gameName", "string"}, {"entryScene", "string"}, {"outputDir", "string"}, {"smokeTest", "bool?"} },
         [](const Json& p) -> Json {
             ExportOptions opt;
-            opt.gameName = p.value("gameName", "VipterraGame");
-            opt.entryScene = p.value("entryScene", "assets/scenes/integration_showcase.vscene");
+            opt.gameName = p.value("gameName", "EchoesOfTheMirrorSpire");
+            opt.entryScene = p.value("entryScene", "assets/scenes/mirror_spire.vscene");
             opt.outputDir = p.value("outputDir", "export_test");
             opt.runSmokeTest = p.value("smokeTest", false);
             if (p.contains("smokeTestFrames")) opt.smokeTestFrames = p["smokeTestFrames"].get<int>();

@@ -41,16 +41,32 @@ void AssetManager::RegisterMesh(const std::string& key, MeshData mesh) {
 }
 
 const MeshData* AssetManager::GetMesh(const std::string& key, PrimitiveMeshType primitive) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (!key.empty()) {
-        if (auto it = m_meshes.find(key); it != m_meshes.end()) {
-            return &it->second;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!key.empty()) {
+            if (auto it = m_meshes.find(key); it != m_meshes.end()) {
+                return &it->second;
+            }
+        }
+        if (primitive != PrimitiveMeshType::None) {
+            const std::string pKey = PrimitiveKey(primitive);
+            if (auto it = m_meshes.find(pKey); it != m_meshes.end()) {
+                return &it->second;
+            }
         }
     }
-    if (primitive != PrimitiveMeshType::None) {
-        const std::string pKey = PrimitiveKey(primitive);
-        if (auto it = m_meshes.find(pKey); it != m_meshes.end()) {
-            return &it->second;
+
+    // 支持直接从 .vscene 中反序列化的 "gltf_mesh://<path>#..." 键按需懒加载对应 glTF 模型
+    constexpr const char* kMeshPrefix = "gltf_mesh://";
+    if (key.rfind(kMeshPrefix, 0) == 0) {
+        const std::size_t start = std::strlen(kMeshPrefix);
+        const std::size_t hashPos = key.find('#', start);
+        const std::string gltfPath = (hashPos != std::string::npos) ? key.substr(start, hashPos - start) : key.substr(start);
+        if (!gltfPath.empty() && LoadGltf(gltfPath)) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (auto it = m_meshes.find(key); it != m_meshes.end()) {
+                return &it->second;
+            }
         }
     }
     return nullptr;
@@ -100,6 +116,21 @@ const ImageDataRGBA8* AssetManager::GetTexture(const std::string& key, bool srgb
         if (auto it = m_textures.find(key); it != m_textures.end()) {
             return &it->second;
         }
+    }
+
+    // 支持直接从 .vscene 中反序列化的 "gltf_tex://<path>#<idx>" 键按需懒加载内嵌纹理
+    constexpr const char* kTexPrefix = "gltf_tex://";
+    if (key.rfind(kTexPrefix, 0) == 0) {
+        const std::size_t start = std::strlen(kTexPrefix);
+        const std::size_t hashPos = key.find('#', start);
+        const std::string gltfPath = (hashPos != std::string::npos) ? key.substr(start, hashPos - start) : key.substr(start);
+        if (!gltfPath.empty() && LoadGltf(gltfPath)) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (auto it = m_textures.find(key); it != m_textures.end()) {
+                return &it->second;
+            }
+        }
+        return nullptr;
     }
 
     // 未命中内嵌纹理缓存时，按磁盘文件加载

@@ -19,7 +19,7 @@ enum class TonemapMode : std::uint8_t {
 struct RenderSettings {
     bool enableShadows = true;
     std::uint32_t shadowMapResolution = 2048;
-    float shadowOrthoSize = 18.0f;
+    float shadowOrthoSize = 22.0f;
     float shadowBias = 0.002f;
 
     bool enableSSAO = true;

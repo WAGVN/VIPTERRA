@@ -154,7 +154,7 @@ TEST_CASE("Editor - GameExporter 导出纯发布可执行游戏并独立启动�
 
     ExportOptions opt;
     opt.gameName = "SmokeGame";
-    opt.entryScene = "assets/scenes/integration_showcase.vscene";
+    opt.entryScene = "assets/scenes/mirror_spire.vscene";
     opt.outputDir = "export_test";
     opt.runSmokeTest = true;
     opt.smokeTestFrames = 5;
@@ -180,7 +180,7 @@ TEST_CASE("Editor - 中文字体加载与 NVRHI 离屏编辑器 UI 渲染验证"
     cfg.enableValidation = true;
     cfg.project.windowWidth = 1280;
     cfg.project.windowHeight = 720;
-    cfg.project.entryScene = "assets/scenes/integration_showcase.vscene";
+    cfg.project.entryScene = "assets/scenes/mirror_spire.vscene";
     cfg.startPlaying = false;
 
     EngineApp app;

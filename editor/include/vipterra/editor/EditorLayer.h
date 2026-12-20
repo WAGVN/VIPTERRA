@@ -106,9 +106,9 @@ private:
     TransformComponent m_gizmoStartSnapshot;
 
     // UI 输入缓冲
-    char m_scenePathBuf[256] = "assets/scenes/integration_showcase.vscene";
-    char m_gltfPathBuf[256] = "assets/models/pbr_showcase_orb.glb";
-    char m_hdriPathBuf[256] = "assets/hdri/studio_small_08_1k.hdr";
+    char m_scenePathBuf[256] = "assets/scenes/mirror_spire.vscene";
+    char m_gltfPathBuf[256] = "assets/models/mv_altar_monument.glb";
+    char m_hdriPathBuf[256] = "assets/hdri/monument_twilight.hdr";
     char m_exportDirBuf[256] = "export_test";
     char m_aiRpcBuf[1024] = "{\"method\":\"scene.summary\",\"params\":{}}";
     std::string m_aiLastOutput;

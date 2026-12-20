@@ -30,7 +30,7 @@ VIPTERRA 严格执行**运行时与编辑器解耦**设计：
 | `vipterra_editor` | 可执行文件 | 独立 3D 编辑器（支持 GUI、Batch、Stdio、HTTP 四种模式） | 是 |
 | `vipterra_runtime` | 可执行文件 | **纯发布态运行时**（`VIPTERRA_ENABLE_EDITOR=0`, `VIPTERRA_SHIPPING=1`），可直接对外分发 | **否** |
 | `vipterra_runtime_dev` | 可执行文件 | 开发态运行时（`VIPTERRA_ENABLE_EDITOR=1`），内嵌编辑器，按 `F1` 开关 | 是 |
-| `vipterra_asset_gen` | 可执行文件 | 生成标准 PBR `.glb`、`.wav`、`.vprefab` 与 `.vscene` 演示资产 | 否 |
+| `vipterra_asset_gen` | 可执行文件 | 生成《镜塔回响》全部自研 PBR `.glb`、`.hdr`、`.wav`、`.vprefab` 与 `.vscene` 关卡资产 | 否 |
 | `vipterra_unit_tests` | 可执行文件 | 覆盖全部子模块的 `doctest` 单元测试 | 测试链接 |
 | `vipterra_integration_tests` | 可执行文件 | 全功能端到端集成测试（真实渲染 + 物理 + 音频 + Lua 全 API + AI 流程 + 游戏导出） | 测试链接 |
 
@@ -86,12 +86,12 @@ ctest --test-dir build -C Release --output-on-failure
 | 类别 | 后缀/格式 | 示例 | 说明 |
 | --- | --- | --- | --- |
 | 项目清单 | `.vipproj` | `game.vipproj` | 定义游戏名、入口场景、默认 HDRI、分辨率与渲染默认参数 |
-| 场景文件 | `.vscene` | `assets/scenes/integration_showcase.vscene` | JSON 全量序列化全部实体、12 类组件与 UUID 父子层级 |
-| 预制体文件 | `.vprefab` | `assets/prefabs/dynamic_crate.vprefab` | 可复用实体子树模板，实例化时自动重分配新 UUID |
-| 3D 模型 | `.gltf` / `.glb` | `assets/models/pbr_showcase_orb.glb` | 完整保留几何体、法线/切线、层级与 5 张 PBR 贴图 |
-| HDRI 环境贴图 | `.hdr` | `assets/hdri/studio_small_08_1k.hdr` | Poly Haven CC0 等距柱状投影 HDR 环境图 |
-| 音频文件 | `.wav` / `.mp3` / `.ogg` | `assets/audio/chime.wav` | 由 `miniaudio` 统一解码播放 |
-| Lua 脚本 | `.lua` | `assets/scripts/integration_suite.lua` | 采用 `snake_case` 命名 |
+| 场景文件 | `.vscene` | `assets/scenes/mirror_spire.vscene` | JSON 全量序列化全部实体、12 类组件与 UUID 父子层级 |
+| 预制体文件 | `.vprefab` | `assets/prefabs/star_petal.vprefab` | 可复用实体子树模板，实例化时自动重分配新 UUID |
+| 3D 模型 | `.gltf` / `.glb` | `assets/models/mv_altar_monument.glb` | 完整保留几何体、法线/切线、层级与 5 张 PBR 贴图 |
+| HDRI 环境贴图 | `.hdr` | `assets/hdri/monument_twilight.hdr` | 自研程序化等距柱状投影晨昏 HDR 环境图 |
+| 音频文件 | `.wav` / `.mp3` / `.ogg` | `assets/audio/bgm_mirror_spire.wav` | 由 `miniaudio` 统一解码播放 |
+| Lua 脚本 | `.lua` | `assets/scripts/mirror_spire_game.lua` | 采用 `snake_case` 命名，支持鼠标/键盘全交互与四幕解谜逻辑 |
 | GLSL 着色器 | `.vert` / `.frag` | `assets/shaders/pbr_forward.frag` | Vulkan GLSL 450，启动时通过内嵌 `glslang` 编译为 SPIR-V 并哈希缓存 |
 
 ---
@@ -173,9 +173,9 @@ local Player = {}
 
 function Player:on_create() end
 function Player:on_start()
-    local crate = World.instantiate_prefab("assets/prefabs/dynamic_crate.vprefab", Math.vec3(0, 3, 0), "SpawnedCrate")
-    if crate:is_valid() then
-        Physics.add_impulse(crate, Math.vec3(0, 4, -2))
+    local petal = World.instantiate_prefab("assets/prefabs/star_petal.vprefab", Math.vec3(0, 8, 0), "SpawnedPetal")
+    if petal:is_valid() then
+        Log.info("已召唤星瓣预制体")
     end
 end
 function Player:on_update(dt) end
@@ -246,10 +246,10 @@ return Player
 ```json
 [
   { "jsonrpc": "2.0", "id": 1, "method": "scene.new" },
-  { "jsonrpc": "2.0", "id": 2, "method": "asset.import_gltf", "params": { "path": "assets/models/pbr_crate.glb", "name": "HeroCrate", "position": [0, 1.5, 0] } },
+  { "jsonrpc": "2.0", "id": 2, "method": "asset.import_gltf", "params": { "path": "assets/models/mv_altar_monument.glb", "name": "Altar", "position": [0, 0.5, 0] } },
   { "jsonrpc": "2.0", "id": 3, "method": "sim.step", "params": { "frames": 60 } },
   { "jsonrpc": "2.0", "id": 4, "method": "renderer.capture_screenshot", "params": { "path": "preview.png" } },
-  { "jsonrpc": "2.0", "id": 5, "method": "project.export_game", "params": { "gameName": "MyGame", "entryScene": "assets/scenes/integration_showcase.vscene", "outputDir": "dist/MyGame", "smokeTest": true } }
+  { "jsonrpc": "2.0", "id": 5, "method": "project.export_game", "params": { "gameName": "EchoesOfTheMirrorSpire", "entryScene": "assets/scenes/mirror_spire.vscene", "outputDir": "dist/EchoesGame", "smokeTest": true } }
 ]
 ```
 运行：
