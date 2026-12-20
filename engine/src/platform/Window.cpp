@@ -6,6 +6,8 @@
 #include "vipterra/platform/Window.h"
 #include "vipterra/core/Log.h"
 
+#include <algorithm>
+
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 
@@ -38,7 +40,10 @@ Window::~Window() {
 bool Window::Initialize(const WindowConfig& config) {
     m_width = config.width > 0 ? config.width : 1280;
     m_height = config.height > 0 ? config.height : 720;
+    m_windowWidth = m_width;
+    m_windowHeight = m_height;
     m_headless = config.headless;
+    m_minimized = false;
 
     if (m_headless) {
         VIPTERRA_LOG_INFO("Window", "以 Headless 无窗口模式初始化 (", m_width, "x", m_height, ")");
@@ -65,10 +70,22 @@ bool Window::Initialize(const WindowConfig& config) {
 
     glfwSetFramebufferSizeCallback(m_window, [](GLFWwindow* w, int width, int height) {
         auto* self = static_cast<Window*>(glfwGetWindowUserPointer(w));
+        if (!self) return;
+        if (width <= 0 || height <= 0) {
+            self->m_minimized = true;
+            return;
+        }
+        self->m_minimized = false;
+        self->m_width = width;
+        self->m_height = height;
+        self->m_resized = true;
+    });
+
+    glfwSetWindowSizeCallback(m_window, [](GLFWwindow* w, int width, int height) {
+        auto* self = static_cast<Window*>(glfwGetWindowUserPointer(w));
         if (self && width > 0 && height > 0) {
-            self->m_width = width;
-            self->m_height = height;
-            self->m_resized = true;
+            self->m_windowWidth = width;
+            self->m_windowHeight = height;
         }
     });
 
@@ -88,7 +105,11 @@ bool Window::Initialize(const WindowConfig& config) {
 
     glfwSetCursorPosCallback(m_window, [](GLFWwindow* w, double xpos, double ypos) {
         auto* self = static_cast<Window*>(glfwGetWindowUserPointer(w));
-        if (self) self->m_input.SetMousePosition(static_cast<float>(xpos), static_cast<float>(ypos));
+        if (!self) return;
+        // 将 GLFW 逻辑窗口坐标按 DPI 缩放映射至物理帧缓冲像素坐标，确保高分屏下射线拾取 100% 精准
+        const float sx = static_cast<float>(self->m_width) / static_cast<float>(std::max(1, self->m_windowWidth));
+        const float sy = static_cast<float>(self->m_height) / static_cast<float>(std::max(1, self->m_windowHeight));
+        self->m_input.SetMousePosition(static_cast<float>(xpos) * sx, static_cast<float>(ypos) * sy);
     });
 
     glfwSetScrollCallback(m_window, [](GLFWwindow* w, double dx, double dy) {
@@ -96,12 +117,23 @@ bool Window::Initialize(const WindowConfig& config) {
         if (self) self->m_input.AddScrollDelta(static_cast<float>(dx), static_cast<float>(dy));
     });
 
+    int winW = 0, winH = 0;
+    glfwGetWindowSize(m_window, &winW, &winH);
+    if (winW > 0 && winH > 0) {
+        m_windowWidth = winW;
+        m_windowHeight = winH;
+    }
     int fbW = 0, fbH = 0;
     glfwGetFramebufferSize(m_window, &fbW, &fbH);
     if (fbW > 0 && fbH > 0) {
         m_width = fbW;
         m_height = fbH;
     }
+    double curX = 0.0, curY = 0.0;
+    glfwGetCursorPos(m_window, &curX, &curY);
+    const float sx = static_cast<float>(m_width) / static_cast<float>(std::max(1, m_windowWidth));
+    const float sy = static_cast<float>(m_height) / static_cast<float>(std::max(1, m_windowHeight));
+    m_input.SetMousePosition(static_cast<float>(curX) * sx, static_cast<float>(curY) * sy);
 
     VIPTERRA_LOG_INFO("Window", "已创建 GLFW 窗口: ", config.title, " (", m_width, "x", m_height, ")");
     return true;

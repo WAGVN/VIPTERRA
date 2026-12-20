@@ -26,6 +26,8 @@ struct AudioEngine::Impl {
         bool initialized = false;
     };
     std::unordered_map<std::uint64_t, std::unique_ptr<ActiveSound>> entitySounds;
+    std::unordered_map<std::uint64_t, std::string> rawClipPathCache;
+    std::unordered_map<std::string, std::unique_ptr<ActiveSound>> clipCache;
     static constexpr std::size_t kOneShotPoolSize = 16;
     ActiveSound oneShotPool[kOneShotPoolSize];
     std::size_t nextOneShotSlot = 0;
@@ -77,8 +79,6 @@ bool AudioEngine::Initialize(bool preferNullDevice) {
 void AudioEngine::Update(World& world) {
     if (!m_initialized) return;
 
-    TransformSystem::UpdateAll(world);
-
     // 1. 同步主 3D 听者位姿
     for (Entity e : world.View<TransformComponent, AudioListenerComponent>()) {
         const auto* tf = world.GetComponent<TransformComponent>(e);
@@ -98,6 +98,7 @@ void AudioEngine::Update(World& world) {
         const Entity e = Entity::Unpack(it->first);
         if (!world.IsAlive(e) || !world.HasComponent<AudioSourceComponent>(e)) {
             if (it->second->initialized) ma_sound_uninit(&it->second->sound);
+            m_impl->rawClipPathCache.erase(it->first);
             it = m_impl->entitySounds.erase(it);
         } else {
             ++it;
@@ -111,24 +112,28 @@ void AudioEngine::Update(World& world) {
         const std::uint64_t key = e.Pack();
 
         auto& entry = m_impl->entitySounds[key];
-        const std::string resolvedClip = FileSystem::ResolveAssetPath(src->clipPath);
-
-        const bool needReload = (!entry || !entry->initialized || entry->clipPath != resolvedClip);
-        if (needReload && !src->clipPath.empty() && FileSystem::Exists(resolvedClip)) {
-            if (entry && entry->initialized) {
-                ma_sound_uninit(&entry->sound);
-            }
-            entry = std::make_unique<Impl::ActiveSound>();
-            entry->clipPath = resolvedClip;
-            const ma_result res = ma_sound_init_from_file(
-                &m_impl->engine, resolvedClip.c_str(), MA_SOUND_FLAG_DECODE, nullptr, nullptr, &entry->sound
-            );
-            if (res == MA_SUCCESS) {
-                entry->initialized = true;
-                if (src->playOnStart) src->requestPlay = true;
-            } else {
-                VIPTERRA_LOG_WARN("Audio", "加载音频失败: ", resolvedClip);
-                entry->initialized = false;
+        auto& cachedRaw = m_impl->rawClipPathCache[key];
+        const bool pathChanged = (cachedRaw != src->clipPath);
+        const bool needReload = (!entry || !entry->initialized || pathChanged);
+        if (needReload && !src->clipPath.empty()) {
+            const std::string resolvedClip = FileSystem::ResolveAssetPath(src->clipPath);
+            if (FileSystem::Exists(resolvedClip)) {
+                if (entry && entry->initialized) {
+                    ma_sound_uninit(&entry->sound);
+                }
+                entry = std::make_unique<Impl::ActiveSound>();
+                entry->clipPath = resolvedClip;
+                cachedRaw = src->clipPath;
+                const ma_result res = ma_sound_init_from_file(
+                    &m_impl->engine, resolvedClip.c_str(), MA_SOUND_FLAG_DECODE, nullptr, nullptr, &entry->sound
+                );
+                if (res == MA_SUCCESS) {
+                    entry->initialized = true;
+                    if (src->playOnStart) src->requestPlay = true;
+                } else {
+                    VIPTERRA_LOG_WARN("Audio", "加载音频失败: ", resolvedClip);
+                    entry->initialized = false;
+                }
             }
         }
 
@@ -167,8 +172,24 @@ void AudioEngine::Update(World& world) {
 
 bool AudioEngine::PlayOneShot(const std::string& clipPath, float volume, const Vec3* worldPos) {
     if (!m_initialized || clipPath.empty()) return false;
-    const std::string resolved = FileSystem::ResolveAssetPath(clipPath);
-    if (!FileSystem::Exists(resolved)) return false;
+
+    // 优先命中内存解码模板缓存，仅首次播放时从磁盘解码，彻底消除点击/脚步卡顿
+    auto tmplIt = m_impl->clipCache.find(clipPath);
+    if (tmplIt == m_impl->clipCache.end()) {
+        const std::string resolved = FileSystem::ResolveAssetPath(clipPath);
+        if (!FileSystem::Exists(resolved)) return false;
+        auto tmpl = std::make_unique<Impl::ActiveSound>();
+        tmpl->clipPath = resolved;
+        if (ma_sound_init_from_file(&m_impl->engine, resolved.c_str(),
+                                    MA_SOUND_FLAG_DECODE | MA_SOUND_FLAG_NO_SPATIALIZATION,
+                                    nullptr, nullptr, &tmpl->sound) != MA_SUCCESS) {
+            return false;
+        }
+        tmpl->initialized = true;
+        tmplIt = m_impl->clipCache.emplace(clipPath, std::move(tmpl)).first;
+    }
+    Impl::ActiveSound* tmpl = tmplIt->second.get();
+    if (!tmpl || !tmpl->initialized) return false;
 
     // 选用已播完的空闲槽位或按环形指针覆盖最旧槽位，实现真实独立音量与 3D 定位
     Impl::ActiveSound* slot = nullptr;
@@ -190,11 +211,11 @@ bool AudioEngine::PlayOneShot(const std::string& clipPath, float volume, const V
         slot->initialized = false;
     }
 
-    if (ma_sound_init_from_file(&m_impl->engine, resolved.c_str(), MA_SOUND_FLAG_DECODE, nullptr, nullptr, &slot->sound) != MA_SUCCESS) {
+    if (ma_sound_init_copy(&m_impl->engine, &tmpl->sound, 0, nullptr, &slot->sound) != MA_SUCCESS) {
         return false;
     }
     slot->initialized = true;
-    slot->clipPath = resolved;
+    slot->clipPath = tmpl->clipPath;
     ma_sound_set_volume(&slot->sound, std::max(0.0f, volume));
     if (worldPos) {
         ma_sound_set_spatialization_enabled(&slot->sound, MA_TRUE);
@@ -226,12 +247,20 @@ void AudioEngine::StopAll() {
             slot.initialized = false;
         }
     }
+    m_impl->rawClipPathCache.clear();
     m_impl->entitySounds.clear();
 }
 
 void AudioEngine::Shutdown() {
     if (!m_initialized) return;
     StopAll();
+    for (auto& kv : m_impl->clipCache) {
+        if (kv.second && kv.second->initialized) {
+            ma_sound_uninit(&kv.second->sound);
+            kv.second->initialized = false;
+        }
+    }
+    m_impl->clipCache.clear();
     ma_engine_uninit(&m_impl->engine);
     m_initialized = false;
 }

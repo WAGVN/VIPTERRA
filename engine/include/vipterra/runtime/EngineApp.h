@@ -33,6 +33,7 @@ public:
     virtual void OnUpdate(float deltaTime) = 0;
     virtual void OnBeforeSceneRender(CameraViewOverride& outCameraOverride, DebugDraw& outDebugDraw) = 0;
     virtual void OnRenderUI(nvrhi::ITexture* backBuffer) = 0;
+    virtual void OnBeforeSwapChainResize() {}
     virtual bool ShouldSimulateGame() const = 0;
     virtual bool ShouldRenderDirectlyToBackBuffer() const { return false; }
 };

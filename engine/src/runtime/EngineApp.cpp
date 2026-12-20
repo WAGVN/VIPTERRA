@@ -151,15 +151,27 @@ bool EngineApp::TickFrame(float fixedDtOverride) {
         return false;
     }
 
+    // 窗口最小化时跳过渲染与交换链操作，避免零尺寸表面错误
+    if (!m_vulkan.IsHeadless() && m_window.IsMinimized()) {
+        return true;
+    }
+
+    auto recreateSwapChain = [&](std::uint32_t w, std::uint32_t h) {
+        if (w == 0 || h == 0) return;
+        if (m_overlay) m_overlay->OnBeforeSwapChainResize();
+        m_renderer.ClearBackBufferCache();
+        m_vulkan.ResizeSwapChain(w, h);
+        if (!m_overlay) {
+            m_renderer.Resize(w, h);
+        }
+    };
+
     // 处理窗口 Resize（重建交换链与渲染目标）
     if (m_window.WasResized() && !m_vulkan.IsHeadless()) {
         m_window.ClearResizedFlag();
         const std::uint32_t w = static_cast<std::uint32_t>(std::max(1, m_window.GetWidth()));
         const std::uint32_t h = static_cast<std::uint32_t>(std::max(1, m_window.GetHeight()));
-        m_vulkan.ResizeSwapChain(w, h);
-        if (!m_overlay) {
-            m_renderer.Resize(w, h);
-        }
+        recreateSwapChain(w, h);
     }
 
     float dt = 0.0f;
@@ -193,7 +205,7 @@ bool EngineApp::TickFrame(float fixedDtOverride) {
         if (!m_vulkan.IsHeadless()) {
             const std::uint32_t w = static_cast<std::uint32_t>(std::max(1, m_window.GetWidth()));
             const std::uint32_t h = static_cast<std::uint32_t>(std::max(1, m_window.GetHeight()));
-            m_vulkan.ResizeSwapChain(w, h);
+            recreateSwapChain(w, h);
         }
         return true;
     }
@@ -215,7 +227,11 @@ bool EngineApp::TickFrame(float fixedDtOverride) {
         }
     }
 
-    m_vulkan.EndFrame();
+    if (!m_vulkan.EndFrame() && !m_vulkan.IsHeadless()) {
+        const std::uint32_t w = static_cast<std::uint32_t>(std::max(1, m_window.GetWidth()));
+        const std::uint32_t h = static_cast<std::uint32_t>(std::max(1, m_window.GetHeight()));
+        recreateSwapChain(w, h);
+    }
     ++m_executedFrames;
 
     if (m_config.maxFrames > 0 && m_executedFrames >= m_config.maxFrames) {
@@ -244,6 +260,7 @@ void EngineApp::Shutdown() {
     m_scripts.Shutdown();
     m_audio.Shutdown();
     m_physics.Shutdown();
+    m_renderer.ClearBackBufferCache();
     m_renderer.Shutdown();
     m_assets.Clear();
     m_world.Clear();

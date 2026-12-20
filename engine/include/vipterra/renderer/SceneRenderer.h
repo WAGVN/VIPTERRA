@@ -20,6 +20,7 @@
 #include "vipterra/rhi/VulkanContext.h"
 
 #include <nvrhi/nvrhi.h>
+#include <array>
 #include <string>
 #include <unordered_map>
 
@@ -58,6 +59,9 @@ public:
     /// 将最终渲染结果复制（或全屏绘制）到交换链后备缓冲区
     void CopyToBackBuffer(nvrhi::ITexture* backBuffer);
 
+    /// 清理交换链后备缓冲帧缓存（交换链重建或退出前调用）
+    void ClearBackBufferCache();
+
     /// 将当前渲染输出回读并保存为 PNG
     bool CaptureViewportToPng(const std::string& path);
 
@@ -86,6 +90,21 @@ private:
     bool CreateRenderTargets(std::uint32_t width, std::uint32_t height);
     bool CreateShadowTarget(std::uint32_t resolution);
     bool CreateSsaoKernelAndNoise();
+    void InvalidatePassBindingSets();
+
+    struct MaterialTexKey {
+        std::array<nvrhi::ITexture*, 5> tex{};
+        bool operator==(const MaterialTexKey& other) const noexcept { return tex == other.tex; }
+    };
+    struct MaterialTexKeyHash {
+        std::size_t operator()(const MaterialTexKey& k) const noexcept {
+            std::size_t h = 0;
+            for (const auto* ptr : k.tex) {
+                h ^= std::hash<const void*>{}(ptr) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            }
+            return h;
+        }
+    };
 
     const GpuMesh* GetOrUploadMesh(const std::string& key, PrimitiveMeshType primitive);
     nvrhi::TextureHandle GetOrUploadTexture(const std::string& key, bool srgb, bool isNormalMap = false);
@@ -113,9 +132,22 @@ private:
     nvrhi::TextureHandle m_ssaoNoiseTex;
     Vec4 m_ssaoKernel[32]{};
 
-    // GPU 资源缓存
+    // GPU 资源与持久化描述符集缓存（避免每帧重复分配）
     std::unordered_map<std::string, GpuMesh> m_meshCache;
     std::unordered_map<std::string, nvrhi::TextureHandle> m_textureCache;
+    std::unordered_map<MaterialTexKey, nvrhi::BindingSetHandle, MaterialTexKeyHash> m_objectBsCache;
+    std::unordered_map<nvrhi::ITexture*, nvrhi::FramebufferHandle> m_backBufferFbs;
+
+    nvrhi::CommandListHandle m_renderCmd;
+    nvrhi::CommandListHandle m_blitCmd;
+    nvrhi::BindingSetHandle m_shadowBs;
+    nvrhi::BindingSetHandle m_depthNormalBs;
+    nvrhi::BindingSetHandle m_ssaoBs;
+    nvrhi::BindingSetHandle m_blurBs;
+    nvrhi::BindingSetHandle m_pbrSceneBs;
+    nvrhi::BindingSetHandle m_skyboxBs;
+    nvrhi::BindingSetHandle m_tonemapBs;
+    nvrhi::BindingSetHandle m_debugBs;
 
     // 离屏渲染目标
     nvrhi::TextureHandle m_shadowDepthTex;

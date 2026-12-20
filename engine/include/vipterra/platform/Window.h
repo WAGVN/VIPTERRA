@@ -40,8 +40,11 @@ public:
     void RequestClose();
 
     bool IsHeadless() const noexcept { return m_headless; }
+    bool IsMinimized() const noexcept { return m_minimized || m_width <= 0 || m_height <= 0; }
     int GetWidth() const noexcept { return m_width; }
     int GetHeight() const noexcept { return m_height; }
+    int GetWindowWidth() const noexcept { return m_windowWidth; }
+    int GetWindowHeight() const noexcept { return m_windowHeight; }
     bool WasResized() const noexcept { return m_resized; }
     void ClearResizedFlag() noexcept { m_resized = false; }
 
@@ -60,8 +63,11 @@ private:
     Input m_input;
     int m_width = 1280;
     int m_height = 720;
+    int m_windowWidth = 1280;
+    int m_windowHeight = 720;
     bool m_headless = false;
     bool m_resized = false;
+    bool m_minimized = false;
 };
 
 } // namespace vipterra

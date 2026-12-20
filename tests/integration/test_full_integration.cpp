@@ -13,6 +13,7 @@
 #include <doctest/doctest.h>
 
 #include "vipterra/core/FileSystem.h"
+#include "vipterra/core/Log.h"
 #include "vipterra/ecs/TransformSystem.h"
 #include "vipterra/runtime/EngineApp.h"
 
@@ -23,6 +24,7 @@
 #include "vipterra/editor/UndoRedo.h"
 #endif
 
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 
@@ -143,6 +145,17 @@ TEST_CASE("Integration - 《镜塔回响》全四幕解谜通关与多视角视�
     CHECK(app.GetScripts().GetGlobalBool("g_mv_echo_active"));
     CHECK(app.GetScripts().GetGlobalNumber("g_mv_star_petals_spawned") >= 12.0);
     CHECK(app.GetScripts().GetErrorCount() == 0);
+    CHECK(app.GetVulkan().GetValidationErrorCount() == 0);
+
+    // 连续 120 帧含圣坛星瓣动画/渡鸦巡逻性能基准测试（验证稳态零 GPU 描述符重新分配）
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int f = 0; f < 120; ++f) {
+        REQUIRE(app.TickFrame(1.0f / 60.0f));
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double avgMs = std::chrono::duration<double, std::milli>(t1 - t0).count() / 120.0;
+    VIPTERRA_LOG_INFO("Perf", "1280x720 120 帧稳态平均帧耗时 (含 Vulkan 验证层): ", avgMs, " ms/frame");
+    CHECK(avgMs < 25.0);
     CHECK(app.GetVulkan().GetValidationErrorCount() == 0);
 
     app.Shutdown();

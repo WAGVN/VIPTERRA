@@ -158,7 +158,7 @@ bool VulkanContext::Initialize(Window* window, const VulkanContextConfig& config
         m_nvrhiDevice = m_vkNvrhiDevice;
     }
 
-    // 步骤 5：窗口模式下创建交换链与帧同步信号量
+    // 步骤 5：窗口模式下创建交换链、帧同步信号量与 CPU-GPU 帧围栏
     if (!m_headless && window) {
         const std::uint32_t w = static_cast<std::uint32_t>(std::max(1, window->GetWidth()));
         const std::uint32_t h = static_cast<std::uint32_t>(std::max(1, window->GetHeight()));
@@ -169,13 +169,15 @@ bool VulkanContext::Initialize(Window* window, const VulkanContextConfig& config
         VkSemaphoreCreateInfo semInfo{};
         semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
         for (std::uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
-        if (DVK(vkCreateSemaphore)(m_device, &semInfo, nullptr, &m_acquireSemaphores[i]) != VK_SUCCESS ||
-            DVK(vkCreateSemaphore)(m_device, &semInfo, nullptr, &m_presentSemaphores[i]) != VK_SUCCESS) {
-                VIPTERRA_LOG_ERROR("Vulkan", "创建交换链同步信号量失败");
+            if (DVK(vkCreateSemaphore)(m_device, &semInfo, nullptr, &m_acquireSemaphores[i]) != VK_SUCCESS) {
+                VIPTERRA_LOG_ERROR("Vulkan", "创建交换链 acquire 信号量失败");
                 Shutdown();
                 return false;
             }
+            m_frameQueries[i] = m_nvrhiDevice->createEventQuery();
+            m_frameQueryPending[i] = false;
         }
+        m_presentSyncCmd = m_nvrhiDevice->createCommandList();
     }
 
     m_initialized = true;
@@ -467,12 +469,30 @@ bool VulkanContext::CreateSwapChain(std::uint32_t width, std::uint32_t height, b
             m_nvrhiDevice->createHandleForNativeTexture(nvrhi::ObjectTypes::VK_Image, nvrhi::Object(m_swapChainImages[i]), td)
         );
     }
+
+    m_presentSemaphores.resize(actualCount, VK_NULL_HANDLE);
+    VkSemaphoreCreateInfo semInfo{};
+    semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    for (std::uint32_t i = 0; i < actualCount; ++i) {
+        if (DVK(vkCreateSemaphore)(m_device, &semInfo, nullptr, &m_presentSemaphores[i]) != VK_SUCCESS) {
+            VIPTERRA_LOG_ERROR("Vulkan", "创建交换链 present 信号量失败");
+            return false;
+        }
+    }
     return true;
 }
 
 void VulkanContext::DestroySwapChain() {
     m_swapChainTextures.clear();
     m_swapChainImages.clear();
+    if (m_device != VK_NULL_HANDLE) {
+        for (VkSemaphore sem : m_presentSemaphores) {
+            if (sem != VK_NULL_HANDLE) {
+                DVK(vkDestroySemaphore)(m_device, sem, nullptr);
+            }
+        }
+    }
+    m_presentSemaphores.clear();
     if (m_swapChain != VK_NULL_HANDLE && m_device != VK_NULL_HANDLE) {
         DVK(vkDestroySwapchainKHR)(m_device, m_swapChain, nullptr);
         m_swapChain = VK_NULL_HANDLE;
@@ -482,6 +502,12 @@ void VulkanContext::DestroySwapChain() {
 bool VulkanContext::ResizeSwapChain(std::uint32_t width, std::uint32_t height) {
     if (m_headless || width == 0 || height == 0) return true;
     WaitIdle();
+    for (std::uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
+        if (m_frameQueryPending[i] && m_nvrhiDevice && m_frameQueries[i]) {
+            m_nvrhiDevice->resetEventQuery(m_frameQueries[i]);
+        }
+        m_frameQueryPending[i] = false;
+    }
     DestroySwapChain();
     return CreateSwapChain(width, height, m_vsync);
 }
@@ -493,7 +519,16 @@ bool VulkanContext::BeginFrame(std::uint32_t& outImageIndex) {
     }
     if (m_swapChain == VK_NULL_HANDLE) return false;
 
-    const VkSemaphore acquireSem = m_acquireSemaphores[m_frameIndex % kMaxFramesInFlight];
+    const std::uint32_t slot = m_frameIndex % kMaxFramesInFlight;
+    // 等待当前 Flight 槽位对应的 GPU 帧完全执行完毕，再复用该槽位信号量与 volatile UBO
+    if (m_frameQueryPending[slot] && m_frameQueries[slot]) {
+        m_nvrhiDevice->waitEventQuery(m_frameQueries[slot]);
+        m_nvrhiDevice->resetEventQuery(m_frameQueries[slot]);
+        m_frameQueryPending[slot] = false;
+        m_nvrhiDevice->runGarbageCollection();
+    }
+
+    const VkSemaphore acquireSem = m_acquireSemaphores[slot];
     const VkResult res = DVK(vkAcquireNextImageKHR)(m_device, m_swapChain, UINT64_MAX, acquireSem, VK_NULL_HANDLE, &m_currentImageIndex);
     if (res == VK_ERROR_OUT_OF_DATE_KHR) {
         return false;
@@ -519,14 +554,18 @@ bool VulkanContext::EndFrame() {
     }
     if (m_swapChain == VK_NULL_HANDLE) return false;
 
-    const VkSemaphore presentSem = m_presentSemaphores[m_frameIndex % kMaxFramesInFlight];
+    const std::uint32_t slot = m_frameIndex % kMaxFramesInFlight;
+    const VkSemaphore presentSem = m_presentSemaphores[m_currentImageIndex];
     m_vkNvrhiDevice->queueSignalSemaphore(nvrhi::CommandQueue::Graphics, presentSem, 0);
 
-    // 提交一次空命令列表触发信号量 Signal（确保前序渲染完成后才允许 Present）
-    nvrhi::CommandListHandle syncCmd = m_nvrhiDevice->createCommandList();
-    syncCmd->open();
-    syncCmd->close();
-    m_nvrhiDevice->executeCommandList(syncCmd);
+    // 复用轻量空命令列表触发 present 信号量，并在队列末尾插入本帧 EventQuery 围栏
+    m_presentSyncCmd->open();
+    m_presentSyncCmd->close();
+    m_nvrhiDevice->executeCommandList(m_presentSyncCmd);
+    if (m_frameQueries[slot]) {
+        m_nvrhiDevice->setEventQuery(m_frameQueries[slot], nvrhi::CommandQueue::Graphics);
+        m_frameQueryPending[slot] = true;
+    }
 
     VkPresentInfoKHR pi{};
     pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
@@ -537,7 +576,6 @@ bool VulkanContext::EndFrame() {
     pi.pImageIndices = &m_currentImageIndex;
 
     const VkResult res = DVK(vkQueuePresentKHR)(m_graphicsQueue, &pi);
-    m_nvrhiDevice->runGarbageCollection();
     ++m_frameIndex;
 
     if (res == VK_ERROR_OUT_OF_DATE_KHR || res == VK_SUBOPTIMAL_KHR) {
@@ -625,6 +663,11 @@ void VulkanContext::Shutdown() {
     if (!m_initialized && m_instance == VK_NULL_HANDLE) return;
 
     WaitIdle();
+    m_presentSyncCmd = nullptr;
+    for (std::uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
+        m_frameQueries[i] = nullptr;
+        m_frameQueryPending[i] = false;
+    }
     DestroySwapChain();
 
     if (m_device != VK_NULL_HANDLE) {
@@ -632,10 +675,6 @@ void VulkanContext::Shutdown() {
             if (m_acquireSemaphores[i] != VK_NULL_HANDLE) {
                 DVK(vkDestroySemaphore)(m_device, m_acquireSemaphores[i], nullptr);
                 m_acquireSemaphores[i] = VK_NULL_HANDLE;
-            }
-            if (m_presentSemaphores[i] != VK_NULL_HANDLE) {
-                DVK(vkDestroySemaphore)(m_device, m_presentSemaphores[i], nullptr);
-                m_presentSemaphores[i] = VK_NULL_HANDLE;
             }
         }
     }

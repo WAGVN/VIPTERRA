@@ -32,6 +32,7 @@ public:
     void OnUpdate(float deltaTime) override;
     void OnBeforeSceneRender(CameraViewOverride& outCameraOverride, DebugDraw& outDebugDraw) override;
     void OnRenderUI(nvrhi::ITexture* backBuffer) override;
+    void OnBeforeSwapChainResize() override { m_imguiBackend.ClearFramebufferCache(); }
     bool ShouldSimulateGame() const override { return m_isPlaying && !m_isPaused; }
     bool ShouldRenderDirectlyToBackBuffer() const override { return m_embeddedMode && !m_visible; }
 

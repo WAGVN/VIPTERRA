@@ -118,7 +118,11 @@ private:
     static constexpr std::uint32_t kMaxFramesInFlight = 2;
     std::uint32_t m_frameIndex = 0;
     VkSemaphore m_acquireSemaphores[kMaxFramesInFlight]{};
-    VkSemaphore m_presentSemaphores[kMaxFramesInFlight]{};
+    // 每张交换链图像对应独立的 present 信号量，避免与未完成呈现的图像冲突引发闪烁抖动
+    std::vector<VkSemaphore> m_presentSemaphores;
+    nvrhi::EventQueryHandle m_frameQueries[kMaxFramesInFlight];
+    bool m_frameQueryPending[kMaxFramesInFlight]{};
+    nvrhi::CommandListHandle m_presentSyncCmd;
 
     nvrhi::vulkan::DeviceHandle m_vkNvrhiDevice;
     nvrhi::DeviceHandle m_nvrhiDevice;

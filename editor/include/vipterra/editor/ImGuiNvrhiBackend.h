@@ -21,6 +21,9 @@ public:
     /// 将当前帧 ImDrawData 渲染到指定 NVRHI 后备缓冲纹理
     void RenderDrawData(ImDrawData* drawData, nvrhi::ITexture* targetTexture);
 
+    /// 清理交换链后备缓冲帧缓存（交换链重建或退出前调用）
+    void ClearFramebufferCache();
+
     /// 为任意 3D 视口或贴图生成可传递给 ImGui::Image 的句柄
     ImTextureID RegisterTexture(nvrhi::ITexture* texture);
 
@@ -45,6 +48,8 @@ private:
     std::size_t m_vbSize = 0;
     std::size_t m_ibSize = 0;
 
+    nvrhi::CommandListHandle m_cmdList;
+    std::unordered_map<nvrhi::ITexture*, nvrhi::FramebufferHandle> m_targetFbs;
     std::unordered_map<nvrhi::ITexture*, nvrhi::BindingSetHandle> m_textureBindingCache;
     bool m_initialized = false;
 };

@@ -43,6 +43,7 @@ bool ImGuiNvrhiBackend::Initialize(nvrhi::IDevice* device, nvrhi::Format renderT
 
     if (!CreatePipeline(renderTargetFormat)) return false;
     if (!CreateFontTexture()) return false;
+    m_cmdList = m_device->createCommandList();
 
     ImGuiIO& io = ImGui::GetIO();
     io.BackendRendererName = "VIPTERRA_ImGuiNvrhi";
@@ -156,6 +157,7 @@ void ImGuiNvrhiBackend::RenderDrawData(ImDrawData* drawData, nvrhi::ITexture* ta
     const auto targetFormat = targetTexture->getDesc().format;
     if (targetFormat != m_targetFormat) {
         m_targetFormat = targetFormat;
+        m_targetFbs.clear();
         m_textureBindingCache.clear();
         CreatePipeline(targetFormat);
     }
@@ -190,8 +192,9 @@ void ImGuiNvrhiBackend::RenderDrawData(ImDrawData* drawData, nvrhi::ITexture* ta
         idxDst += cl->IdxBuffer.Size;
     }
 
-    auto cmd = m_device->createCommandList();
-    cmd->open();
+    if (!m_cmdList) m_cmdList = m_device->createCommandList();
+    m_cmdList->open();
+    nvrhi::CommandListHandle cmd = m_cmdList;
     cmd->writeBuffer(m_vertexBuffer, vtxUpload.data(), reqVbSize);
     cmd->writeBuffer(m_indexBuffer, idxUpload.data(), reqIbSize);
 
@@ -204,7 +207,10 @@ void ImGuiNvrhiBackend::RenderDrawData(ImDrawData* drawData, nvrhi::ITexture* ta
     ubo.translate[1] = 1.0f - drawData->DisplayPos.y * ubo.scale[1];
     cmd->writeBuffer(m_constantBuffer, &ubo, sizeof(ubo));
 
-    auto fb = m_device->createFramebuffer(nvrhi::FramebufferDesc().addColorAttachment(targetTexture));
+    auto& fb = m_targetFbs[targetTexture];
+    if (!fb) {
+        fb = m_device->createFramebuffer(nvrhi::FramebufferDesc().addColorAttachment(targetTexture));
+    }
     const ImVec2 clipOff = drawData->DisplayPos;
     const ImVec2 clipScale = drawData->FramebufferScale;
 
@@ -255,10 +261,16 @@ void ImGuiNvrhiBackend::RenderDrawData(ImDrawData* drawData, nvrhi::ITexture* ta
     m_device->executeCommandList(cmd);
 }
 
+void ImGuiNvrhiBackend::ClearFramebufferCache() {
+    m_targetFbs.clear();
+}
+
 void ImGuiNvrhiBackend::Shutdown() {
     if (!m_initialized) return;
     if (m_device) m_device->waitForIdle();
+    m_targetFbs.clear();
     m_textureBindingCache.clear();
+    m_cmdList = nullptr;
     m_indexBuffer = nullptr;
     m_vertexBuffer = nullptr;
     m_constantBuffer = nullptr;
