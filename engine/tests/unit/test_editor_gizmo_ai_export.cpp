@@ -4,6 +4,7 @@
  */
 
 #include <doctest/doctest.h>
+#include "../TestSupport.h"
 
 #ifdef VIPTERRA_HAS_EDITOR_TESTS
 
@@ -78,7 +79,7 @@ TEST_CASE("Editor - AI 原生 JSON-RPC 端到端建场景、模拟、截帧与�
     cfg.startPlaying = false;
 
     EngineApp app;
-    REQUIRE(app.Initialize(cfg));
+    VIPTERRA_REQUIRE_VULKAN(app.Initialize(cfg));
 
     TransformGizmo gizmo;
     UndoRedoStack undo;
@@ -168,12 +169,15 @@ TEST_CASE("Editor - GameExporter 导出纯发布可执行游戏并独立启动�
     opt.projectSourceDir = "test_output/smoke_proj";
     opt.entryScene = "scenes/main.vscene";
     opt.outputDir = "export_test";
-    opt.runSmokeTest = true;
+    // 冒烟测试需要真实 Vulkan 设备（CI 无 GPU 时只校验导出产物，不启动运行时）
+    opt.runSmokeTest = vipterra::test::HasVulkanDevice();
     opt.smokeTestFrames = 5;
 
     const ExportReport rep = GameExporter::Export(opt);
     CHECK(rep.ok);
-    CHECK(rep.smokeTestPassed);
+    if (opt.runSmokeTest) {
+        CHECK(rep.smokeTestPassed);
+    }
     CHECK(FileSystem::Exists(rep.exportedExecutablePath));
     CHECK(FileSystem::Exists(rep.exportManifestPath));
 
@@ -197,7 +201,7 @@ TEST_CASE("Editor - 中文字体加载与 NVRHI 离屏编辑器 UI 渲染验证"
     cfg.startPlaying = false;
 
     EngineApp app;
-    REQUIRE(app.Initialize(cfg));
+    VIPTERRA_REQUIRE_VULKAN(app.Initialize(cfg));
 
     // 先渲染一帧 3D 场景，确保 3D 视口纹理内容就绪
     app.GetRenderer().GetSettings().drawGrid = true;

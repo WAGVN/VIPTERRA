@@ -4,6 +4,7 @@
  */
 
 #include <doctest/doctest.h>
+#include "../TestSupport.h"
 
 #include "vipterra/asset/AssetManager.h"
 #include "vipterra/renderer/ParticleSystem.h"
@@ -41,7 +42,7 @@ TEST_CASE("Renderer - 4 级 CSM、正午光防 NaN、二次元 Toon/描边、程
     VulkanContextConfig vkc;
     vkc.headless = true;
     vkc.enableValidation = true;
-    REQUIRE(vk.Initialize(nullptr, vkc));
+    VIPTERRA_REQUIRE_VULKAN(vk.Initialize(nullptr, vkc));
 
     AssetManager assets;
     SceneRenderer renderer;

@@ -4,6 +4,7 @@
  */
 
 #include <doctest/doctest.h>
+#include "../TestSupport.h"
 
 #include "vipterra/asset/AssetManager.h"
 #include "vipterra/audio/AudioEngine.h"
@@ -65,7 +66,7 @@ TEST_CASE("UiCanvas 2D HUD, ParticleSystem, Fog, and Bloom headless NVRHI render
     VulkanContextConfig vkc;
     vkc.headless = true;
     vkc.enableValidation = true;
-    REQUIRE(vk.Initialize(&win, vkc));
+    VIPTERRA_REQUIRE_VULKAN(vk.Initialize(&win, vkc));
 
     AssetManager assets;
     SceneRenderer renderer;

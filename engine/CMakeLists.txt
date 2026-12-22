@@ -46,8 +46,10 @@ target_link_libraries(vipterra_core
     PUBLIC
         glfw
         glm::glm
-        nvrhi
+        # 注意：nvrhi_vk 依赖基础库 nvrhi 的符号，GNU ld 按顺序解析静态库，
+        # 因此必须把 nvrhi_vk 放在 nvrhi 之前（MSVC / macOS 链接器对顺序不敏感）
         nvrhi_vk
+        nvrhi
         Vulkan::Headers
         Jolt
         nlohmann_json::nlohmann_json

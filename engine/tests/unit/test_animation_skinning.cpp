@@ -4,6 +4,7 @@
  */
 
 #include <doctest/doctest.h>
+#include "../TestSupport.h"
 
 #include "vipterra/animation/AnimationSystem.h"
 #include "vipterra/asset/AssetManager.h"
@@ -77,7 +78,7 @@ TEST_CASE("Animation - Blender 骨骼蒙皮加载、交叉融合、上下半身�
     VulkanContextConfig cfg;
     cfg.headless = true;
     cfg.enableValidation = true;
-    REQUIRE(vk.Initialize(nullptr, cfg));
+    VIPTERRA_REQUIRE_VULKAN(vk.Initialize(nullptr, cfg));
 
     SceneRenderer renderer;
     REQUIRE(renderer.Initialize(&vk, &assets, 320, 180));

@@ -5,6 +5,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
+#include "../TestSupport.h"
 
 #include "vipterra/asset/GltfLoader.h"
 #include "vipterra/asset/ProceduralAudio.h"
@@ -93,7 +94,7 @@ TEST_CASE("Integration - 全引擎能力闭环验证与三幅视觉截图生成"
     cfg.startPlaying = true;
 
     EngineApp app;
-    REQUIRE(app.Initialize(cfg));
+    VIPTERRA_REQUIRE_VULKAN(app.Initialize(cfg));
     auto& world = app.GetWorld();
 
     // 1. 太阳光与 IBL 天空

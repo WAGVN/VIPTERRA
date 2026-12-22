@@ -4,6 +4,7 @@
  */
 
 #include <doctest/doctest.h>
+#include "../TestSupport.h"
 
 #include "vipterra/asset/AssetManager.h"
 #include "vipterra/asset/GltfLoader.h"
@@ -46,7 +47,7 @@ TEST_CASE("Renderer - PBR + Poly Haven IBL + 软阴影 + SSAO + ToneMap 完整�
     VulkanContextConfig cfg;
     cfg.headless = true;
     cfg.enableValidation = true;
-    REQUIRE(ctx.Initialize(nullptr, cfg));
+    VIPTERRA_REQUIRE_VULKAN(ctx.Initialize(nullptr, cfg));
 
     AssetManager assets;
     SceneRenderer renderer;
