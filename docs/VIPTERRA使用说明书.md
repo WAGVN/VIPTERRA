@@ -1,19 +1,19 @@
 # VIPTERRA 3D 游戏引擎中文使用说明书
 
-> 本文档完整说明 **VIPTERRA** 跨平台 3D 游戏引擎的架构分层、全部可执行目标与命令行参数、所有类与组件命名、渲染/物理/音频配置、完整 Lua 脚本 API、编辑器与内置 3D Gizmo、全部 AI 原生 JSON-RPC 2.0 命令以及独立发布游戏导出流程。
+> 本文档完整说明 **VIPTERRA** 跨平台 3D 游戏引擎的 `engine/` 与 `games/` 并列解耦架构、全部构建目标与命令行参数、Blender 与 Adobe Creative Cloud 资产工作流、全部 19 类 ECS 组件、渲染与特效管线、体素/地形/载具/弹道/UI/网络子系统、完整 Lua 脚本 API、中文编辑器与 45+ 条 AI 原生 JSON-RPC 2.0 命令以及独立发布游戏导出流程。
 
 ---
 
 ## 目录
 
 1. [架构总览与构建目标](#1-架构总览与构建目标)
-2. [跨平台构建与运行](#2-跨平台构建与运行)
-3. [目录与资产命名规范](#3-目录与资产命名规范)
-4. [核心模块与 ECS 组件参考（全部 12 类）](#4-核心模块与-ecs-组件参考全部-12-类)
-5. [3D PBR 渲染管线与参数配置](#5-3d-pbr-渲染管线与参数配置)
-6. [3D 物理与音频系统接口](#6-3d-物理与音频系统接口)
+2. [跨平台构建与命令行参数](#2-跨平台构建与命令行参数)
+3. [目录布局与 Blender / Adobe 资产规范](#3-目录布局与-blender--adobe-资产规范)
+4. [核心模块与 ECS 组件参考（全部 19 类）](#4-核心模块与-ecs-组件参考全部-19-类)
+5. [3D PBR 渲染管线、特效与纯 NVRHI 2D HUD](#5-3d-pbr-渲染管线特效与纯-nvrhi-2d-hud)
+6. [体素世界、物理（角色/载具/弹道）、音频与 UDP 联机](#6-体素世界物理角色载具弹道音频与-udp-联机)
 7. [完整 Lua 脚本 API 手册](#7-完整-lua-脚本-api-手册)
-8. [编辑器 UI 与内置 3D 变换 Gizmo](#8-编辑器-ui-与内置-3d-变换-gizmo)
+8. [中文编辑器 UI、DPI 适配与内置 3D 变换 Gizmo](#8-中文编辑器-uidpi-适配与内置-3d-变换-gizmo)
 9. [AI 原生 JSON-RPC 2.0 命令全集](#9-ai-原生-json-rpc-20-命令全集)
 10. [独立发布游戏导出流程](#10-独立发布游戏导出流程)
 
@@ -21,22 +21,21 @@
 
 ## 1. 架构总览与构建目标
 
-VIPTERRA 严格执行**运行时与编辑器解耦**设计：
+VIPTERRA 采用 **`engine/`（引擎本体）与 `games/`（游戏项目）并列解耦** 结构，运行时与编辑器彻底隔离：
 
 | CMake 目标 | 类型 | 说明 | 是否包含编辑器 / ImGui |
 | --- | --- | --- | --- |
-| `vipterra_core` (`VIPTERRA::Core`) | 静态库 | 核心引擎（Core / Platform / RHI / ECS / Asset / Renderer / Physics / Audio / Script / Runtime） | 否（严禁链接） |
+| `vipterra_core` (`VIPTERRA::Core`) | 静态库 | 核心引擎（Core / Platform / RHI / ECS / Animation / Voxel / Terrain / Renderer / Physics / Ballistics / Audio / UiCanvas / Net / Script / Runtime） | 否（严禁链接） |
 | `vipterra_editor_lib` | 静态库 | 编辑器库（`ImGuiNvrhiBackend` / `TransformGizmo` / `UndoRedo` / `EditorCommandRegistry` / `AiAutomationBridge` / `GameExporter` / `EditorLayer`） | 是 |
 | `vipterra_editor` | 可执行文件 | 独立 3D 编辑器（支持 GUI、Batch、Stdio、HTTP 四种模式） | 是 |
 | `vipterra_runtime` | 可执行文件 | **纯发布态运行时**（`VIPTERRA_ENABLE_EDITOR=0`, `VIPTERRA_SHIPPING=1`），可直接对外分发 | **否** |
 | `vipterra_runtime_dev` | 可执行文件 | 开发态运行时（`VIPTERRA_ENABLE_EDITOR=1`），内嵌编辑器，按 `F1` 开关 | 是 |
-| `vipterra_asset_gen` | 可执行文件 | 生成《镜塔回响》全部自研 PBR `.glb`、`.hdr`、`.wav`、`.vprefab` 与 `.vscene` 关卡资产 | 否 |
-| `vipterra_unit_tests` | 可执行文件 | 覆盖全部子模块的 `doctest` 单元测试 | 测试链接 |
-| `vipterra_integration_tests` | 可执行文件 | 全功能端到端集成测试（真实渲染 + 物理 + 音频 + Lua 全 API + AI 流程 + 游戏导出） | 测试链接 |
+| `vipterra_unit_tests` | 可执行文件 | 覆盖核心模块（数学噪声、ECS、骨骼动画、体素、地形/角色/载具/弹道、UI/粒子/UDP 网络等）的 `doctest` 单元测试 | 测试链接 |
+| `vipterra_integration_tests` | 可执行文件 | 全功能端到端集成测试（Blender 蒙皮与挂点 + 地形 + 体素 + 角色/载具 + 弹道/毒圈 + 雾/Bloom/粒子/HUD + UDP 网络 + 中文编辑器 UI + 游戏导出与纯发布冒烟校验） | 测试链接 |
 
 ---
 
-## 2. 跨平台构建与运行
+## 2. 跨平台构建与命令行参数
 
 ### 2.1 Windows (Visual Studio 2022)
 无需手动安装 LunarG Vulkan SDK（引擎内置动态 `vulkan-1.dll` 加载器、`Vulkan-Headers` 与 `glslang`）。
@@ -47,8 +46,7 @@ VIPTERRA 严格执行**运行时与编辑器解耦**设计：
 # $env:HTTPS_PROXY = "http://127.0.0.1:7890"
 
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64 "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
-cmake --build build --config Release -- /m
-.\build\bin\Release\vipterra_asset_gen.exe
+cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
 ```
 
@@ -57,16 +55,15 @@ ctest --test-dir build -C Release --output-on-failure
 # Linux 需确保系统已安装 X11/Wayland 与 ALSA 开发头文件
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
 cmake --build build --config Release --parallel
-./build/bin/vipterra_asset_gen
 ctest --test-dir build -C Release --output-on-failure
 ```
 
 ### 2.3 可执行文件命令行参数
 
 **独立编辑器 `vipterra_editor`：**
-- `--project <path>`：加载指定 `.vipproj` 项目清单
+- `--project <path>`：加载指定 `.vipproj` 项目清单并设置 `project://` 根目录
 - `--scene <path>`：启动时加载指定 `.vscene` 场景
-- `--headless`：以无窗口 Headless 模式启动（适合 CI 或服务器 AI 批处理）
+- `--headless`：以无窗口 Headless 模式启动（支持离线渲染与自动化测试）
 - `--ai-batch <commands.json>`：批量执行 JSON-RPC 指令序列后自动退出（隐含 `--headless`）
 - `--ai-out <report.json>`：将 `--ai-batch` 执行结果报告写入文件
 - `--ai-stdio`：启用标准输入/输出逐行 JSON-RPC 2.0 服务（隐含 `--headless`）
@@ -81,181 +78,160 @@ ctest --test-dir build -C Release --output-on-failure
 
 ---
 
-## 3. 目录与资产命名规范
+## 3. 目录布局与 Blender / Adobe 资产规范
 
-| 类别 | 后缀/格式 | 示例 | 说明 |
+- `engine://` URI：始终指向 `engine/` 内置目录（如内置着色器 `engine/shaders/`）。
+- `project://` URI：指向当前激活游戏的项目根目录（如 `games/MyGame/`）。
+
+| 类别 | 后缀/格式 | 制作工具与约定 | 说明 |
 | --- | --- | --- | --- |
-| 项目清单 | `.vipproj` | `game.vipproj` | 定义游戏名、入口场景、默认 HDRI、分辨率与渲染默认参数 |
-| 场景文件 | `.vscene` | `assets/scenes/mirror_spire.vscene` | JSON 全量序列化全部实体、12 类组件与 UUID 父子层级 |
-| 预制体文件 | `.vprefab` | `assets/prefabs/star_petal.vprefab` | 可复用实体子树模板，实例化时自动重分配新 UUID |
-| 3D 模型 | `.gltf` / `.glb` | `assets/models/mv_altar_monument.glb` | 完整保留几何体、法线/切线、层级与 5 张 PBR 贴图 |
-| HDRI 环境贴图 | `.hdr` | `assets/hdri/monument_twilight.hdr` | 自研程序化等距柱状投影晨昏 HDR 环境图 |
-| 音频文件 | `.wav` / `.mp3` / `.ogg` | `assets/audio/bgm_mirror_spire.wav` | 由 `miniaudio` 统一解码播放 |
-| Lua 脚本 | `.lua` | `assets/scripts/mirror_spire_game.lua` | 采用 `snake_case` 命名，支持鼠标/键盘全交互与四幕解谜逻辑 |
-| GLSL 着色器 | `.vert` / `.frag` | `assets/shaders/pbr_forward.frag` | Vulkan GLSL 450，启动时通过内嵌 `glslang` 编译为 SPIR-V 并哈希缓存 |
+| 项目清单 | `.vipproj` | 文本 JSON | 定义游戏名、入口场景、默认 HDRI、窗口分辨率与渲染默认参数 |
+| 场景文件 | `.vscene` | 编辑器 / JSON | JSON 全量序列化全部实体、19 类组件、UUID 父子层级与骨骼绑定目标 |
+| 预制体文件 | `.vprefab` | 编辑器 / JSON | 可复用实体子树模板（武器、载具、建筑、敌人等），实例化时自动重分配新 UUID |
+| 3D 模型 | `.gltf` / `.glb` | **Blender** glTF 2.0 导出 | 支持静态与骨骼蒙皮（`JOINTS_0`/`WEIGHTS_0`、最多 128 骨骼）、关键帧动画、Morph Targets、`COLOR_0` 顶点色与 5 张 PBR 贴图 |
+| 贴图与图集 | `.png` / `.jpg` | **Photoshop / Substance 3D** | 支持 PBR 贴图（支持 `nearestFilter` 最近邻像素风）、方块图集（可配合网格参数切分）、8/16 位灰度高度图、4 层 RGBA Splatmap 与九宫格 UI 纹理 |
+| 2D UI 字体 | `.png` + `.json` | **BMFont / Photoshop** | 供 `UiCanvas::LoadBitmapFont` 加载自定义 HUD / 菜单高清位图字体；未加载时内置 `8×8` ASCII 位图字体 |
+| HDRI 环境贴图 | `.hdr` | Radiance HDR | 支持任意等距柱状投影 HDR 环境图，实时 GPU 烘焙 Split-Sum IBL |
+| 音频文件 | `.wav` / `.mp3` / `.ogg` | **Adobe Audition** | 由 `miniaudio` 解码，按总线（`SFX`/`Music`/`Voice`/`Ambient`）混音并支持 3D 距离衰减 |
+| Lua 脚本 | `.lua` | Lua 5.4 | 统一采用 `snake_case` API 命名，安全沙盒捕获运行时错误 |
+| GLSL 着色器 | `.vert` / `.frag` | `engine/shaders/` | Vulkan GLSL 450，内嵌 `glslang` 编译为 SPIR-V 并缓存至 `${VIPTERRA_BINARY_DIR}/shader_cache` |
 
 ---
 
-## 4. 核心模块与 ECS 组件参考（全部 12 类）
+## 4. 核心模块与 ECS 组件参考（全部 19 类）
 
 命名空间统一为 `vipterra`（编辑器子模块位于 `vipterra::editor`）。
 
 ### 4.1 实体与世界 API（`World`）
 - `Entity CreateEntity(name, forcedUuid)`：创建实体（默认自动附加 `TagComponent`、`TransformComponent`、`HierarchyComponent`）
 - `void DestroyEntity(entity, recursive = true)`：销毁实体（递增代数防悬垂句柄）
-- `bool IsAlive(entity)`：校验实体句柄是否仍存活
-- `Entity FindEntityByName(name)` / `FindEntityByUuid(uuid)`
+- `bool IsAlive(entity)` / `FindEntityByName(name)` / `FindEntityByUuid(uuid)`
 - `bool SetParent(child, newParent)` / `GetParent(entity)` / `GetChildren(entity)`
 - `AddComponent<T>` / `HasComponent<T>` / `GetComponent<T>` / `GetOrAddComponent<T>` / `RemoveComponent<T>`
 - `Each<Ts...>(fn)` / `View<Ts...>()`
 
-### 4.2 全部 12 类核心组件（`Components.h`）
+### 4.2 全部 19 类核心组件（`engine/core/include/vipterra/ecs/Components.h`）
 
-| 组件类型名 | JSON 组件键名 | 核心字段 |
+| 组件类型名 | JSON 键名 | 核心字段 |
 | --- | --- | --- |
 | `TagComponent` | `"Tag"` | `name`, `tag`, `uuid`, `active` |
-| `TransformComponent` | `"Transform"` | `position`, `rotation` (四元数), `eulerDegrees`, `scale`, `worldMatrix` |
+| `TransformComponent` | `"Transform"` | `position`, `rotation`, `eulerDegrees`, `scale`, `worldMatrix` |
 | `HierarchyComponent` | （自动维护） | `parent`, `children` |
-| `CameraComponent` | `"Camera"` | `projectionType` (0=Perspective, 1=Orthographic), `fovDegrees`, `orthoSize`, `nearPlane`, `farPlane`, `isPrimary`, `clearColor` |
-| `MeshRendererComponent` | `"MeshRenderer"` | `meshPath`, `primitive` (0=None,1=Cube,2=Sphere,3=Plane,4=Cylinder,5=Capsule), `castShadows`, `receiveShadows`, `visible`, `material` (`PbrMaterialData`) |
+| `CameraComponent` | `"Camera"` | `projectionType` (0=Perspective,1=Orthographic), `fovDegrees`, `orthoSize`, `nearPlane`, `farPlane`, `isPrimary`, `clearColor` |
+| `MeshRendererComponent` | `"MeshRenderer"` | `meshPath`, `primitive`, `castShadows`, `receiveShadows`, `visible`, `material` (`PbrMaterialData`) |
 | `LightComponent` | `"Light"` | `type` (0=Directional,1=Point,2=Spot), `color`, `intensity`, `range`, `spotInnerAngleDeg`, `spotOuterAngleDeg`, `castShadows`, `shadowBias`, `shadowNormalBias` |
 | `EnvironmentComponent` | `"Environment"` | `hdriPath`, `intensity`, `skyboxExposure`, `rotationYawDeg`, `drawSkybox` |
-| `RigidBodyComponent` | `"RigidBody"` | `motionType` (0=Static,1=Dynamic,2=Kinematic), `mass`, `linearDamping`, `angularDamping`, `friction`, `restitution`, `gravityFactor`, `useGravity`, `allowSleep`, `initialLinearVelocity`, `initialAngularVelocity` |
-| `ColliderComponent` | `"Collider"` | `shapeType` (0=Box,1=Sphere,2=Capsule), `boxHalfExtents`, `sphereRadius`, `capsuleHalfHeight`, `capsuleRadius`, `centerOffset`, `isTrigger` |
-| `AudioSourceComponent` | `"AudioSource"` | `clipPath`, `volume`, `pitch`, `minDistance`, `maxDistance`, `loop`, `spatial3D`, `playOnStart` |
+| `RigidBodyComponent` | `"RigidBody"` | `motionType` (0=Static,1=Dynamic,2=Kinematic), `mass`, `linearDamping`, `angularDamping`, `friction`, `restitution`, `gravityFactor`, `useGravity`, `allowSleep`, `enableCCD`, `initialLinearVelocity`, `initialAngularVelocity` |
+| `ColliderComponent` | `"Collider"` | `shapeType` (0=Box,1=Sphere,2=Capsule,3=Cylinder,4=Mesh,5=HeightField), 尺寸字段, `meshAssetKey`, `centerOffset`, `isTrigger`, `collisionLayer`, `collisionMask`, `hitboxTag` |
+| `AudioSourceComponent` | `"AudioSource"` | `clipPath`, `volume`, `pitch`, `minDistance`, `maxDistance`, `loop`, `spatial3D`, `playOnStart`, `bus` (`AudioBus`), `rolloff` (`AudioRolloff`), `rolloffFactor` |
 | `AudioListenerComponent` | `"AudioListener"` | `isPrimary`, `masterGain` |
 | `ScriptComponent` | `"Script"` | `scriptPath`, `inlineSource`, `enabled` |
+| `AnimatorComponent` | `"Animator"` | `currentClip`, `currentTime`, `playbackSpeed`, `loop`, `playing`, `nextClip`, `blendDuration`, `blendElapsed`, `upperBodyClip`, `upperBodyTime`, `upperBodyWeight`, `upperBodyRootBone`, `morphWeights` |
+| `BoneAttachmentComponent` | `"BoneAttachment"` | `targetEntity`, `targetUuid`, `boneName`, `localPosition`, `localRotationEuler`, `localScale` |
+| `LodGroupComponent` | `"LodGroup"` | `levels` (`meshKey`, `maxDistance`), `cullDistance` |
+| `CharacterControllerComponent` | `"CharacterController"` | `standingHeight`, `crouchingHeight`, `proneHeight`, `radius`, `mass`, `maxSlopeAngleDeg`, `maxStrength`, `stairStepUp`, `jumpSpeed`, `stance` (`Standing`/`Crouching`/`Prone`), `isGrounded`, `velocity`, `collisionLayer`, `collisionMask` |
+| `VehicleComponent` | `"Vehicle"` | `chassisHalfExtents`, `mass`, `maxEngineTorque`, `maxRpm`, `minRpm`, `wheelRadius`, `wheelWidth`, `wheelBase`, `trackWidth`, `suspensionMinLength`, `suspensionMaxLength`, `suspensionFrequency`, `suspensionDamping`, `maxSteerAngleDeg`, `maxBrakeTorque`, `maxHandBrakeTorque`, `throttle`, `steer`, `brake`, `handbrake`, `speedKmh`, `rpm`, `currentGear` |
+| `TerrainComponent` | `"Terrain"` | `heightmapPath`, `splatmapPath`, `layerTextures[4]`, `layerTilings[4]`, `sizeX`, `sizeZ`, `maxHeight`, `resolution`, `collisionLayer`, `collisionMask` |
+| `ParticleEmitterComponent` | `"ParticleEmitter"` | `texturePath`, `emitRate`, `maxParticles`, `minLifetime`, `maxLifetime`, `startSize`, `endSize`, `startSpeed`, `gravity`, `coneAngleDeg`, `startColor`, `endColor`, `additive`, `loop`, `playing`, `localSpace` |
 
-**`PbrMaterialData` 字段：**
-- `name`, `baseColorFactor`, `metallicFactor`, `roughnessFactor`, `emissiveFactor`, `normalScale`, `occlusionStrength`, `alphaCutoff`, `alphaMode` (0=Opaque, 1=Mask, 2=Blend), `doubleSided`
+**`PbrMaterialData` 扩展字段：**
+- `name`, `baseColorFactor`, `metallicFactor`, `roughnessFactor`, `emissiveFactor`, `normalScale`, `occlusionStrength`, `alphaCutoff`, `alphaMode` (0=Opaque, 1=Mask, 2=Blend), `doubleSided`, `nearestFilter`, `uvScale`, `uvOffset`
 - 5 张标准纹理：`baseColorTexture`, `normalTexture`, `metallicRoughnessTexture`, `occlusionTexture`, `emissiveTexture`
 
 ---
 
-## 5. 3D PBR 渲染管线与参数配置
+## 5. 3D PBR 渲染管线、特效与纯 NVRHI 2D HUD
 
-`SceneRenderer` 每帧执行 6 个标准 GPU 渲染阶段：
-1. **Shadow Pass**：2048² `D32` 方向光软阴影贴图 + Texel Snapping 抗闪烁。
-2. **Depth-Normal Prepass**：输出视图空间法线 `RGBA16F` 与主深度 `D32`。
-3. **SSAO + Bilateral Blur Pass**：32 样本半球核 + 4×4 随机旋转噪声 + Range Check + 边缘保持双边滤波。
-4. **Main HDR Forward PBR Pass**：`RGBA16F`，完整 Cook-Torrance GGX BRDF + Split-Sum IBL（`envCubemap` 512²、`irradianceMap` 32²、`prefilterMap` 128²×5mip、`brdfLut` 256²）+ 最多 16 盏光源 + 16-tap Poisson PCF 软阴影 + 透明排序。
-5. **Skybox & DebugDraw Pass**：Poly Haven HDR 天空盒 + 可选世界网格、碰撞体线框与穿透显示的 3D Gizmo。
-6. **Tone Mapping Pass**：`ACES Filmic` / `Reinhard` / `Neutral` + 曝光 + sRGB Gamma 编码输出至 `RGBA8`。
+`SceneRenderer` 每帧执行以下完整 GPU 渲染流程：
+1. **Shadow Pass** (`shadow_depth.vert/.frag` + `terrain_splat`)：2048² `D32` 方向光软阴影，支持 128 骨骼蒙皮、`COLOR_0` 顶点色与 Texel Snapping。
+2. **Depth-Normal Prepass** (`depth_normal.vert/.frag`)：输出视图空间法线 `RGBA16F` 与主深度 `D32`（支持骨骼蒙皮与体素平滑顶点法线）。
+3. **SSAO + Bilateral Blur Pass**：32 样本半球核 + 4×4 旋转噪声 + Range Check + 边缘保持双边滤波。
+4. **Main HDR Forward PBR + Terrain + Fog Pass** (`pbr_forward` / `terrain_splat`)：`RGBA16F`，6 平面 Gribb-Hartmann 视锥剔除与距离 LOD、Cook-Torrance GGX BRDF + Split-Sum IBL、16-tap Poisson PCF 软阴影、4 层地形 Splatting、透明排序与指数高度雾。
+5. **Skybox + DebugDraw + Particle Pass**：HDR 天空盒、网格/碰撞体/3D Gizmo，以及 CPU 模拟的 GPU 公告板粒子（`particle.vert/.frag`，支持 Alpha 混合与 Additive 加法发光）。
+6. **Bloom & Tonemap Post-Process Pass** (`bloom.frag` -> `tonemap.frag`)：Bright-Pass 提取 + 可分离水平/垂直高斯模糊叠加泛光，`ACES Filmic` / `Reinhard` / `Neutral` 色调映射、屏幕暗角（`vignetteIntensity`）与屏幕染色（`screenTint`）。
+7. **Pure-NVRHI 2D HUD Pass** (`ui_canvas.vert/.frag` + `UiCanvas`)：零 ImGui 依赖的动态批次渲染，支持矩形、描边、纹理、`9-Slice` 九宫格、进度条、准星、内置 8×8 ASCII 与 BMFont（`.png + .json`）文本绘制以及 Scissor 裁剪栈，最后由 `blit.frag` 复制到交换链/离屏靶标。
 
-核心设置结构 `RenderSettings`：
-- `enableShadows`, `shadowMapResolution`, `shadowOrthoSize`, `shadowBias`
-- `enableSSAO`, `ssaoRadius`, `ssaoBias`, `ssaoPower`, `ssaoStrength`
-- `enableIBL`, `iblIntensity`, `drawSkybox`
-- `tonemapMode` (`TonemapMode::ACES` / `Reinhard` / `Neutral`), `exposure`, `gamma`
-- `drawGrid`, `drawColliders`
+核心设置 `RenderSettings`：
+- 阴影与 SSAO：`enableShadows`, `shadowMapResolution`, `shadowOrthoSize`, `shadowBias`, `enableSSAO`, `ssaoRadius`, `ssaoBias`, `ssaoPower`, `ssaoStrength`
+- IBL 与色调映射：`enableIBL`, `iblIntensity`, `drawSkybox`, `tonemapMode`, `exposure`, `gamma`
+- 雾效与后期特效：`enableFog`, `fogColor`, `fogDensity`, `fogStart`, `fogHeightFalloff`, `enableBloom`, `bloomThreshold`, `bloomIntensity`, `vignetteIntensity`, `screenTint`
+- 辅助绘制：`drawGrid`, `drawColliders`
 
 ---
 
-## 6. 3D 物理与音频系统接口
+## 6. 体素世界、物理（角色/载具/弹道）、音频与 UDP 联机
 
-### 6.1 `PhysicsWorld`（JoltPhysics v5.3.0）
-- 固定步长默认 `1/60s`（最多 4 子步）。
-- 对象层明确区分：`NON_MOVING`（静态）、`MOVING`（动态/运动学）、`TRIGGER`（传感器触发器）。
-- 公开接口：`Step`, `ResetBodies`, `SyncBodies`, `DrainEvents`, `SetGravity`, `GetGravity`, `AddForce`, `AddImpulse`, `AddTorque`, `SetLinearVelocity`, `GetLinearVelocity`, `SetAngularVelocity`, `GetAngularVelocity`, `TeleportBody`, `Raycast`, `OverlapSphere`。
-
-### 6.2 `AudioEngine`（miniaudio 0.11.22）
-- 默认初始化系统音频后端；若在无声卡 CI / 服务器环境失败，自动降级为 `ma_backend_null` 并输出警告日志。
-- 公开接口：`Initialize(preferNullDevice)`, `Update(world)`, `PlayOneShot(clipPath, volume)`, `SetMasterVolume(volume)`, `GetMasterVolume()`, `StopAll()`。
+- **`Noise`（`vipterra/math/Noise.h`）**：`Perlin2D/3D`, `Simplex2D/3D`, `Fbm2D/3D`, `Ridged3D`, `Cellular2D`。
+- **`VoxelWorld`（`vipterra/voxel/VoxelWorld.h`）**：
+  - `16×128×16` 区块与 `ChunkCoord` 哈希表存储，`RLE` 二进制 `'VCHK'` 区块序列化；
+  - 双通道 6 邻域 BFS 光照（高 4 位太阳光 `0..15` + 低 4 位火把/岩浆光源 `0..15`，含光源放置递增与销毁泛洪重算消除）；
+  - 隐藏面剔除与 4 采样平滑 AO（依据对角顶点遮挡和自适应翻转三角形避免阴影折痕）；
+  - `UpdateStreaming` 视距区块动态加载卸载、`SyncToWorld` 自动生成网格资产与静态 `ColliderShapeType::Mesh` 碰撞体、Amanatides-Woo 3D DDA 精确 `Raycast`。
+- **`PhysicsWorld`（JoltPhysics v5.3.0）**：
+  - 支持 16 位 `collisionLayer` / `collisionMask` 位掩码碰撞过滤与 `LinearCast` 高速防穿透 CCD；
+  - 集成 `JPH::CharacterVirtual`（防穿透内体、斜坡检测、自动上台阶与头顶净空校验站/蹲/趴切换）与 `JPH::VehicleConstraint`（4 轮悬架与扭矩/转向/手刹控制）；
+  - 公开 `Step`, `Raycast`（含掩码过滤）, `SphereCast`, `OverlapSphere`, `MoveCharacter`, `SetCharacterStance`, `SetVehicleControls`, `DrainEvents`。
+- **`BallisticsSystem`（`vipterra/physics/BallisticsSystem.h`）**：
+  - 支持高速步枪弹丸亚步长积分（阻尼 + 重力 + 命中体 `hitboxTag` 伤害倍率计算）、弹性抛物线爆炸手雷与动态收缩 `PlayZoneState`（安全区实时半径/中心插值与圈外伤害判定）。
+- **`AudioEngine`（miniaudio 0.11.22）**：
+  - 支持 5 路独立音量总线（`Master`, `SFX`, `Music`, `Voice`, `Ambient`）及 `PlayOneShot3D` 空间衰减（`Inverse` / `Linear` / `Exponential`），无声卡环境自动降级 `ma_backend_null`。
+- **`NetworkManager`（`vipterra/net/NetworkManager.h`）**：
+  - 跨平台非阻塞 UDP 套接字（魔数 `'VTNT'`），支持 `UnreliableSequenced` 与 `ReliableOrdered`（32 位 ACK 位掩码、自动重传与 64KB 分片重组）、`ByteWriter`/`ByteReader`、客户端 `SnapshotInterpolator` 与服务端 `LagCompensator` 历史姿态回溯。
 
 ---
 
 ## 7. 完整 Lua 脚本 API 手册
 
-所有 Lua API 统一采用 **`snake_case`** 命名。脚本文件返回一个 Lua 表以注册生命周期与物理回调：
-
-```lua
-local Player = {}
-
-function Player:on_create() end
-function Player:on_start()
-    local petal = World.instantiate_prefab("assets/prefabs/star_petal.vprefab", Math.vec3(0, 8, 0), "SpawnedPetal")
-    if petal:is_valid() then
-        Log.info("已召唤星瓣预制体")
-    end
-end
-function Player:on_update(dt) end
-function Player:on_fixed_update(fixed_dt) end
-function Player:on_destroy() end
-function Player:on_collision_enter(other_entity, contact_point, normal) end
-function Player:on_collision_exit(other_entity, contact_point, normal) end
-function Player:on_trigger_enter(other_entity, contact_point, normal) end
-function Player:on_trigger_exit(other_entity, contact_point, normal) end
-
-return Player
-```
-
-### 7.1 模块 API 速查表
+所有 Lua API 统一采用 **`snake_case`** 命名，支持 `on_create`, `on_start`, `on_update(dt)`, `on_fixed_update(fixed_dt)`, `on_destroy`, `on_collision_enter/exit`, `on_trigger_enter/exit` 生命周期回调。
 
 | 模块 | 可用函数 / 字段 |
 | --- | --- |
-| `Math` | `Vec2`, `Vec3`, `Vec4`, `Quat`, `Math.vec2(x,y)`, `Math.vec3(x,y,z)`, `Math.vec4(x,y,z,w)`, `Math.quat_euler(rx,ry,rz)`, `Math.lerp(a,b,t)`, `Math.clamp(v,lo,hi)`, `Math.distance(a,b)` |
-| `World` | `create_entity(name)`, `destroy_entity(e)`, `find_entity(name)`, `is_alive(e)`, `entity_count()`, `get_all_entities()`, `set_parent(child,parent)`, `get_parent(e)`, `get_children(e)`, `save_prefab(root,path)`, `instantiate_prefab(path [, pos [, name]])`, `save_scene(path)`, `load_scene(path)` |
-| `Entity` | `id()`, `is_valid()`, `get_name()`, `set_name(n)`, `destroy()`, `get_transform()`, `get_tag()`, `add_*/get_*/has_*/remove_*`（覆盖 `camera`, `mesh_renderer`, `light`, `environment`, `rigidbody`, `collider`, `audio_source`, `audio_listener`, `script`） |
-| `Physics` | `set_gravity(g)`, `get_gravity()`, `add_force(e,f)`, `add_impulse(e,i)`, `add_torque(e,t)`, `set_linear_velocity(e,v)`, `get_linear_velocity(e)`, `set_angular_velocity(e,v)`, `get_angular_velocity(e)`, `raycast(origin,dir,maxDist)`, `overlap_sphere(center,radius)` |
-| `Audio` | `play_oneshot(clip,volume)`, `set_master_volume(v)`, `get_master_volume()`；组件 `AudioSource`: `play()`, `pause()`, `stop()`, `is_playing` |
-| `Input` / `Key` | `Input.is_key_down(k)`, `is_key_pressed(k)`, `is_mouse_down(b)`, `get_mouse_position()`, `get_mouse_delta()`；`Key.Space`, `W/A/S/D/Q/E/R/F`, `Escape` |
-| `Renderer` | `set_exposure(v)`, `set_tonemap_mode(mode)`, `set_ssao_enabled(en)`, `set_shadows_enabled(en)`, `load_hdri(path)`, `import_gltf(path,name)`, `capture_screenshot(path)` |
-| `Time` | `delta_time()`, `fixed_delta_time()`, `elapsed_time()`, `frame_count()`, `set_time_scale(s)` |
-| `Log` | `trace(msg)`, `info(msg)`, `warn(msg)`, `error(msg)` |
-| 枚举 | `LightType`, `MotionType`, `ColliderShape`, `PrimitiveMesh`, `TonemapMode` |
+| `Math` | `Vec2`, `Vec3`, `Vec4`, `Quat`, `vec2`, `vec3`, `vec4`, `quat_euler`, `lerp`, `clamp`, `distance` |
+| `World` | `create_entity`, `destroy_entity`, `find_entity`, `is_alive`, `entity_count`, `get_all_entities`, `set_parent`, `get_parent`, `get_children`, `save_prefab`, `instantiate_prefab`, `save_scene`, `load_scene` |
+| `Entity` | `id`, `is_valid`, `get_name`, `set_name`, `destroy`, `get_transform`, `get_tag`, `add_*/get_*/has_*/remove_*`（核心组件）；动画与骨骼挂点：`play_anim(clip [,loop,speed])`, `crossfade_anim(clip, dur [,loop])`, `set_upper_body_anim(clip, weight, rootBone)`, `set_morph_weight(idx, weight)`, `attach_to_bone(target, boneName, localPos)` |
+| `Physics` | `set_gravity`, `get_gravity`, `add_force`, `add_impulse`, `add_torque`, `set_linear_velocity`, `get_linear_velocity`, `set_angular_velocity`, `get_angular_velocity`, `teleport_body`, `raycast`, `raycast_masked`, `sphere_cast`, `overlap_sphere`, `move_character`, `set_character_stance`, `is_character_grounded`, `control_vehicle`, `get_vehicle_speed_kmh` |
+| `Noise` | `perlin2d`, `perlin3d`, `simplex2d`, `simplex3d`, `fbm2d`, `fbm3d`, `ridged3d`, `cellular2d` |
+| `Voxel` | `build_default_atlas`, `configure_atlas`, `set_block`, `get_block`, `get_sun_light`, `get_block_light`, `generate_chunk`, `update_streaming`, `sync_to_world`, `raycast`, `clear` |
+| `Terrain` | `sample_height(entity, x, z)`, `sample_normal(entity, x, z)`, `rebuild()` |
+| `Ballistics` | `fire_bullet(origin, dir [,speed,dmg,instigator])`, `throw_grenade(origin, dir, speed, radius, dmg)`, `start_zone_shrink(targetCenter, targetRadius, duration, dps)`, `is_inside_zone(pos)`, `get_zone_radius()`, `drain_hits()` |
+| `Particles` | `emit_burst(entity, count)` |
+| `UI` | `draw_rect`, `draw_rect_outline`, `draw_texture`, `draw_nine_slice`, `draw_progress_bar`, `draw_crosshair`, `draw_text`, `measure_text`, `load_font`, `push_clip_rect`, `pop_clip_rect`, `hit_test_rect` |
+| `Net` | `start_server(port [,maxClients])`, `connect(host, port)`, `disconnect()`, `send_reliable(msg)`, `send_unreliable(msg)`, `broadcast_reliable(msg)`, `broadcast_unreliable(msg)`, `get_role()`, `get_bound_port()`, `get_peer_count()` |
+| `Audio` | `play_oneshot`, `play_oneshot_3d(clip, pos, vol, pitch, minD, maxD, bus)`, `set_master_volume`, `get_master_volume`, `set_bus_volume(bus, v)`, `get_bus_volume(bus)` |
+| `Input` / `Key` | `is_key_down`, `is_key_pressed`, `is_mouse_down`, `is_mouse_pressed`, `is_mouse_released`, `get_mouse_position`, `get_mouse_delta`, `get_scroll_delta`, `get_window_size`, `set_cursor_locked(locked)`, `is_cursor_locked()` |
+| `Camera` / `Window` | `Camera.screen_to_ray(x, y)`, `Window.set_title(title)` |
+| `Renderer` | `set_exposure`, `set_tonemap_mode`, `set_ssao_enabled`, `set_shadows_enabled`, `load_hdri`, `import_gltf`, `capture_screenshot`, `set_fog`, `set_bloom`, `set_vignette`, `set_screen_tint` |
+| `Time` / `Log` | `Time`: `delta_time`, `fixed_delta_time`, `elapsed_time`, `frame_count`, `set_time_scale`；`Log`: `trace`, `info`, `warn`, `error` |
+| 枚举 | `LightType`, `MotionType`, `ColliderShape`, `CharacterStance`, `AudioBus`, `PrimitiveMesh`, `ProjectionType`, `TonemapMode` |
 
 ---
 
-## 8. 编辑器 UI、中文字体与内置 3D 变换 Gizmo
+## 8. 中文编辑器 UI、DPI 适配与内置 3D 变换 Gizmo
 
-- **跨平台中文字体与高 DPI 支持**：
-  - 编辑器启动时通过 `EditorLayer::LoadChineseFont` 自动加载包含完整中文与常用符号的字形图集，并依据系统 DPI 缩放自动调节字号与控件尺寸。
-  - 字体查找优先级：
-    1. 项目自定义字体：`assets/fonts/NotoSansSC-Regular.ttf` / `assets/fonts/editor_ui.ttf` / `assets/fonts/editor_ui.ttc`
-    2. 操作系统自带无衬线中文字体：Windows（`msyh.ttc` 微软雅黑 / `Deng.ttf` / `simhei.ttf`）、macOS（`PingFang.ttc` 苹方 / `STHeiti Medium.ttc`）、Linux（`NotoSansCJK-Regular.ttc` / `wqy-microhei.ttc`）
-- **界面面板与默认布局**：首次启动自动按五区专业 DockSpace 排布——顶部工具栏（运行 / 暂停 / 停止 / 单步 / 变换工具 / 局部坐标 / 网格吸附 / 导出发布游戏）、左侧场景层级（Hierarchy）、中央 3D 视口（Viewport）、右侧检视器（Inspector，支持全组件编辑与 `+ 添加组件`）与渲染与资产标签页、底部控制台与 AI 指令（Console & AI RPC）。可在顶部菜单 **视图 -> 重置默认布局** 一键恢复。
-- **快捷键**：
-  - `W`：平移 Gizmo (`Translate`)
-  - `E`：旋转 Gizmo (`Rotate`)
-  - `R`：缩放 Gizmo (`Scale`)
-  - `Ctrl+Z` / `Ctrl+Y`：撤销 / 重做
-  - 右键按住 + `WASD/QE` + `Shift` 加速：自由漫游编辑器相机
-  - `F1`：在开发态运行时 `vipterra_runtime_dev` 中显示/隐藏内嵌编辑器
+- **跨平台中文字体与 Headless 支持**：自动按 DPI 缩放字号并加载项目自定义字体或操作系统自带中文无衬线字体（Windows `msyh.ttc` 等），且支持无窗口模式下离线渲染完整编辑器 Dockspace 画面。
+- **全功能检视器（Inspector）与渲染面板**：支持全部 19 类组件属性实时编辑、`+ 添加组件`（含 `Animator`、`BoneAttachment`、`LodGroup`、`CharacterController`、`Vehicle`、`Terrain`、`ParticleEmitter`）、体积雾/Bloom/暗角实时调参。
+- **快捷键**：`W` 平移 / `E` 旋转 / `R` 缩放、`Ctrl+Z` / `Ctrl+Y` 撤销重做、右键 + `WASD/QE` + `Shift` 漫游、`F1` 切换 `vipterra_runtime_dev` 内嵌编辑器。
 
 ---
 
 ## 9. AI 原生 JSON-RPC 2.0 命令全集
 
-所有命令统一采用 `<domain>.<action>` 命名，可通过 `--ai-batch`、`--ai-stdio`、`--ai-port` 或编辑器内 AI 控制台调用。
-
 | 类别 | 命令名 | 功能说明 |
 | --- | --- | --- |
 | 能力发现 | `editor.describe_capabilities` | 导出全部命令及参数 Schema |
 | 生命周期 | `editor.quit` | 请求安全退出编辑器 |
+| 项目管理 | `project.create_game`, `project.export_game` | 在 `games/<name>` 创建空白工程脚手架，或打包不含编辑器的纯发布游戏 |
 | 场景管理 | `scene.new`, `scene.load`, `scene.save`, `scene.summary` | 新建/加载/保存 `.vscene` 及查询渲染统计 |
 | 实体操作 | `entity.create`, `entity.destroy`, `entity.find`, `entity.list`, `entity.inspect`, `entity.set_parent` | 全生命周期实体与层级控制 |
-| 组件操作 | `component.add`, `component.set`, `component.get`, `component.remove` | 读写全部 12 类组件 JSON 属性 |
-| 资产与渲染 | `asset.import_gltf`, `asset.load_hdri`, `renderer.set_settings`, `renderer.capture_screenshot` | 导入模型、烘焙 IBL、配置 PBR 与截帧 |
+| 组件操作 | `component.add`, `component.set`, `component.get`, `component.remove` | 读写全部 19 类组件 JSON 属性 |
+| 资产与渲染 | `asset.import_gltf`, `asset.load_hdri`, `renderer.set_settings`, `renderer.capture_screenshot` | 导入模型、烘焙 IBL、配置 PBR/雾/Bloom 与截帧 |
+| 动画控制 | `anim.play`, `anim.crossfade` | 播放目标实体骨骼动画或平滑过渡 |
+| 体素与地形 | `voxel.generate_chunk`, `voxel.set_block`, `voxel.get_block`, `voxel.raycast`, `terrain.sample_height` | 区块生成、方块读写与 3D DDA 拾取 / 地形采样 |
+| 弹道与网络 | `ballistics.fire`, `zone.shrink`, `net.status` | 物理子弹发射、安全区收缩控制与联机状态查询 |
 | 视角与 Gizmo | `camera.set_editor_view`, `gizmo.set_mode`, `gizmo.select_entity`, `gizmo.apply_delta` | 编辑器视角定位、Gizmo 切换与可撤销增量变换 |
 | 撤销重做 | `undo.undo`, `undo.redo` | 操作历史回退/前进 |
 | 预制体与脚本 | `prefab.save`, `prefab.instantiate`, `script.attach`, `script.reload`, `script.exec` | 预制体保存/实例化与 Lua 脚本挂载/热重载/即时执行 |
-| 仿真控制 | `sim.play`, `sim.pause`, `sim.stop`, `sim.step` | 启停仿真或确定性推进 N 帧物理+脚本 |
-| 游戏导出 | `project.export_game` | 一键导出剔除编辑器的独立发布游戏并支持冒烟启动校验 |
-
-**AI 批量调用示例（`commands.json`）：**
-```json
-[
-  { "jsonrpc": "2.0", "id": 1, "method": "scene.new" },
-  { "jsonrpc": "2.0", "id": 2, "method": "asset.import_gltf", "params": { "path": "assets/models/mv_altar_monument.glb", "name": "Altar", "position": [0, 0.5, 0] } },
-  { "jsonrpc": "2.0", "id": 3, "method": "sim.step", "params": { "frames": 60 } },
-  { "jsonrpc": "2.0", "id": 4, "method": "renderer.capture_screenshot", "params": { "path": "preview.png" } },
-  { "jsonrpc": "2.0", "id": 5, "method": "project.export_game", "params": { "gameName": "EchoesOfTheMirrorSpire", "entryScene": "assets/scenes/mirror_spire.vscene", "outputDir": "dist/EchoesGame", "smokeTest": true } }
-]
-```
-运行：
-```bash
-./build/bin/Release/vipterra_editor --headless --ai-batch commands.json --ai-out report.json
-```
+| 仿真控制 | `sim.play`, `sim.pause`, `sim.stop`, `sim.step` | 启停仿真或确定性推进 N 帧 |
 
 ---
 
@@ -265,7 +241,8 @@ return Player
 2. 在编辑器顶部工具栏点击 **“导出发布游戏”**，或通过 AI 命令 `project.export_game` 调用。
 3. 导出目录将包含：
    - `<GameName>.exe`（或 Linux/macOS 可执行文件）：基于 `vipterra_runtime`，**零编辑器代码与 ImGui 依赖**
-   - `game.vipproj`：游戏项目清单
-   - `assets/`：全部场景、预制体、模型、Poly Haven HDRI、音频、Lua 脚本与 GLSL 着色器
+   - `game.vipproj`（或 `project.vipproj`）：游戏项目清单
+   - `assets/`：全部场景、预制体、模型、贴图、HDRI、音频与 Lua 脚本
+   - `engine/shaders/`：内置运行时 GLSL 着色器
    - `export_manifest.json`：审计清单（明确标注 `"editorIncluded": false, "shippingBuild": true`）
 4. 双击可执行文件或传入 `--smoke-test-frames 5` 即可验证完全脱离编辑器独立运行。

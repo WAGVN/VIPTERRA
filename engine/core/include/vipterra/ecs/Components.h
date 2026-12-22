@@ -1,0 +1,480 @@
+#pragma once
+/**
+ * @file Components.h
+ * @brief VIPTERRA 全部 12 类核心 ECS 组件与 PBR 材质数据结构定义
+ * @details
+ *  组件列表：
+ *   1. TagComponent           （名称、标签、唯一 UUID、启用状态）
+ *   2. TransformComponent     （局部位置/旋转/缩放 + 缓存的世界矩阵）
+ *   3. HierarchyComponent     （父子层级引用）
+ *   4. CameraComponent        （透视/正交相机参数、主相机标记）
+ *   5. MeshRendererComponent  （网格路径/内建类型 + 完整 PBR 材质）
+ *   6. LightComponent         （方向光/点光/聚光 + 阴影参数）
+ *   7. EnvironmentComponent   （Poly Haven HDRI IBL 路径、强度、天空盒开关）
+ *   8. RigidBodyComponent     （静态/动态/运动学刚体、质量、阻尼）
+ *   9. ColliderComponent      （Box/Sphere/Capsule 碰撞体 + 触发器）
+ *  10. AudioSourceComponent   （3D 空间音频源参数）
+ *  11. AudioListenerComponent （3D 音频听者标记）
+ *  12. ScriptComponent        （Lua 脚本路径、启用状态、运行期状态句柄）
+ */
+
+#include "vipterra/core/Types.h"
+#include "vipterra/core/Uuid.h"
+#include "vipterra/ecs/Entity.h"
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace vipterra {
+
+// ============================================================================
+// 通用枚举定义
+// ============================================================================
+
+enum class AlphaMode : std::uint8_t {
+    Opaque = 0,
+    Mask   = 1,
+    Blend  = 2
+};
+
+enum class LightType : std::uint8_t {
+    Directional = 0,
+    Point       = 1,
+    Spot        = 2
+};
+
+enum class ProjectionType : std::uint8_t {
+    Perspective  = 0,
+    Orthographic = 1
+};
+
+enum class BodyMotionType : std::uint8_t {
+    Static    = 0,
+    Dynamic   = 1,
+    Kinematic = 2
+};
+
+enum class ColliderShapeType : std::uint8_t {
+    Box         = 0,
+    Sphere      = 1,
+    Capsule     = 2,
+    Cylinder    = 3,
+    Mesh        = 4,
+    HeightField = 5
+};
+
+enum class CharacterStance : std::uint8_t {
+    Standing  = 0,
+    Crouching = 1,
+    Prone     = 2
+};
+
+enum class AudioBus : std::uint8_t {
+    Master  = 0,
+    SFX     = 1,
+    Music   = 2,
+    Voice   = 3,
+    Ambient = 4
+};
+
+enum class AudioRolloff : std::uint8_t {
+    Inverse     = 0,
+    Linear      = 1,
+    Exponential = 2
+};
+
+enum class PrimitiveMeshType : std::uint8_t {
+    None     = 0,
+    Cube     = 1,
+    Sphere   = 2,
+    Plane    = 3,
+    Cylinder = 4,
+    Capsule  = 5
+};
+
+// ============================================================================
+// 完整金属-粗糙度 PBR 材质数据（完全对齐 glTF 2.0 规范）
+// ============================================================================
+
+struct PbrMaterialData {
+    std::string name = "DefaultMaterial";
+
+    Vec4 baseColorFactor{1.0f, 1.0f, 1.0f, 1.0f};
+    float metallicFactor = 0.0f;
+    float roughnessFactor = 0.5f;
+    Vec3 emissiveFactor{0.0f, 0.0f, 0.0f};
+    float normalScale = 1.0f;
+    float occlusionStrength = 1.0f;
+    float alphaCutoff = 0.5f;
+    AlphaMode alphaMode = AlphaMode::Opaque;
+    bool doubleSided = false;
+    bool nearestFilter = false; // 像素风体素/贴图图集启用最近邻采样
+    Vec2 uvScale{1.0f, 1.0f};
+    Vec2 uvOffset{0.0f, 0.0f};
+
+    // 5 张标准 PBR 贴图路径（支持磁盘路径或 glTF 内嵌缓存键）
+    std::string baseColorTexture;
+    std::string normalTexture;
+    std::string metallicRoughnessTexture;
+    std::string occlusionTexture;
+    std::string emissiveTexture;
+};
+
+// ============================================================================
+// 12 大核心组件
+// ============================================================================
+
+/// 1. 实体标识与元数据组件
+struct TagComponent {
+    std::string name = "Entity";
+    std::string tag = "Default";
+    Uuid uuid = Uuid::Generate();
+    bool active = true;
+};
+
+/// 2. 空间变换组件（局部坐标系采用右手系：+X 右，+Y 上，+Z 朝外）
+struct TransformComponent {
+    Vec3 position{0.0f, 0.0f, 0.0f};
+    Quat rotation{1.0f, 0.0f, 0.0f, 0.0f}; // (w, x, y, z)
+    Vec3 scale{1.0f, 1.0f, 1.0f};
+
+    // 由 TransformSystem 每帧根据父子关系自动更新的缓存世界矩阵
+    Mat4 worldMatrix{1.0f};
+    bool dirty = true;
+
+    Mat4 GetLocalMatrix() const {
+        return glm::translate(Mat4(1.0f), position)
+             * glm::toMat4(glm::normalize(rotation))
+             * glm::scale(Mat4(1.0f), scale);
+    }
+
+    Vec3 GetEulerDegrees() const {
+        return glm::degrees(glm::eulerAngles(glm::normalize(rotation)));
+    }
+
+    void SetEulerDegrees(const Vec3& eulerDeg) {
+        rotation = glm::quat(glm::radians(eulerDeg));
+        dirty = true;
+    }
+
+    Vec3 GetWorldPosition() const {
+        return Vec3(worldMatrix[3]);
+    }
+
+    Vec3 GetForward() const {
+        return glm::normalize(rotation * Vec3(0.0f, 0.0f, -1.0f));
+    }
+
+    Vec3 GetRight() const {
+        return glm::normalize(rotation * Vec3(1.0f, 0.0f, 0.0f));
+    }
+
+    Vec3 GetUp() const {
+        return glm::normalize(rotation * Vec3(0.0f, 1.0f, 0.0f));
+    }
+};
+
+/// 3. 父子层级关系组件
+struct HierarchyComponent {
+    Entity parent = Entity::Null();
+    std::vector<Entity> children;
+};
+
+/// 4. 相机组件
+struct CameraComponent {
+    ProjectionType projectionType = ProjectionType::Perspective;
+    float fovDegrees = 60.0f;
+    float orthoSize = 10.0f;
+    float nearPlane = 0.1f;
+    float farPlane = 1000.0f;
+    bool isPrimary = false;
+    Vec4 clearColor{0.08f, 0.09f, 0.12f, 1.0f};
+};
+
+/// 5. 网格渲染组件（支持内建几何体与 glTF 网格键）
+struct MeshRendererComponent {
+    std::string meshPath; // 网格资产标识（如 "primitive://sphere" 或 "assets/models/x.glb#0"）
+    PrimitiveMeshType primitive = PrimitiveMeshType::None;
+    std::uint32_t submeshIndex = 0;
+    PbrMaterialData material;
+    bool castShadows = true;
+    bool receiveShadows = true;
+    bool visible = true;
+};
+
+/// 6. 光源组件
+struct LightComponent {
+    LightType type = LightType::Directional;
+    Vec3 color{1.0f, 1.0f, 1.0f};
+    float intensity = 3.0f;
+    float range = 25.0f;
+    float spotInnerAngleDeg = 20.0f;
+    float spotOuterAngleDeg = 35.0f;
+    bool castShadows = false;
+    float shadowBias = 0.0015f;
+    float shadowNormalBias = 0.02f;
+};
+
+/// 7. 环境与 IBL 照明组件（留空时自动使用内置程序化天空 IBL）
+struct EnvironmentComponent {
+    std::string hdriPath;
+    float intensity = 1.0f;
+    float skyboxExposure = 1.0f;
+    float rotationYawDeg = 0.0f;
+    bool drawSkybox = true;
+};
+
+/// 8. 3D 刚体组件（由 JoltPhysics 驱动）
+struct RigidBodyComponent {
+    BodyMotionType motionType = BodyMotionType::Dynamic;
+    float mass = 1.0f;
+    float linearDamping = 0.05f;
+    float angularDamping = 0.05f;
+    float friction = 0.5f;
+    float restitution = 0.25f;
+    float gravityFactor = 1.0f;
+    bool useGravity = true;
+    bool allowSleep = true;
+    bool isAwake = true;
+    bool enableCCD = false; // 开启高速连续碰撞检测（LinearCast），防子弹/高速碎片穿模
+    Vec3 initialLinearVelocity{0.0f};
+    Vec3 initialAngularVelocity{0.0f};
+};
+
+/// 9. 3D 碰撞体组件
+struct ColliderComponent {
+    ColliderShapeType shapeType = ColliderShapeType::Box;
+    Vec3 boxHalfExtents{0.5f, 0.5f, 0.5f};
+    float sphereRadius = 0.5f;
+    float capsuleHalfHeight = 0.5f;
+    float capsuleRadius = 0.35f;
+    float cylinderHalfHeight = 0.5f;
+    float cylinderRadius = 0.5f;
+    std::string meshAssetKey; // 当 shapeType == Mesh 时使用的网格键（留空则回退同实体 MeshRendererComponent）
+    Vec3 centerOffset{0.0f};
+    bool isTrigger = false;
+    std::uint16_t collisionLayer = 0x0001; // 16 位碰撞层掩码（物理过滤与子弹屏蔽）
+    std::uint16_t collisionMask = 0xFFFF;
+    std::string hitboxTag; // 命中部位标签（例如 "Head" / "Torso" / "Limb"）
+};
+
+/// 10. 3D 空间音频源组件（由 miniaudio 驱动，支持总线上控与 3 种 3D 衰减模型）
+struct AudioSourceComponent {
+    std::string clipPath;
+    float volume = 1.0f;
+    float pitch = 1.0f;
+    float minDistance = 1.0f;
+    float maxDistance = 50.0f;
+    bool loop = false;
+    bool spatial3D = true;
+    bool playOnStart = false;
+    AudioBus bus = AudioBus::SFX;
+    AudioRolloff rolloff = AudioRolloff::Inverse;
+
+    // 运行期状态与指令（由 AudioEngine 消费）
+    bool isPlaying = false;
+    bool requestPlay = false;
+    bool requestPause = false;
+    bool requestStop = false;
+};
+
+/// 11. 3D 音频听者组件
+struct AudioListenerComponent {
+    bool isPrimary = true;
+    float masterGain = 1.0f;
+};
+
+/// 12. Lua 脚本组件
+struct ScriptComponent {
+    std::string scriptPath;
+    std::string inlineSource; // 可选：直接内联脚本源码（方便单元测试与 AI 快速原型）
+    bool enabled = true;
+    bool started = false;
+};
+
+/// 13. 骨骼动画组件（支持基态播放、交叉淡入融合与上下半身分层混合）
+struct AnimatorComponent {
+    std::string assetPath;
+    int skeletonIndex = 0;
+
+    std::string currentClip;
+    float currentTime = 0.0f;
+    float playbackSpeed = 1.0f;
+    bool playing = true;
+    bool loop = true;
+
+    // 交叉淡入融合目标态
+    std::string nextClip;
+    float nextTime = 0.0f;
+    float transitionDuration = 0.0f;
+    float transitionElapsed = 0.0f;
+    bool nextLoop = true;
+
+    // 上半身独立混合层（如奔跑同时举枪瞄准/换弹）
+    std::string upperBodyClip;
+    float upperBodyTime = 0.0f;
+    float upperBodyWeight = 0.0f;
+    std::string upperBodyRootBone;
+    bool upperBodyLoop = true;
+
+    std::vector<float> morphWeights;
+
+    // 运行期由 AnimationSystem 计算（供 GPU 蒙皮与 BoneAttachment 读取）
+    std::vector<std::string> boneNames;
+    std::vector<Mat4> boneMatrices;
+    std::vector<Mat4> boneModelMatrices;
+
+    void CrossFade(const std::string& clipName, float durationSec = 0.2f, bool loopNext = true) {
+        if (clipName.empty() || clipName == currentClip) return;
+        if (durationSec <= 0.001f) {
+            currentClip = clipName;
+            currentTime = 0.0f;
+            loop = loopNext;
+            nextClip.clear();
+            transitionDuration = 0.0f;
+            transitionElapsed = 0.0f;
+            return;
+        }
+        nextClip = clipName;
+        nextTime = 0.0f;
+        nextLoop = loopNext;
+        transitionDuration = durationSec;
+        transitionElapsed = 0.0f;
+    }
+};
+
+/// 14. 骨骼挂点组件（将武器/头盔/特效精准绑定到目标角色骨骼上）
+struct BoneAttachmentComponent {
+    Entity targetEntity = Entity::Null();
+    Uuid targetUuid;
+    std::string boneName;
+    Vec3 localPosition{0.0f};
+    Vec3 localEulerDeg{0.0f};
+    Vec3 localScale{1.0f};
+};
+
+/// 15. 多级细节（LOD）组件（按相机距离自动切换模型并支持远距剔除）
+struct LodGroupComponent {
+    struct LodLevel {
+        std::string meshPath;
+        float maxDistance = 50.0f;
+    };
+    std::vector<LodLevel> levels;
+    float cullDistance = 600.0f;
+};
+
+/// 16. 虚拟角色控制器组件（基于 JPH::CharacterVirtual：爬台阶、斜坡滑动与站/蹲/趴姿态切换）
+struct CharacterControllerComponent {
+    float radius = 0.35f;
+    float standingHeight = 1.80f;
+    float crouchHeight = 1.15f;
+    float proneHeight = 0.55f;
+    float maxSlopeAngleDeg = 45.0f;
+    float maxStepHeight = 0.38f;
+    float mass = 75.0f;
+    float gravityScale = 1.0f;
+    float jumpSpeed = 5.5f;
+    std::uint16_t collisionLayer = 0x0002;
+    std::uint16_t collisionMask = 0xFFFF;
+    CharacterStance stance = CharacterStance::Standing;
+
+    // 运行期输入与物理回写状态
+    Vec3 desiredVelocity{0.0f};
+    float verticalVelocity = 0.0f;
+    bool jumpRequested = false;
+    bool isGrounded = false;
+    Vec3 groundNormal{0.0f, 1.0f, 0.0f};
+};
+
+/// 17. 四轮载具约束组件（基于 JPH::VehicleConstraint + WheeledVehicleController）
+struct VehicleComponent {
+    struct WheelConfig {
+        Vec3 position{0.0f};
+        float radius = 0.36f;
+        float width = 0.22f;
+        float suspensionMinLength = 0.14f;
+        float suspensionMaxLength = 0.42f;
+        float suspensionFrequency = 1.8f;
+        float suspensionDamping = 0.6f;
+        bool steerable = false;
+        bool driven = true;
+        bool hasHandbrake = false;
+    };
+
+    std::array<WheelConfig, 4> wheels{
+        WheelConfig{Vec3(-0.85f, -0.20f,  1.35f), 0.36f, 0.22f, 0.14f, 0.42f, 1.8f, 0.6f, true,  true, false}, // 左前 FL
+        WheelConfig{Vec3( 0.85f, -0.20f,  1.35f), 0.36f, 0.22f, 0.14f, 0.42f, 1.8f, 0.6f, true,  true, false}, // 右前 FR
+        WheelConfig{Vec3(-0.85f, -0.20f, -1.35f), 0.36f, 0.22f, 0.14f, 0.42f, 1.8f, 0.6f, false, true, true},  // 左后 RL
+        WheelConfig{Vec3( 0.85f, -0.20f, -1.35f), 0.36f, 0.22f, 0.14f, 0.42f, 1.8f, 0.6f, false, true, true}   // 右后 RR
+    };
+
+    Vec3 chassisHalfExtents{0.92f, 0.42f, 2.05f};
+    float chassisMass = 1250.0f;
+    float centerOfMassDrop = -0.35f; // 降低质心提升越野稳定性
+    float maxEngineTorque = 580.0f;
+    float maxRpm = 6200.0f;
+    float maxSteerAngleDeg = 34.0f;
+    std::uint16_t collisionLayer = 0x0004;
+    std::uint16_t collisionMask = 0xFFFF;
+
+    // 驾驶员控制输入 [-1..1] / [0..1]
+    float throttle = 0.0f;
+    float steer = 0.0f;     // 正值右转，负值左转
+    float brake = 0.0f;
+    float handbrake = 0.0f;
+
+    // 运行期回写仪表与轮毂世界位姿
+    float speedKmh = 0.0f;
+    float engineRpm = 900.0f;
+    int currentGear = 1;
+    std::array<Vec3, 4> wheelWorldPos{};
+    std::array<Quat, 4> wheelWorldRot{Quat{1,0,0,0}, Quat{1,0,0,0}, Quat{1,0,0,0}, Quat{1,0,0,0}};
+};
+
+/// 18. 高度图地形组件（支持 8/16-bit 高度图、RGBA 4 层 Splatmap 与 Jolt HeightField 物理）
+struct TerrainComponent {
+    std::string heightmapPath;
+    std::string splatmapPath;
+    std::array<std::string, 4> layerAlbedoPaths{};
+    Vec4 layerUvScales{24.0f, 24.0f, 24.0f, 24.0f};
+    Vec4 layerRoughness{0.85f, 0.90f, 0.78f, 0.88f};
+
+    float sizeX = 256.0f;
+    float sizeZ = 256.0f;
+    float maxHeight = 48.0f;
+    std::uint32_t sampleCount = 64; // 正方形网格分辨率（建议 32/64/128 等 8 的倍数以匹配 Jolt HeightFieldShape）
+    std::vector<float> heights;     // 归一化 [0, 1] 高度阵列，长度 = sampleCount * sampleCount
+    std::string meshKey;            // 由 TerrainSystem 自动填充的渲染网格键
+    bool castShadows = true;
+    bool receiveShadows = true;
+    bool dirty = true;
+};
+
+/// 19. GPU 公告牌序列帧粒子发射器组件（枪口火焰、烟雾弹、受击火花与环境粒子）
+struct ParticleEmitterComponent {
+    std::string texturePath;
+    int atlasCols = 1;
+    int atlasRows = 1;
+    bool playing = true;
+    bool loop = true;
+    bool additive = true;
+    float spawnRate = 24.0f;
+    std::uint32_t maxParticles = 256;
+    std::uint32_t pendingBurst = 0;
+
+    float minLifetime = 0.45f;
+    float maxLifetime = 1.10f;
+    Vec3 spawnBoxExtents{0.1f, 0.1f, 0.1f};
+    Vec3 initialVelocity{0.0f, 2.2f, 0.0f};
+    Vec3 velocitySpread{0.9f, 0.5f, 0.9f};
+    Vec3 acceleration{0.0f, -1.5f, 0.0f};
+    float drag = 0.35f;
+    float startSize = 0.35f;
+    float endSize = 0.08f;
+    Vec4 startColor{1.0f, 0.78f, 0.32f, 1.0f};
+    Vec4 endColor{0.35f, 0.35f, 0.38f, 0.0f};
+};
+
+} // namespace vipterra

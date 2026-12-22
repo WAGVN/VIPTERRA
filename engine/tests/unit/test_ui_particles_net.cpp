@@ -1,0 +1,235 @@
+/**
+ * @file test_ui_particles_net.cpp
+ * @brief 大气雾、HDR Bloom、粒子系统、纯 NVRHI 2D HUD、音频总线与跨平台 UDP 多人网络单元测试
+ */
+
+#include <doctest/doctest.h>
+
+#include "vipterra/asset/AssetManager.h"
+#include "vipterra/audio/AudioEngine.h"
+#include "vipterra/ecs/World.h"
+#include "vipterra/net/NetworkManager.h"
+#include "vipterra/platform/Window.h"
+#include "vipterra/renderer/ParticleSystem.h"
+#include "vipterra/renderer/SceneRenderer.h"
+#include "vipterra/rhi/VulkanContext.h"
+#include "vipterra/ui/UiCanvas.h"
+
+#include <cmath>
+#include <vector>
+
+TEST_CASE("ParticleSystem emission, flipbook frames, and lifetime expiry") {
+    using namespace vipterra;
+
+    World world;
+    ParticleSystem particles;
+
+    Entity emitter = world.CreateEntity("MuzzleSmoke");
+    world.GetComponent<TransformComponent>(emitter)->position = Vec3(0.0f, 1.0f, 0.0f);
+    auto& pe = world.AddComponent<ParticleEmitterComponent>(emitter);
+    pe.atlasCols = 4;
+    pe.atlasRows = 2;
+    pe.spawnRate = 0.0f;
+    pe.minLifetime = 0.4f;
+    pe.maxLifetime = 0.4f;
+
+    particles.EmitBurst(world, emitter, 12);
+    particles.Update(world, 0.1f);
+    CHECK(particles.GetActiveParticleCount() == 12);
+
+    std::vector<ParticleDrawBatch> batches;
+    particles.BuildRenderBatches(world, Vec3(1, 0, 0), Vec3(0, 1, 0), batches);
+    REQUIRE(batches.size() == 1);
+    CHECK(batches[0].vertices.size() == 12u * 6u);
+
+    // 寿命结束后应全部回收清理
+    particles.Update(world, 0.5f);
+    CHECK(particles.GetActiveParticleCount() == 0);
+}
+
+TEST_CASE("UiCanvas 2D HUD, ParticleSystem, Fog, and Bloom headless NVRHI render verification") {
+    using namespace vipterra;
+
+    Window win;
+    WindowConfig wc;
+    wc.width = 320;
+    wc.height = 180;
+    wc.headless = true;
+    REQUIRE(win.Initialize(wc));
+    win.SetCursorLocked(true);
+    CHECK(win.IsCursorLocked());
+    win.SetCursorLocked(false);
+    CHECK(!win.IsCursorLocked());
+
+    VulkanContext vk;
+    VulkanContextConfig vkc;
+    vkc.headless = true;
+    vkc.enableValidation = true;
+    REQUIRE(vk.Initialize(&win, vkc));
+
+    AssetManager assets;
+    SceneRenderer renderer;
+    REQUIRE(renderer.Initialize(&vk, &assets, 320, 180));
+    renderer.GetSettings().enableFog = true;
+    renderer.GetSettings().fogDensity = 0.02f;
+    renderer.GetSettings().enableBloom = true;
+    renderer.GetSettings().bloomThreshold = 0.8f;
+    renderer.GetSettings().bloomIntensity = 0.35f;
+
+    World world;
+    Entity cam = world.CreateEntity("Cam");
+    world.GetComponent<TransformComponent>(cam)->position = Vec3(0.0f, 1.5f, 5.0f);
+    auto& camComp = world.AddComponent<CameraComponent>(cam);
+    camComp.isPrimary = true;
+
+    Entity cube = world.CreateEntity("Box");
+    auto& mr = world.AddComponent<MeshRendererComponent>(cube);
+    mr.primitive = PrimitiveMeshType::Cube;
+    mr.material.emissiveFactor = Vec3(2.2f, 1.2f, 0.3f);
+
+    ParticleSystem particles;
+    Entity fx = world.CreateEntity("Sparks");
+    world.GetComponent<TransformComponent>(fx)->position = Vec3(0.0f, 1.2f, 0.0f);
+    particles.EmitBurst(world, fx, 16);
+    world.AddComponent<ParticleEmitterComponent>(fx);
+    particles.Update(world, 0.05f);
+
+    UiCanvas ui;
+    ui.BeginFrame(320.0f, 180.0f);
+    // 左上角绘制高亮纯红血条矩形与十字准星，用于像素回读实证
+    ui.DrawProgressBar(Vec2(12.0f, 12.0f), Vec2(100.0f, 14.0f), 1.0f, Vec4(0.95f, 0.1f, 0.1f, 1.0f), Vec4(0.1f, 0.1f, 0.1f, 0.9f));
+    ui.DrawCrosshair(Vec2(160.0f, 90.0f), 3.0f, 6.0f, 2.0f, Vec4(0.1f, 0.98f, 0.2f, 1.0f), true);
+    ui.DrawString("HP 100/100", Vec2(16.0f, 34.0f), 12.0f, Vec4(1.0f, 1.0f, 1.0f, 1.0f));
+    CHECK(UiCanvas::HitTestRect(Vec2(20.0f, 18.0f), Vec2(12.0f, 12.0f), Vec2(100.0f, 14.0f)));
+    CHECK(!UiCanvas::HitTestRect(Vec2(250.0f, 18.0f), Vec2(12.0f, 12.0f), Vec2(100.0f, 14.0f)));
+
+    renderer.RenderScene(world, nullptr, nullptr, &particles, &ui);
+    CHECK(vk.GetValidationErrorCount() == 0);
+
+    ImageDataRGBA8 readback;
+    REQUIRE(renderer.ReadbackOutputRGBA8(readback));
+    REQUIRE(readback.IsValid());
+
+    // 验证左上角血条中心像素 (50, 19) 呈显著红色（R > 200, G < 60），且中心准星绿色像素存在
+    const std::size_t hpIdx = (static_cast<std::size_t>(19) * readback.width + 50u) * 4u;
+    CHECK(readback.pixels[hpIdx + 0] > 200);
+    CHECK(readback.pixels[hpIdx + 1] < 60);
+
+    const std::size_t crossIdx = (static_cast<std::size_t>(90) * readback.width + 160u) * 4u;
+    CHECK(readback.pixels[crossIdx + 1] > 200);
+
+    renderer.Shutdown();
+    vk.Shutdown();
+    win.Shutdown();
+}
+
+TEST_CASE("AudioEngine bus volumes and 3D rolloff null-backend safety") {
+    using namespace vipterra;
+
+    AudioEngine audio;
+    REQUIRE(audio.Initialize(true));
+    audio.SetBusVolume(AudioBus::SFX, 0.7f);
+    audio.SetBusVolume(AudioBus::Music, 0.45f);
+    CHECK(audio.GetBusVolume(AudioBus::SFX) == doctest::Approx(0.7f));
+    CHECK(audio.GetBusVolume(AudioBus::Music) == doctest::Approx(0.45f));
+    CHECK(!audio.PlayOneShot3D("nonexistent_audio.wav", Vec3(1, 2, 3), 1.0f, 1.0f, 1.0f, 40.0f, AudioBus::SFX, AudioRolloff::Linear));
+}
+
+TEST_CASE("NetworkManager UDP loopback 1 Server + 2 Clients, 24KB Reliable fragmentation, SnapshotInterpolator, and LagCompensator") {
+    using namespace vipterra;
+
+    NetworkManager server;
+    NetworkManager c1;
+    NetworkManager c2;
+
+    REQUIRE(server.StartServer(0, 16));
+    const std::uint16_t port = server.GetBoundPort();
+    REQUIRE(port > 0);
+
+    REQUIRE(c1.Connect("127.0.0.1", port));
+    REQUIRE(c2.Connect("127.0.0.1", port));
+
+    for (int i = 0; i < 20; ++i) {
+        server.Poll(0.016f);
+        c1.Poll(0.016f);
+        c2.Poll(0.016f);
+        if (server.GetConnectedPeerCount() == 2 && c1.GetConnectedPeerCount() == 1 && c2.GetConnectedPeerCount() == 1) {
+            break;
+        }
+    }
+    REQUIRE(server.GetConnectedPeerCount() == 2);
+    REQUIRE(c1.GetConnectedPeerCount() == 1);
+    REQUIRE(c2.GetConnectedPeerCount() == 1);
+
+    // 清空握手连接事件
+    (void)server.DrainEvents();
+    (void)c1.DrainEvents();
+    (void)c2.DrainEvents();
+
+    // 1. 测试 UnreliableSequenced 广播
+    ByteWriter bw;
+    bw.WriteU32(42u);
+    bw.WriteVec3(Vec3(12.5f, 3.0f, -8.25f));
+    REQUIRE(server.Broadcast(NetChannel::UnreliableSequenced, bw.Data().data(), bw.Data().size()));
+
+    // 2. 测试 24KB 大包分片/重组可靠传输（模拟体素 RLE 区块同步）
+    std::vector<std::uint8_t> bigPayload(24576u);
+    for (std::size_t i = 0; i < bigPayload.size(); ++i) {
+        bigPayload[i] = static_cast<std::uint8_t>((i * 131u + 17u) & 0xFFu);
+    }
+    REQUIRE(c1.SendToServer(NetChannel::ReliableOrdered, bigPayload.data(), bigPayload.size()));
+
+    std::vector<std::uint8_t> c1Snap;
+    std::vector<std::uint8_t> serverRxBig;
+    for (int i = 0; i < 40; ++i) {
+        server.Poll(0.02f);
+        c1.Poll(0.02f);
+        c2.Poll(0.02f);
+        for (const auto& ev : c1.DrainEvents()) {
+            if (ev.type == NetEventType::Packet && ev.channel == NetChannel::UnreliableSequenced) {
+                c1Snap = ev.payload;
+            }
+        }
+        for (const auto& ev : server.DrainEvents()) {
+            if (ev.type == NetEventType::Packet && ev.channel == NetChannel::ReliableOrdered) {
+                serverRxBig = ev.payload;
+            }
+        }
+        if (!c1Snap.empty() && serverRxBig.size() == bigPayload.size()) break;
+    }
+
+    REQUIRE(!c1Snap.empty());
+    ByteReader br(c1Snap.data(), c1Snap.size());
+    std::uint32_t netId = 0;
+    Vec3 rxPos{0.0f};
+    REQUIRE(br.ReadU32(netId));
+    REQUIRE(br.ReadVec3(rxPos));
+    CHECK(netId == 42u);
+    CHECK(rxPos.x == doctest::Approx(12.5f));
+    CHECK(rxPos.z == doctest::Approx(-8.25f));
+
+    REQUIRE(serverRxBig.size() == bigPayload.size());
+    CHECK(serverRxBig == bigPayload);
+
+    // 3. 测试 SnapshotInterpolator 平滑插值
+    SnapshotInterpolator interp;
+    interp.PushSnapshot(100u, {1.0, Vec3(0.0f, 0.0f, 0.0f), Quat(1, 0, 0, 0), Vec3(0)});
+    interp.PushSnapshot(100u, {2.0, Vec3(10.0f, 0.0f, 0.0f), Quat(1, 0, 0, 0), Vec3(0)});
+    Vec3 outP{0.0f};
+    Quat outR{1, 0, 0, 0};
+    REQUIRE(interp.Sample(100u, 1.25, outP, outR));
+    CHECK(outP.x == doctest::Approx(2.5f));
+
+    // 4. 测试 LagCompensator 服务端历史时间倒流命中
+    LagCompensator lag;
+    LagCompensator::FrameRecord recA{1.0, {{77u, {Vec3(-0.4f, 0.0f, -5.4f), Vec3(0.4f, 1.5f, -4.6f), true}, Vec3(0.0f, 1.65f, -5.0f), 0.16f}}};
+    LagCompensator::FrameRecord recB{1.2, {{77u, {Vec3( 9.6f, 0.0f, -5.4f), Vec3(10.4f, 1.5f, -4.6f), true}, Vec3(10.0f, 1.65f, -5.0f), 0.16f}}};
+    lag.RecordFrame(recA);
+    lag.RecordFrame(recB);
+
+    // 在 t=1.1 时目标应当回溯到 x=5.0m，从原点向 (5.0, 1.65, -5.0) 射击应精准爆头
+    const auto rHit = lag.RewindRaycast(1.1, Vec3(5.0f, 1.65f, 2.0f), Vec3(0.0f, 0.0f, -1.0f), 50.0f);
+    REQUIRE(rHit.hit);
+    CHECK(rHit.networkId == 77u);
+    CHECK(rHit.headshot);
+}

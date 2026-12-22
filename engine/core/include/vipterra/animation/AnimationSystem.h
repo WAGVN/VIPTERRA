@@ -1,0 +1,28 @@
+#pragma once
+/**
+ * @file AnimationSystem.h
+ * @brief 骨骼蒙皮动画评估、交叉淡入融合、上下半身分离叠加与骨骼挂点同步系统
+ */
+
+#include "vipterra/asset/AssetManager.h"
+#include "vipterra/ecs/World.h"
+
+#include <string>
+
+namespace vipterra {
+
+class AnimationSystem {
+public:
+    /// 每帧评估全部实体的 AnimatorComponent，计算蒙皮矩阵并更新 BoneAttachmentComponent 挂点
+    void Update(World& world, AssetManager& assets, float deltaTime);
+
+    /// 获取指定动画实体上某骨骼当前的世界空间变换矩阵（可供武器/头盔挂载与游戏查询）
+    static bool GetBoneWorldMatrix(
+        const World& world,
+        Entity animatorEntity,
+        const std::string& boneName,
+        Mat4& outWorldMatrix
+    );
+};
+
+} // namespace vipterra

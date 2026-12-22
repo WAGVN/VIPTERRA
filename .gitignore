@@ -46,7 +46,10 @@ _deps/
 *.dll
 *.exe
 
-# 着色器运行时 SPIR-V 缓存
+# 着色器运行时 SPIR-V 缓存与临时测试输出
+/shader_cache/
+/test_output/
+imgui.ini
 /assets/shaders/cache/
 *.spv
 

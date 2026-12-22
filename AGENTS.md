@@ -7,9 +7,10 @@
 ## 1. 核心定位与开发红线
 
 1. **生产级与工程化**：引擎面向 Windows / macOS / Linux 三端商业化落地，拒绝任何临时方案、假实现、空壳函数或吞异常写法。
-2. **严格限定开发范围**：仅允许使用本工作目录（`e:\VIPTERRA`）内的代码、资源与 `cmake/Dependencies.cmake` 显式锁定的开源依赖；**禁止引用本地其他项目的代码作为参考**。
+2. **严格限定开发范围**：仅允许使用本工作目录（`e:\VIPTERRA`）内的代码、资源与 `engine/cmake/Dependencies.cmake` 显式锁定的开源依赖；**禁止引用本地其他项目的代码作为参考**。
 3. **测试优先**：每完成一个模块必须编写并运行对应的 `doctest` 单元测试；全功能集成测试场景必须覆盖全部 ECS 组件、完整 Lua API、渲染管线、物理、音频、AI 自动化流程与独立游戏导出。
 4. **架构解耦铁律**：
+   - 仓库采用 `engine/` 与 `games/` 并列解耦结构：`engine/` 存放引擎核心（`engine/core/`）、编辑器（`engine/editor/`）、运行时（`engine/runtime/`）、内置着色器（`engine/shaders/`）、CMake（`engine/cmake/`）与测试（`engine/tests/`）；`games/` 存放开发者独立游戏项目（引擎仓库默认仅保留 `games/README.md`）。
    - `vipterra_core`（静态库）**严禁**包含或链接任何 `editor/` 代码或 `Dear ImGui` 依赖。
    - 发布态运行时 `vipterra_runtime`（`VIPTERRA_ENABLE_EDITOR=0`）**严禁**包含任何编辑功能。
    - 开发态运行时 `vipterra_runtime_dev`（`VIPTERRA_ENABLE_EDITOR=1`）通过 `IEngineOverlay` 接口嵌入编辑器。
@@ -30,6 +31,7 @@
 | 脚本系统 | Lua 5.4.8 + sol2 3.5.0 | 开启 `SOL_ALL_SAFETIES_ON=1`，所有 Lua 错误安全捕获不崩溃引擎 |
 | 资产与序列化 | tinygltf 2.9.7 + nlohmann/json 3.11.3 | `stb_image`/`stb_image_write`/`tinygltf` 仅在唯一实现文件 `StbImpl.cpp` 编译 |
 | 编辑器 UI | Dear ImGui v1.91.9b-docking | 仅链接至 `vipterra_editor_lib`，渲染后端采用自研 `ImGuiNvrhiBackend` |
+| 网络联机 | Winsock2 / POSIX BSD Sockets | 跨平台非阻塞 UDP `NetworkManager`（不可靠排序 + 可靠有序 ACK 分片） |
 | 单元测试 | doctest 2.4.11 | 轻量、无重依赖，全部注册至 CTest |
 
 ---
@@ -86,4 +88,4 @@
    - 确认 `vipterra_runtime` 发布态不含编辑器 UI / ImGui 依赖，并可脱离编辑器独立启动运行。
 5. **仓库卫生与文档**：
    - 检查 `git status` 确保无构建目录、临时截帧、导出目录或敏感文件被误提交；
-   - 确认 `AGENTS.md`、`README.md` 与 `docs/VIPTERRA使用说明书.md` 内容与实际代码命名严格一致。
+   - 确认 `AGENTS.md`、`README.md`、`games/README.md` 与 `docs/VIPTERRA使用说明书.md` 内容与实际代码命名严格一致。
