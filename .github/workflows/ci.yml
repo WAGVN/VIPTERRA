@@ -30,9 +30,16 @@ jobs:
           # 注意：-D 参数必须加引号，否则 PowerShell 会把 3.5 拆成 "3" 和 ".5" 两个参数
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
 
-      - name: 构建全量目标
+      - name: 构建全量目标（Windows）
+        if: runner.os == 'Windows'
         run: |
           cmake --build build --config Release --parallel
+
+      # Linux 托管机内存有限（约 16GB），4 路并行编译 Jolt/ImGui 大文件会被 OOM 杀掉，限制为 2 路
+      - name: 构建全量目标（macOS / Linux）
+        if: runner.os != 'Windows'
+        run: |
+          cmake --build build --config Release --parallel 2
 
       - name: 运行自动化测试
         run: |
