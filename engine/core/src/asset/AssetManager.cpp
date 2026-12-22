@@ -9,6 +9,8 @@
 #include "vipterra/asset/ProceduralMesh.h"
 #include "vipterra/core/FileSystem.h"
 
+#include <cstring>
+
 namespace vipterra {
 
 AssetManager::AssetManager() {

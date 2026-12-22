@@ -18,6 +18,7 @@
 #pragma warning(pop)
 #endif
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
