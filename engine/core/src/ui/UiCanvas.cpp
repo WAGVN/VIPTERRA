@@ -179,7 +179,7 @@ void UiCanvas::EnsureBuiltinFontRegistered(AssetManager& assets) {
 bool UiCanvas::LoadBitmapFont(const std::string& fontId, const std::string& jsonPath, AssetManager& assets) {
     std::string text;
     if (!FileSystem::ReadTextFile(FileSystem::ResolveAssetPath(jsonPath), text)) {
-        VIPTERRA_LOG_ERROR("UiCanvas", "读取 BMFont JSON 失败: ", jsonPath);
+        VIPTERRA_LOG_ERROR("UiCanvas", "Failed to read BMFont JSON: ", jsonPath);
         return false;
     }
     try {
@@ -216,7 +216,7 @@ bool UiCanvas::LoadBitmapFont(const std::string& fontId, const std::string& json
         m_fonts[fontId] = std::move(font);
         return true;
     } catch (const std::exception& ex) {
-        VIPTERRA_LOG_ERROR("UiCanvas", "解析 BMFont JSON 失败: ", ex.what());
+        VIPTERRA_LOG_ERROR("UiCanvas", "Failed to parse BMFont JSON: ", ex.what());
         return false;
     }
 }
@@ -269,6 +269,30 @@ void UiCanvas::AppendQuad(
     verts.push_back({p0, uv0, color});
     verts.push_back({p2, uv2, color});
     verts.push_back({p3, uv3, color});
+}
+
+void UiCanvas::AppendTriangle(
+    const std::string& textureKey,
+    bool nearest,
+    const Vec2& p0, const Vec2& p1, const Vec2& p2,
+    const Vec2& uv0, const Vec2& uv1, const Vec2& uv2,
+    const Vec4& color
+) {
+    const Vec4 clip = m_clipStack.empty() ? Vec4(0.0f, 0.0f, m_screenWidth, m_screenHeight) : m_clipStack.back();
+    if (m_batches.empty() ||
+        m_batches.back().textureKey != textureKey ||
+        m_batches.back().nearestFilter != nearest ||
+        m_batches.back().clipRect != clip) {
+        UiDrawBatch b;
+        b.textureKey = textureKey;
+        b.nearestFilter = nearest;
+        b.clipRect = clip;
+        m_batches.push_back(std::move(b));
+    }
+    auto& verts = m_batches.back().vertices;
+    verts.push_back({p0, uv0, color});
+    verts.push_back({p1, uv1, color});
+    verts.push_back({p2, uv2, color});
 }
 
 void UiCanvas::DrawRect(const Vec2& pos, const Vec2& size, const Vec4& color) {
@@ -390,6 +414,70 @@ void UiCanvas::DrawCrosshair(
     if (centerDot) {
         DrawRect(Vec2(center.x - ht, center.y - ht), Vec2(t, t), color);
     }
+}
+
+void UiCanvas::DrawRadialFill(
+    const Vec2& center,
+    float innerRadius,
+    float outerRadius,
+    float fillFraction01,
+    float startAngleRad,
+    const Vec4& color,
+    int segments
+) {
+    const float frac = std::clamp(fillFraction01, 0.0f, 1.0f);
+    if (frac <= 1e-4f || outerRadius <= 0.5f) return;
+    const float rIn = std::max(0.0f, std::min(innerRadius, outerRadius - 0.5f));
+    const int segs = std::clamp(segments, 6, 128);
+    const float twoPi = 6.28318530718f;
+    const float totalAngle = twoPi * frac;
+    const int activeSegs = std::max(1, static_cast<int>(std::ceil(static_cast<float>(segs) * frac)));
+
+    for (int i = 0; i < activeSegs; ++i) {
+        const float a0 = startAngleRad + totalAngle * (static_cast<float>(i) / static_cast<float>(activeSegs));
+        const float a1 = startAngleRad + totalAngle * (static_cast<float>(i + 1) / static_cast<float>(activeSegs));
+        const Vec2 dir0(std::cos(a0), std::sin(a0));
+        const Vec2 dir1(std::cos(a1), std::sin(a1));
+        const Vec2 o0 = center + dir0 * outerRadius;
+        const Vec2 o1 = center + dir1 * outerRadius;
+        if (rIn <= 0.1f) {
+            AppendTriangle("", false, center, o0, o1, {0.5f, 0.5f}, {1, 0}, {1, 1}, color);
+        } else {
+            const Vec2 i0 = center + dir0 * rIn;
+            const Vec2 i1 = center + dir1 * rIn;
+            AppendQuad("", false, i0, o0, o1, i1, {0, 0}, {1, 0}, {1, 1}, {0, 1}, color);
+        }
+    }
+}
+
+void UiCanvas::DrawCircleOutline(
+    const Vec2& center,
+    float radius,
+    float thickness,
+    const Vec4& color,
+    int segments
+) {
+    const float t = std::max(1.0f, thickness);
+    const float rIn = std::max(0.0f, radius - t * 0.5f);
+    const float rOut = radius + t * 0.5f;
+    DrawRadialFill(center, rIn, rOut, 1.0f, 0.0f, color, segments);
+}
+
+bool UiCanvas::WorldToScreen(
+    const Vec3& worldPos,
+    const Mat4& viewProj,
+    float screenWidth,
+    float screenHeight,
+    Vec2& outScreenPos
+) noexcept {
+    const Vec4 clip = viewProj * Vec4(worldPos, 1.0f);
+    if (clip.w <= 1e-5f) return false;
+    const Vec3 ndc = Vec3(clip) / clip.w;
+    if (ndc.z < 0.0f || ndc.z > 1.0f) return false;
+    // Vulkan 透视投影已翻转 Y（NDC -1 在顶部，+1 在底部）
+    outScreenPos.x = (ndc.x * 0.5f + 0.5f) * screenWidth;
+    outScreenPos.y = (ndc.y * 0.5f + 0.5f) * screenHeight;
+    return true;
 }
 
 void UiCanvas::DrawString(

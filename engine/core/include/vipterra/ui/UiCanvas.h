@@ -105,6 +105,35 @@ public:
         bool centerDot = true
     );
 
+    /// 环形扇区进度填充（用于原神体力条、技能冷却扫光与蓄力圆环）
+    void DrawRadialFill(
+        const Vec2& center,
+        float innerRadius,
+        float outerRadius,
+        float fillFraction01,
+        float startAngleRad,
+        const Vec4& color,
+        int segments = 32
+    );
+
+    /// 圆形轮廓线（用于雷达/小地图边框与技能外环）
+    void DrawCircleOutline(
+        const Vec2& center,
+        float radius,
+        float thickness,
+        const Vec4& color,
+        int segments = 32
+    );
+
+    /// 将 3D 世界坐标投影到屏幕像素坐标（返回是否在相机前方可见）
+    static bool WorldToScreen(
+        const Vec3& worldPos,
+        const Mat4& viewProj,
+        float screenWidth,
+        float screenHeight,
+        Vec2& outScreenPos
+    ) noexcept;
+
     void DrawString(
         const std::string& utf8Text,
         const Vec2& pos,
@@ -128,6 +157,13 @@ private:
         bool nearest,
         const Vec2& p0, const Vec2& p1, const Vec2& p2, const Vec2& p3,
         const Vec2& uv0, const Vec2& uv1, const Vec2& uv2, const Vec2& uv3,
+        const Vec4& color
+    );
+    void AppendTriangle(
+        const std::string& textureKey,
+        bool nearest,
+        const Vec2& p0, const Vec2& p1, const Vec2& p2,
+        const Vec2& uv0, const Vec2& uv1, const Vec2& uv2,
         const Vec4& color
     );
 

@@ -396,19 +396,19 @@ bool NetworkManager::StartServer(std::uint16_t port, std::uint32_t maxClients) {
     Disconnect();
     m_impl->maxClients = std::max(1u, maxClients);
     if (!m_impl->EnsureSocket(port)) {
-        VIPTERRA_LOG_ERROR("Net", "启动 UDP 服务器失败，端口: ", port);
+        VIPTERRA_LOG_ERROR("Net", "Failed to start UDP server on port: ", port);
         return false;
     }
     m_impl->role = NetRole::Server;
     m_impl->nextClientId = 1;
-    VIPTERRA_LOG_INFO("Net", "UDP 服务器启动成功 (Port=", m_impl->boundPort, ", MaxClients=", m_impl->maxClients, ")");
+    VIPTERRA_LOG_INFO("Net", "UDP server started (Port=", m_impl->boundPort, ", MaxClients=", m_impl->maxClients, ")");
     return true;
 }
 
 bool NetworkManager::Connect(const std::string& host, std::uint16_t port) {
     Disconnect();
     if (!m_impl->EnsureSocket(0)) {
-        VIPTERRA_LOG_ERROR("Net", "初始化客户端 UDP 套接字失败");
+        VIPTERRA_LOG_ERROR("Net", "Failed to initialize client UDP socket");
         return false;
     }
 

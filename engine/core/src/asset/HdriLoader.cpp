@@ -18,7 +18,7 @@ bool ImageIO::LoadHdriRGBA32F(const std::string& path, ImageDataRGBA32F& outImag
     const std::string resolved = FileSystem::ResolveAssetPath(path);
     std::vector<std::uint8_t> bytes;
     if (!FileSystem::ReadBinaryFile(resolved, bytes) || bytes.empty()) {
-        VIPTERRA_LOG_ERROR("ImageIO", "读取 HDRI 文件失败: ", resolved);
+        VIPTERRA_LOG_ERROR("ImageIO", "Failed to read HDRI file: ", resolved);
         return false;
     }
 
@@ -26,7 +26,7 @@ bool ImageIO::LoadHdriRGBA32F(const std::string& path, ImageDataRGBA32F& outImag
     int w = 0, h = 0, comp = 0;
     float* raw = stbi_loadf_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &comp, 4);
     if (!raw || w <= 0 || h <= 0) {
-        VIPTERRA_LOG_ERROR("ImageIO", "解码 HDRI 失败: ", resolved, " -> ", stbi_failure_reason() ? stbi_failure_reason() : "unknown");
+        VIPTERRA_LOG_ERROR("ImageIO", "Failed to decode HDRI: ", resolved, " -> ", stbi_failure_reason() ? stbi_failure_reason() : "unknown");
         return false;
     }
 
@@ -42,7 +42,7 @@ bool ImageIO::LoadImageRGBA8(const std::string& path, ImageDataRGBA8& outImage, 
     const std::string resolved = FileSystem::ResolveAssetPath(path);
     std::vector<std::uint8_t> bytes;
     if (!FileSystem::ReadBinaryFile(resolved, bytes) || bytes.empty()) {
-        VIPTERRA_LOG_ERROR("ImageIO", "读取图像文件失败: ", resolved);
+        VIPTERRA_LOG_ERROR("ImageIO", "Failed to read image file: ", resolved);
         return false;
     }
 
@@ -50,7 +50,7 @@ bool ImageIO::LoadImageRGBA8(const std::string& path, ImageDataRGBA8& outImage, 
     int w = 0, h = 0, comp = 0;
     stbi_uc* raw = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &comp, 4);
     if (!raw || w <= 0 || h <= 0) {
-        VIPTERRA_LOG_ERROR("ImageIO", "解码图像失败: ", resolved);
+        VIPTERRA_LOG_ERROR("ImageIO", "Failed to decode image: ", resolved);
         return false;
     }
 
@@ -81,7 +81,7 @@ bool ImageIO::LoadHeightmapNormalized(const std::string& path, int& outWidth, in
     const std::string resolved = FileSystem::ResolveAssetPath(path);
     std::vector<std::uint8_t> bytes;
     if (!FileSystem::ReadBinaryFile(resolved, bytes) || bytes.empty()) {
-        VIPTERRA_LOG_ERROR("ImageIO", "读取高度图失败: ", resolved);
+        VIPTERRA_LOG_ERROR("ImageIO", "Failed to read heightmap: ", resolved);
         return false;
     }
 
@@ -103,7 +103,7 @@ bool ImageIO::LoadHeightmapNormalized(const std::string& path, int& outWidth, in
 
     stbi_uc* raw8 = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &comp, 1);
     if (!raw8 || w <= 0 || h <= 0) {
-        VIPTERRA_LOG_ERROR("ImageIO", "解码高度图失败: ", resolved);
+        VIPTERRA_LOG_ERROR("ImageIO", "Failed to decode heightmap: ", resolved);
         return false;
     }
     outWidth = w;

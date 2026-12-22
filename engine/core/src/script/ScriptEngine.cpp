@@ -4,13 +4,20 @@
  */
 
 #include "vipterra/script/ScriptEngine.h"
+#include "vipterra/ai/AiSystem.h"
+#include "vipterra/ai/NavigationSystem.h"
 #include "vipterra/asset/AssetManager.h"
 #include "vipterra/asset/SceneSerializer.h"
 #include "vipterra/core/EventBus.h"
 #include "vipterra/core/FileSystem.h"
 #include "vipterra/core/Log.h"
+#include "vipterra/core/SaveSystem.h"
 #include "vipterra/ecs/TransformSystem.h"
 #include "vipterra/gameplay/BallisticsSystem.h"
+#include "vipterra/gameplay/CameraSystem.h"
+#include "vipterra/gameplay/CombatSystem.h"
+#include "vipterra/gameplay/InventorySystem.h"
+#include "vipterra/gameplay/QuestSystem.h"
 #include "vipterra/math/Noise.h"
 #include "vipterra/net/NetworkManager.h"
 #include "vipterra/platform/Window.h"
@@ -19,6 +26,7 @@
 #include "vipterra/terrain/TerrainSystem.h"
 #include "vipterra/ui/UiCanvas.h"
 #include "vipterra/voxel/VoxelWorld.h"
+#include "vipterra/world/WorldStreamer.h"
 
 #include <sol/sol.hpp>
 #include <unordered_map>
@@ -49,7 +57,7 @@ struct ScriptEngine::Impl {
             sol::error err = res;
             owner.m_lastError = err.what();
             ++owner.m_errorCount;
-            VIPTERRA_LOG_ERROR("Lua", "回调 ", hookName, " 执行失败: ", owner.m_lastError);
+            VIPTERRA_LOG_ERROR("Lua", "Callback ", hookName, " failed: ", owner.m_lastError);
             return false;
         }
         return true;
@@ -66,7 +74,7 @@ struct ScriptEngine::Impl {
             sol::error err = res;
             owner.m_lastError = err.what();
             ++owner.m_errorCount;
-            VIPTERRA_LOG_ERROR("Lua", "物理回调 ", hookName, " 执行失败: ", owner.m_lastError);
+            VIPTERRA_LOG_ERROR("Lua", "Physics callback ", hookName, " failed: ", owner.m_lastError);
             return false;
         }
         return true;
@@ -143,7 +151,22 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
                  "Capsule", ColliderShapeType::Capsule, "Cylinder", ColliderShapeType::Cylinder,
                  "Mesh", ColliderShapeType::Mesh, "HeightField", ColliderShapeType::HeightField);
     lua.new_enum("CharacterStance", "Standing", CharacterStance::Standing,
-                 "Crouching", CharacterStance::Crouching, "Prone", CharacterStance::Prone);
+                 "Crouching", CharacterStance::Crouching, "Prone", CharacterStance::Prone,
+                 "Swimming", CharacterStance::Swimming);
+    lua.new_enum("CharacterMovementMode", "Walking", CharacterMovementMode::Walking,
+                 "Climbing", CharacterMovementMode::Climbing, "Gliding", CharacterMovementMode::Gliding,
+                 "Swimming", CharacterMovementMode::Swimming, "Flying", CharacterMovementMode::Flying);
+    lua.new_enum("ShadingModel", "PBR", ShadingModel::PBR, "Toon", ShadingModel::Toon,
+                 "Unlit", ShadingModel::Unlit, "Water", ShadingModel::Water);
+    lua.new_enum("SkyMode", "HdriCubemap", SkyMode::HdriCubemap,
+                 "ProceduralAtmosphere", SkyMode::ProceduralAtmosphere);
+    lua.new_enum("CameraRigMode", "FirstPerson", CameraRigMode::FirstPerson,
+                 "ThirdPersonBack", CameraRigMode::ThirdPersonBack,
+                 "ThirdPersonFront", CameraRigMode::ThirdPersonFront,
+                 "FreeOrbit", CameraRigMode::FreeOrbit);
+    lua.new_enum("VoxelMoveMode", "Walk", VoxelMoveMode::Walk, "Swim", VoxelMoveMode::Swim, "Fly", VoxelMoveMode::Fly);
+    lua.new_enum("QuestState", "Locked", QuestState::Locked, "Available", QuestState::Available,
+                 "Active", QuestState::Active, "Completed", QuestState::Completed);
     lua.new_enum("AudioBus", "Master", AudioBus::Master, "SFX", AudioBus::SFX,
                  "Music", AudioBus::Music, "Voice", AudioBus::Voice, "Ambient", AudioBus::Ambient);
     lua.new_enum("PrimitiveMesh", "None", PrimitiveMeshType::None, "Cube", PrimitiveMeshType::Cube,
@@ -159,7 +182,20 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
         "roughness", &PbrMaterialData::roughnessFactor,
         "emissive", &PbrMaterialData::emissiveFactor,
         "normal_scale", &PbrMaterialData::normalScale,
-        "occlusion_strength", &PbrMaterialData::occlusionStrength
+        "occlusion_strength", &PbrMaterialData::occlusionStrength,
+        "shading_model", &PbrMaterialData::shadingModel,
+        "toon_shadow_color", &PbrMaterialData::toonShadowColor,
+        "toon_threshold", &PbrMaterialData::toonShadowThreshold,
+        "toon_smoothness", &PbrMaterialData::toonShadowSmoothness,
+        "rim_color", &PbrMaterialData::rimColor,
+        "rim_power", &PbrMaterialData::rimPower,
+        "rim_intensity", &PbrMaterialData::rimIntensity,
+        "outline_width", &PbrMaterialData::outlineWidth,
+        "outline_color", &PbrMaterialData::outlineColor,
+        "wind_strength", &PbrMaterialData::windStrength,
+        "wind_frequency", &PbrMaterialData::windFrequency,
+        "water_wave_scale", &PbrMaterialData::waterWaveScale,
+        "water_wave_speed", &PbrMaterialData::waterWaveSpeed
     );
     lua.new_usertype<TagComponent>("TagComponent",
         "name", &TagComponent::name, "tag", &TagComponent::tag, "active", &TagComponent::active
@@ -343,6 +379,66 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
             ba.localPosition = localPos;
             return true;
         },
+        "set_look_at", [worldPtr](const Entity& e, bool enabled, const Vec3& targetPos, sol::optional<std::string> boneName, sol::optional<float> weight) {
+            auto* w = worldPtr();
+            if (!w || !w->IsAlive(e)) return false;
+            auto* ac = w->GetComponent<AnimatorComponent>(e);
+            if (!ac) return false;
+            ac->lookAtEnabled = enabled;
+            ac->lookAtWorldTarget = targetPos;
+            if (boneName.has_value()) ac->lookAtBoneName = *boneName;
+            if (weight.has_value()) ac->lookAtWeight = *weight;
+            return true;
+        },
+        "set_hitstop", [worldPtr](const Entity& e, float seconds) {
+            auto* w = worldPtr();
+            if (!w || !w->IsAlive(e)) return false;
+            auto* ac = w->GetComponent<AnimatorComponent>(e);
+            if (!ac) return false;
+            ac->hitstopTimer = std::max(ac->hitstopTimer, seconds);
+            return true;
+        },
+        "get_fired_events", [worldPtr](const Entity& e) {
+            auto* w = worldPtr();
+            if (!w || !w->IsAlive(e)) return std::vector<std::string>{};
+            const auto* ac = w->GetComponent<AnimatorComponent>(e);
+            return ac ? ac->firedEvents : std::vector<std::string>{};
+        },
+        "add_attribute_set", [worldPtr](const Entity& e) -> AttributeSetComponent& {
+            return worldPtr()->GetOrAddComponent<AttributeSetComponent>(e);
+        },
+        "set_attr_base", [worldPtr](const Entity& e, const std::string& name, float val) {
+            if (auto* w = worldPtr(); w && w->IsAlive(e)) {
+                w->GetOrAddComponent<AttributeSetComponent>(e).SetBase(name, val);
+            }
+        },
+        "get_attr", [worldPtr](const Entity& e, const std::string& name, sol::optional<float> defVal) {
+            if (auto* w = worldPtr(); w && w->IsAlive(e)) {
+                if (const auto* a = w->GetComponent<AttributeSetComponent>(e)) {
+                    return a->GetValue(name, defVal.value_or(0.0f));
+                }
+            }
+            return defVal.value_or(0.0f);
+        },
+        "add_inventory", [worldPtr](const Entity& e, std::size_t slots) {
+            if (auto* w = worldPtr(); w && w->IsAlive(e)) {
+                w->GetOrAddComponent<InventoryComponent>(e).Resize(slots);
+            }
+        },
+        "add_trail", [worldPtr](const Entity& e, float width, float lifetime, const Vec4& startCol, const Vec4& endCol) {
+            if (auto* w = worldPtr(); w && w->IsAlive(e)) {
+                auto& tr = w->GetOrAddComponent<TrailRendererComponent>(e);
+                tr.width = width;
+                tr.lifetime = lifetime;
+                tr.startColor = startCol;
+                tr.endColor = endCol;
+            }
+        },
+        "set_trail_emitting", [worldPtr](const Entity& e, bool emitting) {
+            if (auto* w = worldPtr(); w && w->IsAlive(e)) {
+                if (auto* tr = w->GetComponent<TrailRendererComponent>(e)) tr->emitting = emitting;
+            }
+        },
         sol::meta_function::equal_to, [](const Entity& a, const Entity& b) { return a == b; }
     );
 
@@ -459,6 +555,34 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
         const auto* vc = m_ctx.world->GetComponent<VehicleComponent>(e);
         return vc ? vc->speedKmh : 0.0f;
     };
+    physMod["invalidate_body"] = [this](Entity e) { return m_ctx.physics && m_ctx.physics->InvalidateBody(e); };
+    physMod["set_character_movement_mode"] = [this](Entity e, CharacterMovementMode mode) {
+        return (m_ctx.physics && m_ctx.world) && m_ctx.physics->SetCharacterMovementMode(*m_ctx.world, e, mode);
+    };
+    physMod["apply_character_knockback"] = [this](Entity e, const Vec3& vel) {
+        return (m_ctx.physics && m_ctx.world) && m_ctx.physics->ApplyCharacterKnockback(*m_ctx.world, e, vel);
+    };
+    physMod["get_character_fall_distance"] = [this](Entity e) {
+        if (!m_ctx.world) return 0.0f;
+        const auto* cc = m_ctx.world->GetComponent<CharacterControllerComponent>(e);
+        return cc ? cc->fallDistance : 0.0f;
+    };
+    physMod["reset_character_fall_distance"] = [this](Entity e) {
+        if (m_ctx.world) {
+            if (auto* cc = m_ctx.world->GetComponent<CharacterControllerComponent>(e)) cc->fallDistance = 0.0f;
+        }
+    };
+    physMod["set_character_sneak_edge_clamp"] = [this](Entity e, bool enabled) {
+        if (m_ctx.world) {
+            if (auto* cc = m_ctx.world->GetComponent<CharacterControllerComponent>(e)) cc->sneakEdgeClamp = enabled;
+        }
+    };
+    physMod["overlap_box"] = [this](const Vec3& center, const Vec3& halfExtents, sol::optional<int> mask) {
+        return m_ctx.physics ? m_ctx.physics->OverlapBox(center, halfExtents, Quat(1,0,0,0), static_cast<std::uint16_t>(mask.value_or(0xFFFF))) : std::vector<Entity>{};
+    };
+    physMod["overlap_cone"] = [this](const Vec3& origin, const Vec3& fwd, float radius, float halfAngleDeg, sol::optional<Entity> ignore) {
+        return m_ctx.physics ? m_ctx.physics->OverlapCone(origin, fwd, radius, halfAngleDeg, 0xFFFF, ignore.value_or(Entity::Null())) : std::vector<Entity>{};
+    };
 
     // -------------------------------------------------------------------------
     // 6. Audio / Input / Renderer / Time / Log / Noise / Voxel / Terrain / Ballistics / Particles / UI / Net
@@ -470,6 +594,15 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
     audioMod["play_oneshot_3d"] = [this](const std::string& clip, const Vec3& pos, float volume, float pitch, float minD, float maxD, AudioBus bus) {
         return m_ctx.audio && m_ctx.audio->PlayOneShot3D(clip, pos, volume, pitch, minD, maxD, bus);
     };
+    audioMod["play_music"] = [this](const std::string& clip, sol::optional<float> vol, sol::optional<float> fadeIn, sol::optional<bool> loop) {
+        return m_ctx.audio && m_ctx.audio->PlayMusic(clip, vol.value_or(0.8f), fadeIn.value_or(0.5f), loop.value_or(true));
+    };
+    audioMod["crossfade_music"] = [this](const std::string& clip, sol::optional<float> fadeSec, sol::optional<float> vol) {
+        return m_ctx.audio && m_ctx.audio->CrossFadeMusic(clip, fadeSec.value_or(1.2f), vol.value_or(0.8f));
+    };
+    audioMod["stop_music"] = [this](sol::optional<float> fadeOut) {
+        if (m_ctx.audio) m_ctx.audio->StopMusic(fadeOut.value_or(0.5f));
+    };
     audioMod["set_master_volume"] = [this](float v) { if (m_ctx.audio) m_ctx.audio->SetMasterVolume(v); };
     audioMod["get_master_volume"] = [this]() { return m_ctx.audio ? m_ctx.audio->GetMasterVolume() : 1.0f; };
     audioMod["set_bus_volume"] = [this](AudioBus b, float v) { if (m_ctx.audio) m_ctx.audio->SetBusVolume(b, v); };
@@ -478,12 +611,25 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
     auto inputMod = lua.create_named_table("Input");
     inputMod["is_key_down"] = [this](int key) { return m_ctx.input && m_ctx.input->IsKeyDown(key); };
     inputMod["is_key_pressed"] = [this](int key) { return m_ctx.input && m_ctx.input->IsKeyPressed(key); };
+    inputMod["is_key_released"] = [this](int key) { return m_ctx.input && m_ctx.input->IsKeyReleased(key); };
     inputMod["is_mouse_down"] = [this](int btn) { return m_ctx.input && m_ctx.input->IsMouseDown(btn); };
     inputMod["is_mouse_pressed"] = [this](int btn) { return m_ctx.input && m_ctx.input->IsMousePressed(btn); };
     inputMod["is_mouse_released"] = [this](int btn) { return m_ctx.input && m_ctx.input->IsMouseReleased(btn); };
     inputMod["get_mouse_position"] = [this]() { return m_ctx.input ? m_ctx.input->GetMousePosition() : Vec2(0.0f); };
     inputMod["get_mouse_delta"] = [this]() { return m_ctx.input ? m_ctx.input->GetMouseDelta() : Vec2(0.0f); };
     inputMod["get_scroll_delta"] = [this]() { return m_ctx.input ? m_ctx.input->GetScrollDelta() : Vec2(0.0f); };
+    inputMod["get_text_input"] = [this]() { return m_ctx.input ? m_ctx.input->GetTextInputUtf8() : std::string{}; };
+    inputMod["is_gamepad_connected"] = [this]() { return m_ctx.input && m_ctx.input->IsGamepadConnected(); };
+    inputMod["is_gamepad_button_down"] = [this](int btn) { return m_ctx.input && m_ctx.input->IsGamepadButtonDown(btn); };
+    inputMod["is_gamepad_button_pressed"] = [this](int btn) { return m_ctx.input && m_ctx.input->IsGamepadButtonPressed(btn); };
+    inputMod["get_gamepad_axis"] = [this](int axis, sol::optional<float> dz) {
+        return m_ctx.input ? m_ctx.input->GetGamepadAxis(axis, dz.value_or(0.08f)) : 0.0f;
+    };
+    inputMod["bind_action_key"] = [this](const std::string& act, int key) { if (m_ctx.input) m_ctx.input->BindActionKey(act, key); };
+    inputMod["bind_action_mouse"] = [this](const std::string& act, int btn) { if (m_ctx.input) m_ctx.input->BindActionMouse(act, btn); };
+    inputMod["is_action_down"] = [this](const std::string& act) { return m_ctx.input && m_ctx.input->IsActionDown(act); };
+    inputMod["is_action_pressed"] = [this](const std::string& act) { return m_ctx.input && m_ctx.input->IsActionPressed(act); };
+    inputMod["is_action_released"] = [this](const std::string& act) { return m_ctx.input && m_ctx.input->IsActionReleased(act); };
     inputMod["get_window_size"] = [this]() {
         if (m_ctx.window) return Vec2(static_cast<float>(m_ctx.window->GetWidth()), static_cast<float>(m_ctx.window->GetHeight()));
         if (m_ctx.renderer) return Vec2(static_cast<float>(m_ctx.renderer->GetStats().viewportWidth), static_cast<float>(m_ctx.renderer->GetStats().viewportHeight));
@@ -494,25 +640,21 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
 
     auto keyMod = lua.create_named_table("Key");
     keyMod["Space"] = static_cast<int>(KeyCode::Space);
-    keyMod["Num1"] = static_cast<int>(KeyCode::Num1);
-    keyMod["Num2"] = static_cast<int>(KeyCode::Num2);
-    keyMod["Num3"] = static_cast<int>(KeyCode::Num3);
-    keyMod["Num4"] = static_cast<int>(KeyCode::Num4);
-    keyMod["W"] = static_cast<int>(KeyCode::W);
-    keyMod["A"] = static_cast<int>(KeyCode::A);
-    keyMod["S"] = static_cast<int>(KeyCode::S);
-    keyMod["D"] = static_cast<int>(KeyCode::D);
-    keyMod["Q"] = static_cast<int>(KeyCode::Q);
-    keyMod["E"] = static_cast<int>(KeyCode::E);
-    keyMod["R"] = static_cast<int>(KeyCode::R);
-    keyMod["F"] = static_cast<int>(KeyCode::F);
+    for (int i = 0; i <= 9; ++i) keyMod["Num" + std::to_string(i)] = static_cast<int>(KeyCode::Num0) + i;
+    for (char c = 'A'; c <= 'Z'; ++c) keyMod[std::string(1, c)] = static_cast<int>(c);
+    for (int i = 1; i <= 12; ++i) keyMod["F" + std::to_string(i)] = static_cast<int>(KeyCode::F1) + (i - 1);
     keyMod["Tab"] = static_cast<int>(KeyCode::Tab);
     keyMod["Enter"] = static_cast<int>(KeyCode::Enter);
+    keyMod["Backspace"] = static_cast<int>(KeyCode::Backspace);
+    keyMod["Delete"] = static_cast<int>(KeyCode::Delete);
     keyMod["Left"] = static_cast<int>(KeyCode::Left);
     keyMod["Right"] = static_cast<int>(KeyCode::Right);
     keyMod["Up"] = static_cast<int>(KeyCode::Up);
     keyMod["Down"] = static_cast<int>(KeyCode::Down);
     keyMod["Escape"] = static_cast<int>(KeyCode::Escape);
+    keyMod["LeftShift"] = static_cast<int>(KeyCode::LeftShift);
+    keyMod["LeftCtrl"] = static_cast<int>(KeyCode::LeftCtrl);
+    keyMod["LeftAlt"] = static_cast<int>(KeyCode::LeftAlt);
 
     auto winMod = lua.create_named_table("Window");
     winMod["set_title"] = [this](const std::string& title) {
@@ -592,6 +734,28 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
     rMod["set_screen_tint"] = [this](const Vec3& rgb) {
         if (m_ctx.renderer) m_ctx.renderer->GetSettings().screenTint = rgb;
     };
+    rMod["set_sky_atmosphere"] = [this](SkyMode mode, float timeOfDay, const Vec3& sunDir, float skyLightMult) {
+        if (!m_ctx.renderer) return;
+        auto& s = m_ctx.renderer->GetSettings();
+        s.skyMode = mode;
+        s.skyTimeOfDay = timeOfDay;
+        s.sunDirection = sunDir;
+        s.skyLightMultiplier = skyLightMult;
+        if (m_ctx.voxels) m_ctx.voxels->SetSkyLightMultiplier(skyLightMult);
+    };
+    rMod["set_csm_splits"] = [this](const Vec4& splits, sol::optional<float> biasScale) {
+        if (!m_ctx.renderer) return;
+        m_ctx.renderer->GetSettings().csmSplitDistances = splits;
+        if (biasScale.has_value()) m_ctx.renderer->GetSettings().csmBiasScale = *biasScale;
+    };
+    rMod["set_color_grading"] = [this](float saturation, float contrast) {
+        if (!m_ctx.renderer) return;
+        m_ctx.renderer->GetSettings().saturation = saturation;
+        m_ctx.renderer->GetSettings().contrast = contrast;
+    };
+    rMod["set_wind"] = [this](const Vec2& dir) {
+        if (m_ctx.renderer) m_ctx.renderer->GetSettings().windDirection = dir;
+    };
 
     auto timeMod = lua.create_named_table("Time");
     timeMod["delta_time"] = [this]() { return m_ctx.clock ? m_ctx.clock->DeltaTime() : (1.0f / 60.0f); };
@@ -669,6 +833,51 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
         return t;
     };
     voxMod["clear"] = [this]() { if (m_ctx.voxels) m_ctx.voxels->Clear(m_ctx.world); };
+    voxMod["set_block_state"] = [this](int x, int y, int z, int id, int meta) {
+        return m_ctx.voxels && m_ctx.voxels->SetBlockState(x, y, z, static_cast<BlockId>(id), static_cast<std::uint16_t>(meta));
+    };
+    voxMod["get_block_meta"] = [this](int x, int y, int z) {
+        return m_ctx.voxels ? static_cast<int>(m_ctx.voxels->GetBlockMeta(x, y, z)) : 0;
+    };
+    voxMod["set_block_meta"] = [this](int x, int y, int z, int meta) {
+        return m_ctx.voxels && m_ctx.voxels->SetBlockMeta(x, y, z, static_cast<std::uint16_t>(meta));
+    };
+    voxMod["set_biome"] = [this](int x, int z, int biomeId) {
+        if (m_ctx.voxels) m_ctx.voxels->SetBiome(x, z, static_cast<std::uint8_t>(biomeId));
+    };
+    voxMod["get_biome"] = [this](int x, int z) {
+        return m_ctx.voxels ? static_cast<int>(m_ctx.voxels->GetBiome(x, z)) : 0;
+    };
+    voxMod["set_block_entity"] = [this](int x, int y, int z, const std::string& json) {
+        if (m_ctx.voxels) m_ctx.voxels->SetBlockEntityData(x, y, z, json);
+    };
+    voxMod["get_block_entity"] = [this](int x, int y, int z) {
+        return m_ctx.voxels ? m_ctx.voxels->GetBlockEntityData(x, y, z) : std::string{};
+    };
+    voxMod["set_dimension"] = [this](int dimId) {
+        if (m_ctx.voxels) m_ctx.voxels->SetDimension(dimId, m_ctx.world);
+    };
+    voxMod["get_dimension"] = [this]() {
+        return m_ctx.voxels ? m_ctx.voxels->GetDimension() : 0;
+    };
+    voxMod["set_sky_light_multiplier"] = [this](float mult01) {
+        if (m_ctx.voxels) m_ctx.voxels->SetSkyLightMultiplier(mult01);
+    };
+    voxMod["schedule_tick"] = [this](int x, int y, int z, int delayTicks, sol::optional<std::string> tag) {
+        if (m_ctx.voxels) m_ctx.voxels->ScheduleBlockTick(IVec3(x, y, z), static_cast<std::uint32_t>(std::max(1, delayTicks)), 0, tag.value_or(""));
+    };
+    voxMod["step_tick"] = [this](sol::optional<int> randomPerSec) {
+        return m_ctx.voxels ? static_cast<int>(m_ctx.voxels->StepSimulationTick(static_cast<std::uint32_t>(randomPerSec.value_or(3))).currentTick) : 0;
+    };
+    voxMod["step_fluid"] = [this](int x, int y, int z) {
+        return m_ctx.voxels && m_ctx.voxels->StepFluidAt(x, y, z);
+    };
+    voxMod["update_redstone"] = [this](int x, int y, int z) {
+        if (m_ctx.voxels) m_ctx.voxels->UpdateRedstoneNetwork(x, y, z);
+    };
+    voxMod["get_redstone_power"] = [this](int x, int y, int z) {
+        return m_ctx.voxels ? static_cast<int>(m_ctx.voxels->GetRedstonePower(x, y, z)) : 0;
+    };
 
     // Terrain 模块
     auto terMod = lua.create_named_table("Terrain");
@@ -777,6 +986,33 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
     uiMod["hit_test_rect"] = [](const Vec2& pt, const Vec2& pos, const Vec2& size) {
         return UiCanvas::HitTestRect(pt, pos, size);
     };
+    uiMod["draw_radial_fill"] = [this](const Vec2& center, float rIn, float rOut, float frac01, float startAngleRad, const Vec4& col) {
+        if (m_ctx.ui) m_ctx.ui->DrawRadialFill(center, rIn, rOut, frac01, startAngleRad, col);
+    };
+    uiMod["draw_circle_outline"] = [this](const Vec2& center, float radius, float thickness, const Vec4& col) {
+        if (m_ctx.ui) m_ctx.ui->DrawCircleOutline(center, radius, thickness, col);
+    };
+    uiMod["world_to_screen"] = [this](const Vec3& worldPos) -> sol::table {
+        sol::table res = m_impl->lua.create_table();
+        res["visible"] = false;
+        res["pos"] = Vec2(0.0f);
+        if (!m_ctx.world) return res;
+        const Entity camEnt = m_ctx.world->GetPrimaryCamera();
+        const auto* cam = m_ctx.world->GetComponent<CameraComponent>(camEnt);
+        if (!m_ctx.world->IsAlive(camEnt) || !cam) return res;
+        float w = 1280.0f, h = 720.0f;
+        if (m_ctx.ui) { w = m_ctx.ui->GetScreenWidth(); h = m_ctx.ui->GetScreenHeight(); }
+        const float aspect = std::max(0.01f, w / std::max(1.0f, h));
+        const Mat4 view = glm::inverse(TransformSystem::ComputeWorldMatrix(*m_ctx.world, camEnt));
+        const Mat4 proj = (cam->projectionType == ProjectionType::Perspective)
+            ? SceneRenderer::BuildVulkanPerspective(cam->fovDegrees, aspect, cam->nearPlane, cam->farPlane)
+            : SceneRenderer::BuildVulkanOrtho(-cam->orthoSize * 0.5f * aspect, cam->orthoSize * 0.5f * aspect,
+                                              -cam->orthoSize * 0.5f, cam->orthoSize * 0.5f, cam->nearPlane, cam->farPlane);
+        Vec2 screenPos(0.0f);
+        res["visible"] = UiCanvas::WorldToScreen(worldPos, proj * view, w, h, screenPos);
+        res["pos"] = screenPos;
+        return res;
+    };
 
     // Net 模块
     auto netMod = lua.create_named_table("Net");
@@ -803,8 +1039,186 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
     netMod["get_bound_port"] = [this]() { return m_ctx.net ? m_ctx.net->GetBoundPort() : 0; };
     netMod["get_peer_count"] = [this]() { return m_ctx.net ? m_ctx.net->GetConnectedPeerCount() : 0u; };
 
+    // -------------------------------------------------------------------------
+    // 7. Navigation / AI / Combat / Inventory / Quest / Save / Streamer / CameraRig
+    // -------------------------------------------------------------------------
+    auto navMod = lua.create_named_table("Navigation");
+    navMod["find_voxel_path"] = [this](const Vec3& start, const Vec3& goal, sol::optional<VoxelMoveMode> mode) {
+        if (!m_ctx.voxels) return std::vector<Vec3>{};
+        VoxelPathParams vp;
+        vp.mode = mode.value_or(VoxelMoveMode::Walk);
+        return NavigationSystem::FindVoxelPath(
+            *m_ctx.voxels,
+            IVec3(static_cast<int>(std::floor(start.x)), static_cast<int>(std::floor(start.y)), static_cast<int>(std::floor(start.z))),
+            IVec3(static_cast<int>(std::floor(goal.x)), static_cast<int>(std::floor(goal.y)), static_cast<int>(std::floor(goal.z))),
+            vp
+        );
+    };
+    navMod["set_agent_path"] = [this](Entity e, sol::table waypoints, sol::optional<float> speed) {
+        if (!m_ctx.world || !m_ctx.world->IsAlive(e)) return false;
+        auto& nav = m_ctx.world->GetOrAddComponent<NavAgentComponent>(e);
+        nav.waypoints.clear();
+        for (std::size_t i = 1; i <= waypoints.size(); ++i) {
+            if (waypoints[i].is<Vec3>()) nav.waypoints.push_back(waypoints[i].get<Vec3>());
+        }
+        nav.currentWaypoint = 0;
+        nav.hasPath = !nav.waypoints.empty();
+        if (speed.has_value()) nav.moveSpeed = *speed;
+        return nav.hasPath;
+    };
+
+    auto aiMod = lua.create_named_table("AI");
+    aiMod["register_schedule"] = [this](const std::string& role, float start01, float end01, const std::string& activity) {
+        if (m_ctx.ai) m_ctx.ai->RegisterSchedule(role, {{start01, end01, activity}});
+    };
+    aiMod["query_schedule"] = [this](const std::string& role, float time01) {
+        return m_ctx.ai ? m_ctx.ai->QueryScheduleActivity(role, time01) : std::string{};
+    };
+    aiMod["get_primary_target"] = [this](Entity e) {
+        if (!m_ctx.world || !m_ctx.world->IsAlive(e)) return Entity::Null();
+        const auto* ai = m_ctx.world->GetComponent<AiPerceptionComponent>(e);
+        return ai ? ai->primaryTarget : Entity::Null();
+    };
+    aiMod["add_threat"] = [this](Entity e, Entity target, float amount) {
+        if (!m_ctx.world || !m_ctx.world->IsAlive(e)) return;
+        if (auto* ai = m_ctx.world->GetComponent<AiPerceptionComponent>(e)) ai->AddThreat(target, amount);
+    };
+
+    auto combatMod = lua.create_named_table("Combat");
+    combatMod["register_reaction"] = [this](const std::string& name, const std::string& aura, const std::string& trigger,
+                                            float mult, float bonusDmg, sol::optional<float> icd) {
+        if (!m_ctx.combat) return;
+        TagReactionDef def;
+        def.name = name; def.auraTag = aura; def.triggerTag = trigger;
+        def.damageMultiplier = mult; def.bonusFlatDamage = bonusDmg;
+        def.icdSeconds = icd.value_or(0.5f);
+        m_ctx.combat->RegisterReaction(std::move(def));
+    };
+    combatMod["apply_damage"] = [this](Entity target, Entity attacker, float dmg, sol::optional<std::string> elem, sol::optional<Vec3> kb) -> sol::table {
+        sol::table t = m_impl->lua.create_table();
+        if (!m_ctx.combat || !m_ctx.world) return t;
+        DamageRequest req;
+        req.target = target; req.attacker = attacker; req.rawDamage = dmg;
+        req.elementTag = elem.value_or("Physical");
+        req.knockbackImpulse = kb.value_or(Vec3(0.0f));
+        const DamageEvent ev = m_ctx.combat->ApplyDamage(*m_ctx.world, req, m_ctx.physics, m_ctx.eventBus);
+        t["final_damage"] = ev.finalDamage;
+        t["is_crit"] = ev.isCrit;
+        t["killed"] = ev.killed;
+        t["reaction"] = ev.reactionTriggered;
+        return t;
+    };
+    combatMod["apply_status"] = [this](Entity target, const std::string& id, const std::string& tag, float dur, sol::optional<float> tickDmg, sol::optional<float> tickInt) {
+        if (!m_ctx.combat || !m_ctx.world) return std::string{};
+        StatusEffectInstance ef;
+        ef.id = id; ef.tag = tag; ef.duration = dur; ef.remaining = dur;
+        ef.tickDamage = tickDmg.value_or(0.0f); ef.tickInterval = tickInt.value_or(0.0f);
+        return m_ctx.combat->ApplyStatusEffect(*m_ctx.world, target, ef, m_ctx.eventBus);
+    };
+
+    auto invMod = lua.create_named_table("Inventory");
+    invMod["register_item"] = [this](const std::string& id, const std::string& displayName, sol::optional<int> maxStack) {
+        if (!m_ctx.inventory) return;
+        ItemDef d; d.id = id; d.displayName = displayName; d.maxStack = maxStack.value_or(64);
+        m_ctx.inventory->RegisterItem(std::move(d));
+    };
+    invMod["add_item"] = [this](Entity e, const std::string& itemId, int count) {
+        if (!m_ctx.world || !m_ctx.world->IsAlive(e)) return count;
+        auto& inv = m_ctx.world->GetOrAddComponent<InventoryComponent>(e);
+        if (inv.slots.empty()) inv.Resize(36);
+        const ItemDef* def = m_ctx.inventory ? m_ctx.inventory->GetItemDef(itemId) : nullptr;
+        return inv.AddItem(ItemStack{itemId, count, def ? def->maxDurability : 0, {}}, def ? def->maxStack : 64);
+    };
+    invMod["remove_item"] = [this](Entity e, const std::string& itemId, int count) {
+        if (!m_ctx.world || !m_ctx.world->IsAlive(e)) return false;
+        auto* inv = m_ctx.world->GetComponent<InventoryComponent>(e);
+        return inv && inv->RemoveItem(itemId, count);
+    };
+    invMod["count_item"] = [this](Entity e, const std::string& itemId) {
+        if (!m_ctx.world || !m_ctx.world->IsAlive(e)) return 0;
+        const auto* inv = m_ctx.world->GetComponent<InventoryComponent>(e);
+        return inv ? inv->CountItem(itemId) : 0;
+    };
+    invMod["craft"] = [this](Entity e, const std::string& recipeId) {
+        if (!m_ctx.inventory || !m_ctx.world || !m_ctx.world->IsAlive(e)) return false;
+        auto* inv = m_ctx.world->GetComponent<InventoryComponent>(e);
+        return inv && m_ctx.inventory->CraftInInventory(recipeId, *inv);
+    };
+
+    auto questMod = lua.create_named_table("Quest");
+    questMod["register_quest"] = [this](const std::string& id, const std::string& title, const std::string& objId, int reqCount) {
+        if (!m_ctx.quests) return;
+        QuestDef q; q.id = id; q.title = title; q.state = QuestState::Available;
+        q.objectives.push_back({objId, title, 0, std::max(1, reqCount), false});
+        m_ctx.quests->RegisterQuest(std::move(q));
+    };
+    questMod["start_quest"] = [this](const std::string& id) { return m_ctx.quests && m_ctx.quests->StartQuest(id); };
+    questMod["update_objective"] = [this](const std::string& qid, const std::string& oid, sol::optional<int> add) {
+        return m_ctx.quests && m_ctx.quests->UpdateObjective(qid, oid, add.value_or(1));
+    };
+    questMod["get_state"] = [this](const std::string& id) {
+        return m_ctx.quests ? m_ctx.quests->GetQuestState(id) : QuestState::Locked;
+    };
+
+    auto saveMod = lua.create_named_table("Save");
+    saveMod["save_world_slot"] = [this](const std::string& path) {
+        return m_ctx.world && SaveSystem::SaveJson(path, 1u, SceneSerializer::SerializeWorld(*m_ctx.world)).ok;
+    };
+    saveMod["load_world_slot"] = [this](const std::string& path) {
+        if (!m_ctx.world) return false;
+        std::uint32_t ver = 0;
+        nlohmann::json j;
+        if (!SaveSystem::LoadJson(path, ver, j).ok) return false;
+        ResetInstances();
+        return SceneSerializer::DeserializeWorld(*m_ctx.world, j).ok;
+    };
+    saveMod["save_voxel_region"] = [this](const std::string& path, int minCx, int minCz, int maxCx, int maxCz) {
+        if (!m_ctx.voxels) return false;
+        std::vector<IVec2> coords;
+        for (int cz = minCz; cz <= maxCz; ++cz) {
+            for (int cx = minCx; cx <= maxCx; ++cx) coords.emplace_back(cx, cz);
+        }
+        return SaveSystem::SaveVoxelRegion(*m_ctx.voxels, coords, path).ok;
+    };
+    saveMod["load_voxel_region"] = [this](const std::string& path) {
+        return m_ctx.voxels && SaveSystem::LoadVoxelRegion(*m_ctx.voxels, path).ok;
+    };
+
+    auto streamMod = lua.create_named_table("Streamer");
+    streamMod["configure"] = [this](float cellSize, int loadR, int unloadR, sol::optional<int> maxPerFrame) {
+        if (m_ctx.streamer) m_ctx.streamer->Configure(cellSize, loadR, unloadR, maxPerFrame.value_or(2));
+    };
+    streamMod["shift_origin"] = [this](const Vec3& delta) {
+        if (m_ctx.streamer && m_ctx.world) m_ctx.streamer->ShiftWorldOrigin(*m_ctx.world, delta, m_ctx.physics);
+    };
+    streamMod["get_origin_offset"] = [this]() {
+        if (!m_ctx.streamer) return Vec3(0.0f);
+        const glm::dvec3 o = m_ctx.streamer->GetWorldOriginOffset();
+        return Vec3(static_cast<float>(o.x), static_cast<float>(o.y), static_cast<float>(o.z));
+    };
+
+    auto rigMod = lua.create_named_table("CameraRig");
+    rigMod["configure"] = [this](Entity cam, Entity target, CameraRigMode mode, float armLen, const Vec3& pivotOffset) {
+        if (!m_ctx.world || !m_ctx.world->IsAlive(cam)) return;
+        auto& rig = m_ctx.world->GetOrAddComponent<CameraRigComponent>(cam);
+        rig.targetEntity = target;
+        rig.mode = mode;
+        rig.armLength = armLen;
+        rig.pivotOffset = pivotOffset;
+    };
+    rigMod["set_angles"] = [this](Entity cam, float yawDeg, float pitchDeg) {
+        if (!m_ctx.world || !m_ctx.world->IsAlive(cam)) return;
+        if (auto* rig = m_ctx.world->GetComponent<CameraRigComponent>(cam)) {
+            rig->yawDeg = yawDeg;
+            rig->pitchDeg = pitchDeg;
+        }
+    };
+    rigMod["add_shake"] = [this](Entity cam, float trauma01) {
+        if (m_ctx.world) CameraSystem::AddShakeTrauma(*m_ctx.world, cam, trauma01);
+    };
+
     m_initialized = true;
-    VIPTERRA_LOG_INFO("ScriptEngine", "Lua 5.4.8 + sol2 脚本系统初始化完成");
+    VIPTERRA_LOG_INFO("ScriptEngine", "Lua 5.4.8 + sol2 script system initialized");
     return true;
 }
 
@@ -851,7 +1265,7 @@ void ScriptEngine::SyncScripts() {
             sol::error err = loadRes;
             m_lastError = err.what();
             ++m_errorCount;
-            VIPTERRA_LOG_ERROR("Lua", "加载脚本失败 (", chunkName, "): ", m_lastError);
+            VIPTERRA_LOG_ERROR("Lua", "Failed to load script (", chunkName, "): ", m_lastError);
             continue;
         }
 
@@ -945,7 +1359,7 @@ Result ScriptEngine::ExecuteString(const std::string& luaCode) {
         sol::error err = res;
         m_lastError = err.what();
         ++m_errorCount;
-        VIPTERRA_LOG_ERROR("Lua", "执行失败: ", m_lastError);
+        VIPTERRA_LOG_ERROR("Lua", "Execution failed: ", m_lastError);
         return Result::Fail(m_lastError);
     }
     return Result::Ok();

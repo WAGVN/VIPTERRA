@@ -31,6 +31,13 @@ class ParticleSystem;
 class UiCanvas;
 class NetworkManager;
 class EventBus;
+class NavigationSystem;
+class AiSystem;
+class WorldStreamer;
+class CombatSystem;
+class InventoryRegistry;
+class CameraSystem;
+class QuestSystem;
 
 struct ScriptContext {
     World* world = nullptr;
@@ -48,6 +55,13 @@ struct ScriptContext {
     UiCanvas* ui = nullptr;
     NetworkManager* net = nullptr;
     EventBus* eventBus = nullptr;
+    NavigationSystem* navigation = nullptr;
+    AiSystem* ai = nullptr;
+    WorldStreamer* streamer = nullptr;
+    CombatSystem* combat = nullptr;
+    InventoryRegistry* inventory = nullptr;
+    CameraSystem* camera = nullptr;
+    QuestSystem* quests = nullptr;
 };
 
 class ScriptEngine {

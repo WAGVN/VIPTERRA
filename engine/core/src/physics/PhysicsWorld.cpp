@@ -110,17 +110,22 @@ public:
 inline JPH::RVec3 ToJph(const Vec3& v) { return JPH::RVec3(v.x, v.y, v.z); }
 inline JPH::Vec3 ToJphVec(const Vec3& v) { return JPH::Vec3(v.x, v.y, v.z); }
 inline JPH::Quat ToJph(const Quat& q) {
-    const Quat n = glm::normalize(q);
+    const float l2 = glm::length2(q);
+    const Quat n = (l2 > 1e-8f) ? glm::normalize(q) : Quat(1.0f, 0.0f, 0.0f, 0.0f);
     return JPH::Quat(n.x, n.y, n.z, n.w);
 }
 inline Vec3 FromJph(const JPH::RVec3& v) { return Vec3(static_cast<float>(v.GetX()), static_cast<float>(v.GetY()), static_cast<float>(v.GetZ())); }
 inline Vec3 FromJphVec(const JPH::Vec3& v) { return Vec3(v.GetX(), v.GetY(), v.GetZ()); }
-inline Quat FromJph(const JPH::Quat& q) { return glm::normalize(Quat(q.GetW(), q.GetX(), q.GetY(), q.GetZ())); }
+inline Quat FromJph(const JPH::Quat& q) {
+    const Quat raw(q.GetW(), q.GetX(), q.GetY(), q.GetZ());
+    return (glm::length2(raw) > 1e-8f) ? glm::normalize(raw) : Quat(1.0f, 0.0f, 0.0f, 0.0f);
+}
 
 inline float GetStanceTotalHeight(const CharacterControllerComponent& cc, CharacterStance st) noexcept {
     switch (st) {
         case CharacterStance::Crouching: return std::max(cc.radius * 2.0f + 0.05f, cc.crouchHeight);
         case CharacterStance::Prone:     return std::max(cc.radius * 2.0f + 0.05f, cc.proneHeight);
+        case CharacterStance::Swimming:  return std::max(cc.radius * 2.0f + 0.05f, cc.swimHeight);
         case CharacterStance::Standing:
         default:                         return std::max(cc.radius * 2.0f + 0.05f, cc.standingHeight);
     }
@@ -163,6 +168,7 @@ struct BodyMeta {
     std::uint64_t entityPacked = 0;
     std::uint16_t layer = 0x0001;
     std::uint16_t mask = 0xFFFF;
+    bool isTrigger = false;
     std::string hitboxTag;
 };
 
@@ -171,6 +177,9 @@ struct CharacterRuntime {
     CharacterStance activeStance = CharacterStance::Standing;
     float radius = 0.35f;
     float height = 1.80f;
+    float prevY = 0.0f;
+    bool hasPrevY = false;
+    bool wasGrounded = false;
 };
 
 struct VehicleRuntime {
@@ -233,7 +242,18 @@ struct PhysicsWorld::Impl {
         }
 
         void OnContactRemoved(const JPH::SubShapeIDPair& subShapePair) override {
-            PushEvent(PhysicsEventType::CollisionExit, subShapePair.GetBody1ID(), subShapePair.GetBody2ID(),
+            PhysicsEventType exitType = PhysicsEventType::CollisionExit;
+            {
+                std::lock_guard<std::mutex> lock(m_owner->eventMutex);
+                auto itA = m_owner->bodyToMeta.find(subShapePair.GetBody1ID().GetIndexAndSequenceNumber());
+                auto itB = m_owner->bodyToMeta.find(subShapePair.GetBody2ID().GetIndexAndSequenceNumber());
+                if (itA != m_owner->bodyToMeta.end() && itB != m_owner->bodyToMeta.end()) {
+                    if (itA->second.isTrigger || itB->second.isTrigger) {
+                        exitType = PhysicsEventType::TriggerExit;
+                    }
+                }
+            }
+            PushEvent(exitType, subShapePair.GetBody1ID(), subShapePair.GetBody2ID(),
                       Vec3(0.0f), Vec3(0.0f, 1.0f, 0.0f));
         }
 
@@ -291,7 +311,7 @@ bool PhysicsWorld::Initialize(EventBus* eventBus, AssetManager* assets) {
 
     m_impl->initialized = true;
     m_accumulator = 0.0f;
-    VIPTERRA_LOG_INFO("Physics", "JoltPhysics v5.3.0 初始化完成 (Threads=", hwThreads, ")");
+    VIPTERRA_LOG_INFO("Physics", "JoltPhysics v5.3.0 initialized (Threads=", hwThreads, ")");
     return true;
 }
 
@@ -523,7 +543,9 @@ void PhysicsWorld::SyncBodies(World& world) {
         const JPH::BodyID id = body->GetID();
         bi.AddBody(id, motion == JPH::EMotionType::Static ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
         m_impl->entityToBody[packed] = id;
-        m_impl->bodyToMeta[id.GetIndexAndSequenceNumber()] = BodyMeta{packed, col->collisionLayer, col->collisionMask, col->hitboxTag};
+        m_impl->bodyToMeta[id.GetIndexAndSequenceNumber()] = BodyMeta{
+            packed, col->collisionLayer, col->collisionMask, col->isTrigger, col->hitboxTag
+        };
     }
 
     // 3. 创建新增 JPH::CharacterVirtual 虚拟角色
@@ -551,11 +573,11 @@ void PhysicsWorld::SyncBodies(World& world) {
         const JPH::BodyID innerId = cv->GetInnerBodyID();
         if (!innerId.IsInvalid()) {
             m_impl->bodyToMeta[innerId.GetIndexAndSequenceNumber()] = BodyMeta{
-                packed, cc->collisionLayer, cc->collisionMask, "Torso"
+                packed, cc->collisionLayer, cc->collisionMask, false, "Torso"
             };
         }
 
-        m_impl->characters.emplace(packed, CharacterRuntime{std::move(cv), cc->stance, cc->radius, totalH});
+        m_impl->characters.emplace(packed, CharacterRuntime{std::move(cv), cc->stance, cc->radius, totalH, tf->position.y, true, false});
     }
 
     // 4. 创建新增 JPH::VehicleConstraint 四轮载具
@@ -581,7 +603,7 @@ void PhysicsWorld::SyncBodies(World& world) {
         if (!chassis) continue;
         bi.AddBody(chassis->GetID(), JPH::EActivation::Activate);
         m_impl->bodyToMeta[chassis->GetID().GetIndexAndSequenceNumber()] = BodyMeta{
-            packed, vc->collisionLayer, vc->collisionMask, "Vehicle"
+            packed, vc->collisionLayer, vc->collisionMask, false, "Vehicle"
         };
 
         JPH::VehicleConstraintSettings vs;
@@ -650,8 +672,22 @@ void PhysicsWorld::SyncBodies(World& world) {
     }
 }
 
-void PhysicsWorld::Step(World& world, float deltaTime) {
-    if (!m_impl->initialized) return;
+bool PhysicsWorld::InvalidateBody(Entity entity) {
+    if (!m_impl->initialized) return false;
+    auto it = m_impl->entityToBody.find(entity.Pack());
+    if (it == m_impl->entityToBody.end()) return false;
+    auto& bi = m_impl->BodyIface();
+    if (!it->second.IsInvalid()) {
+        m_impl->bodyToMeta.erase(it->second.GetIndexAndSequenceNumber());
+        bi.RemoveBody(it->second);
+        bi.DestroyBody(it->second);
+    }
+    m_impl->entityToBody.erase(it);
+    return true;
+}
+
+int PhysicsWorld::Step(World& world, float deltaTime) {
+    if (!m_impl->initialized) return 0;
 
     SyncBodies(world);
 
@@ -675,7 +711,7 @@ void PhysicsWorld::Step(World& world, float deltaTime) {
             }
         }
 
-        // 2. 推进虚拟角色（ExtendedUpdate 自动处理爬台阶、贴地与斜坡滑动）
+        // 2. 推进虚拟角色（步行 / 爬墙 / 滑翔 / 游泳 / 飞行 + 土狼跳 + 潜行防跌落 + 击退风场）
         for (auto& kv : m_impl->characters) {
             const Entity e = Entity::Unpack(kv.first);
             auto* cc = world.GetComponent<CharacterControllerComponent>(e);
@@ -684,23 +720,142 @@ void PhysicsWorld::Step(World& world, float deltaTime) {
 
             cv->UpdateGroundVelocity();
             const bool grounded = (cv->GetGroundState() == JPH::CharacterVirtual::EGroundState::OnGround);
-            if (grounded && cc->verticalVelocity < 0.0f) {
-                cc->verticalVelocity = 0.0f;
+            const Vec3 curPos = FromJph(cv->GetPosition());
+            if (kv.second.hasPrevY) {
+                const float dy = curPos.y - kv.second.prevY;
+                if (!grounded && dy < 0.0f && cc->movementMode == CharacterMovementMode::Walking) {
+                    cc->fallDistance += (-dy);
+                } else if (cc->movementMode == CharacterMovementMode::Swimming || cc->movementMode == CharacterMovementMode::Flying) {
+                    cc->fallDistance = 0.0f;
+                } else if (grounded && kv.second.wasGrounded) {
+                    cc->fallDistance = 0.0f;
+                }
             }
-            if (cc->jumpRequested && grounded) {
-                cc->verticalVelocity = cc->jumpSpeed;
+            kv.second.prevY = curPos.y;
+            kv.second.hasPrevY = true;
+            kv.second.wasGrounded = grounded;
+
+            if (cc->jumpRequested) {
+                cc->jumpBufferTimer = 0.12f;
                 cc->jumpRequested = false;
-            }
-            if (!grounded) {
-                cc->verticalVelocity += gravity.GetY() * cc->gravityScale * m_fixedTimeStep;
+            } else {
+                cc->jumpBufferTimer = std::max(0.0f, cc->jumpBufferTimer - m_fixedTimeStep);
             }
 
-            const Vec3 wishVel(cc->desiredVelocity.x, cc->verticalVelocity, cc->desiredVelocity.z);
-            cv->SetLinearVelocity(ToJphVec(wishVel));
+            if (grounded) {
+                cc->coyoteTimer = 0.10f;
+            } else {
+                cc->coyoteTimer = std::max(0.0f, cc->coyoteTimer - m_fixedTimeStep);
+            }
 
+            Vec3 wishVel(0.0f);
             JPH::CharacterVirtual::ExtendedUpdateSettings extSettings;
             extSettings.mWalkStairsStepUp = JPH::Vec3(0.0f, cc->maxStepHeight, 0.0f);
             extSettings.mStickToFloorStepDown = JPH::Vec3(0.0f, -0.35f, 0.0f);
+
+            switch (cc->movementMode) {
+                case CharacterMovementMode::Climbing: {
+                    // 攀爬模式：探测前方墙面法线，并将移动输入投影至墙面切空间（W/上沿墙爬升）
+                    extSettings.mWalkStairsStepUp = JPH::Vec3::sZero();
+                    extSettings.mStickToFloorStepDown = JPH::Vec3::sZero();
+                    Vec3 fwdProbe = glm::length2(Vec3(cc->desiredVelocity.x, 0.0f, cc->desiredVelocity.z)) > 1e-4f
+                        ? glm::normalize(Vec3(cc->desiredVelocity.x, 0.0f, cc->desiredVelocity.z))
+                        : -Vec3(cc->wallNormal.x, 0.0f, cc->wallNormal.z);
+                    if (glm::length2(fwdProbe) < 1e-4f) fwdProbe = Vec3(0.0f, 0.0f, -1.0f);
+                    const RaycastHit wallHit = Raycast(
+                        curPos + Vec3(0.0f, cc->radius * 2.0f, 0.0f),
+                        fwdProbe, cc->radius + 0.45f, true, cc->collisionMask, e
+                    );
+                    if (wallHit.hit && std::abs(wallHit.normal.y) < 0.5f) {
+                        cc->wallNormal = glm::normalize(wallHit.normal);
+                        const Vec3 wallUp(0.0f, 1.0f, 0.0f);
+                        const Vec3 wallRight = glm::normalize(glm::cross(wallUp, cc->wallNormal));
+                        const float climbUp = (cc->desiredVerticalVelocity != 0.0f)
+                            ? cc->desiredVerticalVelocity
+                            : (glm::dot(Vec3(cc->desiredVelocity.x, 0.0f, cc->desiredVelocity.z), -cc->wallNormal) > 0.0f ? cc->climbSpeed : 0.0f);
+                        const float strafe = glm::dot(Vec3(cc->desiredVelocity.x, 0.0f, cc->desiredVelocity.z), wallRight);
+                        wishVel = wallRight * strafe + wallUp * climbUp - cc->wallNormal * 0.6f;
+                        if (cc->jumpBufferTimer > 0.0f) {
+                            wishVel = cc->wallNormal * cc->climbSpeed + Vec3(0.0f, cc->jumpSpeed * 0.9f, 0.0f);
+                            cc->verticalVelocity = wishVel.y;
+                            cc->movementMode = CharacterMovementMode::Walking;
+                            cc->jumpBufferTimer = 0.0f;
+                        }
+                    } else {
+                        // 无墙可附着或越过墙顶：自动退出攀爬并给予轻微前跃翻上平台
+                        cc->movementMode = CharacterMovementMode::Walking;
+                        wishVel = Vec3(cc->desiredVelocity.x, 1.2f, cc->desiredVelocity.z);
+                    }
+                    break;
+                }
+                case CharacterMovementMode::Gliding: {
+                    extSettings.mStickToFloorStepDown = JPH::Vec3::sZero();
+                    if (grounded && cc->windVelocity.y <= 0.5f) {
+                        cc->movementMode = CharacterMovementMode::Walking;
+                        cc->verticalVelocity = 0.0f;
+                        wishVel = Vec3(cc->desiredVelocity.x, 0.0f, cc->desiredVelocity.z);
+                    } else {
+                        cc->verticalVelocity += gravity.GetY() * cc->glideGravityScale * m_fixedTimeStep;
+                        cc->verticalVelocity = std::max(cc->verticalVelocity, -std::max(0.2f, cc->glideMaxFallSpeed));
+                        wishVel = Vec3(cc->desiredVelocity.x, cc->verticalVelocity, cc->desiredVelocity.z);
+                    }
+                    break;
+                }
+                case CharacterMovementMode::Swimming: {
+                    extSettings.mWalkStairsStepUp = JPH::Vec3::sZero();
+                    extSettings.mStickToFloorStepDown = JPH::Vec3::sZero();
+                    // 浮力 + 阻尼垂直速度
+                    const float targetVy = (cc->jumpBufferTimer > 0.0f) ? cc->swimSpeed * 0.9f : cc->desiredVerticalVelocity;
+                    cc->verticalVelocity = glm::mix(cc->verticalVelocity, targetVy, std::min(1.0f, m_fixedTimeStep * 8.0f));
+                    if (cc->isInWater && curPos.y > cc->waterSurfaceY - 0.1f && cc->verticalVelocity > 0.0f) {
+                        cc->verticalVelocity = 0.0f;
+                    }
+                    wishVel = Vec3(cc->desiredVelocity.x, cc->verticalVelocity, cc->desiredVelocity.z);
+                    break;
+                }
+                case CharacterMovementMode::Flying: {
+                    extSettings.mWalkStairsStepUp = JPH::Vec3::sZero();
+                    extSettings.mStickToFloorStepDown = JPH::Vec3::sZero();
+                    const float targetVy = (cc->jumpBufferTimer > 0.0f) ? cc->flySpeed : cc->desiredVerticalVelocity;
+                    cc->verticalVelocity = targetVy;
+                    wishVel = Vec3(cc->desiredVelocity.x, cc->verticalVelocity, cc->desiredVelocity.z);
+                    break;
+                }
+                case CharacterMovementMode::Walking:
+                default: {
+                    if (grounded && cc->verticalVelocity < 0.0f) {
+                        cc->verticalVelocity = 0.0f;
+                    }
+                    if (cc->jumpBufferTimer > 0.0f && (grounded || cc->coyoteTimer > 0.0f)) {
+                        cc->verticalVelocity = cc->jumpSpeed;
+                        cc->jumpBufferTimer = 0.0f;
+                        cc->coyoteTimer = 0.0f;
+                        cc->fallDistance = 0.0f;
+                    }
+                    if (!grounded) {
+                        cc->verticalVelocity += gravity.GetY() * cc->gravityScale * m_fixedTimeStep;
+                    }
+                    Vec3 horizWish(cc->desiredVelocity.x, 0.0f, cc->desiredVelocity.z);
+                    // MC 潜行边缘防跌落：前方脚下无支撑地面时制动水平位移
+                    if (cc->sneakEdgeClamp && grounded && glm::length2(horizWish) > 1e-4f) {
+                        const Vec3 stepProbe = curPos + glm::normalize(horizWish) * (cc->radius + 0.15f) + Vec3(0.0f, 0.25f, 0.0f);
+                        const RaycastHit floorProbe = Raycast(stepProbe, Vec3(0.0f, -1.0f, 0.0f), 0.75f, true, cc->collisionMask, e);
+                        if (!floorProbe.hit) {
+                            horizWish = Vec3(0.0f);
+                        }
+                    }
+                    wishVel = Vec3(horizWish.x, cc->verticalVelocity, horizWish.z);
+                    break;
+                }
+            }
+
+            // 叠加外部风场与受击击退速度（指数阻尼衰减）
+            wishVel += cc->knockbackVelocity + cc->windVelocity;
+            const float kbDecay = std::exp(-8.0f * m_fixedTimeStep);
+            cc->knockbackVelocity *= kbDecay;
+            if (glm::length2(cc->knockbackVelocity) < 1e-4f) cc->knockbackVelocity = Vec3(0.0f);
+
+            cv->SetLinearVelocity(ToJphVec(wishVel));
 
             const auto bpFilter = m_impl->physicsSystem->GetDefaultBroadPhaseLayerFilter(Layers::MOVING);
             const auto olFilter = m_impl->physicsSystem->GetDefaultLayerFilter(Layers::MOVING);
@@ -805,6 +960,7 @@ void PhysicsWorld::Step(World& world, float deltaTime) {
     }
 
     TransformSystem::UpdateAll(world);
+    return steps;
 }
 
 std::vector<PhysicsContactEvent> PhysicsWorld::DrainEvents() {
@@ -927,7 +1083,7 @@ bool PhysicsWorld::SetEntityHeightField(
     hfs.mBlockSize = 4;
     auto res = hfs.Create();
     if (!res.IsValid()) {
-        VIPTERRA_LOG_ERROR("Physics", "创建 Jolt HeightFieldShape 失败: ", res.GetError().c_str());
+        VIPTERRA_LOG_ERROR("Physics", "Failed to create Jolt HeightFieldShape: ", res.GetError().c_str());
         return false;
     }
 
@@ -942,16 +1098,45 @@ bool PhysicsWorld::SetEntityHeightField(
     const JPH::BodyID id = body->GetID();
     bi.AddBody(id, JPH::EActivation::DontActivate);
     m_impl->entityToBody[packed] = id;
-    m_impl->bodyToMeta[id.GetIndexAndSequenceNumber()] = BodyMeta{packed, collisionLayer, collisionMask, "Terrain"};
+    m_impl->bodyToMeta[id.GetIndexAndSequenceNumber()] = BodyMeta{packed, collisionLayer, collisionMask, false, "Terrain"};
     return true;
 }
 
-bool PhysicsWorld::MoveCharacter(World& world, Entity entity, const Vec3& desiredHorizontalVelocity, bool jump) {
+bool PhysicsWorld::MoveCharacter(World& world, Entity entity, const Vec3& desiredVelocity, bool jump) {
     if (!m_impl->initialized || !world.IsAlive(entity)) return false;
     auto* cc = world.GetComponent<CharacterControllerComponent>(entity);
     if (!cc) return false;
-    cc->desiredVelocity = Vec3(desiredHorizontalVelocity.x, 0.0f, desiredHorizontalVelocity.z);
-    if (jump) cc->jumpRequested = true;
+    cc->desiredVelocity = Vec3(desiredVelocity.x, 0.0f, desiredVelocity.z);
+    cc->desiredVerticalVelocity = desiredVelocity.y;
+    if (jump) {
+        cc->jumpBufferTimer = 0.12f;
+        cc->jumpRequested = false;
+    }
+    return true;
+}
+
+bool PhysicsWorld::SetCharacterMovementMode(World& world, Entity entity, CharacterMovementMode mode) {
+    if (!m_impl->initialized || !world.IsAlive(entity)) return false;
+    auto* cc = world.GetComponent<CharacterControllerComponent>(entity);
+    if (!cc) return false;
+    cc->movementMode = mode;
+    if (mode == CharacterMovementMode::Swimming) {
+        cc->isInWater = true;
+        SetCharacterStance(world, entity, CharacterStance::Swimming);
+    } else if (cc->stance == CharacterStance::Swimming) {
+        SetCharacterStance(world, entity, CharacterStance::Standing);
+    }
+    return true;
+}
+
+bool PhysicsWorld::ApplyCharacterKnockback(World& world, Entity entity, const Vec3& velocity) {
+    if (!m_impl->initialized || !world.IsAlive(entity)) return false;
+    auto* cc = world.GetComponent<CharacterControllerComponent>(entity);
+    if (!cc) return false;
+    cc->knockbackVelocity += velocity;
+    if (velocity.y > 0.1f) {
+        cc->verticalVelocity = std::max(cc->verticalVelocity, velocity.y);
+    }
     return true;
 }
 
@@ -1152,7 +1337,7 @@ RaycastHit PhysicsWorld::SphereCast(
     return out;
 }
 
-std::vector<Entity> PhysicsWorld::OverlapSphere(const Vec3& center, float radius) const {
+std::vector<Entity> PhysicsWorld::OverlapSphere(const Vec3& center, float radius, std::uint16_t layerMask) const {
     std::vector<Entity> result;
     if (!m_impl->initialized || radius <= 0.0f) return result;
 
@@ -1165,9 +1350,67 @@ std::vector<Entity> PhysicsWorld::OverlapSphere(const Vec3& center, float radius
 
     for (const auto& hit : collector.mHits) {
         auto it = m_impl->bodyToMeta.find(hit.mBodyID2.GetIndexAndSequenceNumber());
-        if (it != m_impl->bodyToMeta.end()) {
+        if (it != m_impl->bodyToMeta.end() && (it->second.layer & layerMask) != 0) {
             const Entity e = Entity::Unpack(it->second.entityPacked);
             if (std::find(result.begin(), result.end(), e) == result.end()) {
+                result.push_back(e);
+            }
+        }
+    }
+    return result;
+}
+
+std::vector<Entity> PhysicsWorld::OverlapBox(const Vec3& center, const Vec3& halfExtents, const Quat& rotation, std::uint16_t layerMask) const {
+    std::vector<Entity> result;
+    if (!m_impl->initialized) return result;
+    const Vec3 he = glm::max(halfExtents, Vec3(0.01f));
+    JPH::BoxShape box(ToJphVec(he));
+    JPH::AllHitCollisionCollector<JPH::CollideShapeCollector> collector;
+    JPH::RMat44 transform = JPH::RMat44::sRotationTranslation(ToJph(rotation), ToJph(center));
+    m_impl->physicsSystem->GetNarrowPhaseQuery().CollideShape(
+        &box, JPH::Vec3::sReplicate(1.0f), transform, JPH::CollideShapeSettings(), JPH::RVec3::sZero(), collector
+    );
+    for (const auto& hit : collector.mHits) {
+        auto it = m_impl->bodyToMeta.find(hit.mBodyID2.GetIndexAndSequenceNumber());
+        if (it != m_impl->bodyToMeta.end() && (it->second.layer & layerMask) != 0) {
+            const Entity e = Entity::Unpack(it->second.entityPacked);
+            if (std::find(result.begin(), result.end(), e) == result.end()) {
+                result.push_back(e);
+            }
+        }
+    }
+    return result;
+}
+
+std::vector<Entity> PhysicsWorld::OverlapCone(
+    const Vec3& origin,
+    const Vec3& forward,
+    float radius,
+    float halfAngleDeg,
+    std::uint16_t layerMask,
+    Entity ignoreEntity
+) const {
+    std::vector<Entity> result;
+    if (!m_impl->initialized || radius <= 0.0f) return result;
+    const float fLen = glm::length(forward);
+    const Vec3 fwd = (fLen > 1e-6f) ? (forward / fLen) : Vec3(0.0f, 0.0f, -1.0f);
+    const float cosHalf = std::cos(glm::radians(std::clamp(halfAngleDeg, 0.0f, 180.0f)));
+    const auto& bi = m_impl->physicsSystem->GetBodyLockInterfaceNoLock();
+
+    for (Entity e : OverlapSphere(origin, radius, layerMask)) {
+        if (e == ignoreEntity) continue;
+        JPH::BodyID bid;
+        if (auto it = m_impl->entityToBody.find(e.Pack()); it != m_impl->entityToBody.end()) {
+            bid = it->second;
+        } else if (auto cit = m_impl->characters.find(e.Pack()); cit != m_impl->characters.end() && cit->second.virtualChar) {
+            bid = cit->second.virtualChar->GetInnerBodyID();
+        }
+        if (bid.IsInvalid()) continue;
+        if (const JPH::Body* b = bi.TryGetBody(bid)) {
+            const Vec3 pos = FromJph(b->GetPosition());
+            const Vec3 toTarget = pos - origin;
+            const float dist = glm::length(toTarget);
+            if (dist < 1e-4f || glm::dot(toTarget / dist, fwd) >= cosHalf) {
                 result.push_back(e);
             }
         }

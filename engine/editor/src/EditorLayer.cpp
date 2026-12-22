@@ -71,7 +71,7 @@ std::string EditorLayer::FindChineseFontPath(const std::string& customFontPath) 
 bool EditorLayer::LoadChineseFont(ImGuiIO& io, float fontSizePx, const std::string& customFontPath) {
     const std::string fontPath = FindChineseFontPath(customFontPath);
     if (fontPath.empty()) {
-        VIPTERRA_LOG_WARN("EditorLayer", "未在系统或 assets/fonts/ 中找到中文字体，将回退至默认 ASCII 字体");
+        VIPTERRA_LOG_WARN("EditorLayer", "No CJK font found in system or assets/fonts/, falling back to default ASCII font");
         io.Fonts->AddFontDefault();
         io.Fonts->Build();
         return false;
@@ -79,7 +79,7 @@ bool EditorLayer::LoadChineseFont(ImGuiIO& io, float fontSizePx, const std::stri
 
     std::vector<std::uint8_t> bytes;
     if (!FileSystem::ReadBinaryFile(fontPath, bytes) || bytes.empty()) {
-        VIPTERRA_LOG_WARN("EditorLayer", "读取中文字体文件失败: ", fontPath);
+        VIPTERRA_LOG_WARN("EditorLayer", "Failed to read CJK font file: ", fontPath);
         io.Fonts->AddFontDefault();
         io.Fonts->Build();
         return false;
@@ -106,7 +106,7 @@ bool EditorLayer::LoadChineseFont(ImGuiIO& io, float fontSizePx, const std::stri
 
     ImFont* font = io.Fonts->AddFontFromMemoryTTF(ownedData, static_cast<int>(bytes.size()), fontSizePx, &cfg, ranges.Data);
     if (!font) {
-        VIPTERRA_LOG_ERROR("EditorLayer", "ImGui 解析中文字体失败: ", fontPath);
+        VIPTERRA_LOG_ERROR("EditorLayer", "ImGui failed to parse CJK font: ", fontPath);
         io.Fonts->AddFontDefault();
         io.Fonts->Build();
         return false;
@@ -115,12 +115,12 @@ bool EditorLayer::LoadChineseFont(ImGuiIO& io, float fontSizePx, const std::stri
     io.FontDefault = font;
     // 立即烘焙图集，确保局部 ranges 离开作用域前完成所有字形光栅化
     if (!io.Fonts->Build()) {
-        VIPTERRA_LOG_ERROR("EditorLayer", "构建中文字体图集失败");
+        VIPTERRA_LOG_ERROR("EditorLayer", "Failed to build CJK font atlas");
         return false;
     }
 
-    VIPTERRA_LOG_INFO("EditorLayer", "已加载编辑器中文字体: ", fontPath,
-                      " (字号=", fontSizePx, "px, 图集=", io.Fonts->TexWidth, "x", io.Fonts->TexHeight, ")");
+    VIPTERRA_LOG_INFO("EditorLayer", "Loaded editor CJK font: ", fontPath,
+                      " (size=", fontSizePx, "px, atlas=", io.Fonts->TexWidth, "x", io.Fonts->TexHeight, ")");
     return true;
 }
 
@@ -212,7 +212,7 @@ bool EditorLayer::OnAttach(EngineApp& app) {
         ImGui_ImplGlfw_InitForOther(m_app->GetWindow().GetNativeHandle(), true);
     }
     if (!m_imguiBackend.Initialize(m_app->GetVulkan().GetDevice(), m_app->GetVulkan().GetSwapChainFormat())) {
-        VIPTERRA_LOG_ERROR("EditorLayer", "ImGuiNvrhiBackend 初始化失败");
+        VIPTERRA_LOG_ERROR("EditorLayer", "ImGuiNvrhiBackend initialization failed");
         return false;
     }
 

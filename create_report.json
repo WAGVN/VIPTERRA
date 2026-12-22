@@ -1,0 +1,15 @@
+{
+  "allOk": true,
+  "count": 1,
+  "results": [
+    {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "created": true,
+        "manifestPath": "games/MyGame/project.vipproj",
+        "projectDir": "games/MyGame"
+      }
+    }
+  ]
+}

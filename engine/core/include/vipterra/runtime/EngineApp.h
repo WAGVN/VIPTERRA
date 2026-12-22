@@ -5,13 +5,20 @@
  * @details 通过 IEngineOverlay 钩子彻底解耦运行时与编辑器：发布构建不链接任何编辑器/ImGui 代码
  */
 
+#include "vipterra/ai/AiSystem.h"
+#include "vipterra/ai/NavigationSystem.h"
 #include "vipterra/animation/AnimationSystem.h"
 #include "vipterra/asset/AssetManager.h"
 #include "vipterra/audio/AudioEngine.h"
 #include "vipterra/core/Clock.h"
 #include "vipterra/core/EventBus.h"
+#include "vipterra/core/SaveSystem.h"
 #include "vipterra/ecs/World.h"
 #include "vipterra/gameplay/BallisticsSystem.h"
+#include "vipterra/gameplay/CameraSystem.h"
+#include "vipterra/gameplay/CombatSystem.h"
+#include "vipterra/gameplay/InventorySystem.h"
+#include "vipterra/gameplay/QuestSystem.h"
 #include "vipterra/net/NetworkManager.h"
 #include "vipterra/physics/PhysicsWorld.h"
 #include "vipterra/platform/Window.h"
@@ -24,6 +31,7 @@
 #include "vipterra/terrain/TerrainSystem.h"
 #include "vipterra/ui/UiCanvas.h"
 #include "vipterra/voxel/VoxelWorld.h"
+#include "vipterra/world/WorldStreamer.h"
 
 #include <string>
 
@@ -101,6 +109,13 @@ public:
     NetworkManager& GetNetwork() noexcept { return m_network; }
     AudioEngine& GetAudio() noexcept { return m_audio; }
     ScriptEngine& GetScripts() noexcept { return m_scripts; }
+    NavigationSystem& GetNavigation() noexcept { return m_navigation; }
+    AiSystem& GetAi() noexcept { return m_ai; }
+    WorldStreamer& GetStreamer() noexcept { return m_streamer; }
+    CombatSystem& GetCombat() noexcept { return m_combat; }
+    InventoryRegistry& GetInventory() noexcept { return m_inventory; }
+    CameraSystem& GetCamera() noexcept { return m_camera; }
+    QuestSystem& GetQuests() noexcept { return m_quests; }
     Clock& GetClock() noexcept { return m_clock; }
     EventBus& GetEventBus() noexcept { return m_eventBus; }
     const EngineConfig& GetConfig() const noexcept { return m_config; }
@@ -130,6 +145,13 @@ private:
     UiCanvas m_uiCanvas;
     NetworkManager m_network;
     AudioEngine m_audio;
+    NavigationSystem m_navigation;
+    AiSystem m_ai;
+    WorldStreamer m_streamer;
+    CombatSystem m_combat;
+    InventoryRegistry m_inventory;
+    CameraSystem m_camera;
+    QuestSystem m_quests;
     ScriptEngine m_scripts;
 
     IEngineOverlay* m_overlay = nullptr;

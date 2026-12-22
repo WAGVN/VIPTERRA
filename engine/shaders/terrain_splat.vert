@@ -1,7 +1,7 @@
 #version 450
 // =============================================================================
 // terrain_splat.vert
-// 用途：4 层 Splatmap 地形渲染顶点着色器（输出世界空间位姿、阴影坐标与平铺 UV）
+// 用途：4 层 Splatmap 地形渲染顶点着色器（适配 4 级 CSM）
 // =============================================================================
 
 layout(location = 0) in vec3 inPos;
@@ -23,34 +23,34 @@ layout(set = 0, binding = 0) uniform SceneUBO {
     mat4 viewProj;
     mat4 view;
     mat4 proj;
-    mat4 lightViewProj;
+    mat4 cascadeViewProj[4];
+    vec4 cascadeSplits;
     vec4 cameraPos;      // xyz = 世界相机位置，w = iblIntensity
     vec4 renderFlags;    // x = enableShadows, y = enableSSAO, z = lightCount, w = ssaoStrength
     vec4 shadowParams;   // x = shadowBias, y = normalBias, z = invShadowMapSize, w = envRotationRad
     vec4 screenParams;   // xy = invScreenSize, zw = screenSize
     vec4 fogParams1;     // rgb = fogColor, w = enableFog
-    vec4 fogParams2;     // x = fogDensity, y = fogStart, z = fogHeightFalloff
+    vec4 fogParams2;     // x = fogDensity, y = fogStart, z = fogHeightFalloff, w = csmBiasScale
+    vec4 timeParams;     // x = elapsedTime, y = skyLightMultiplier, z = windDirX, w = windDirZ
     LightGpu lights[16];
 } scene;
 
 layout(set = 1, binding = 0) uniform TerrainObjUBO {
     mat4 model;
     mat4 normalMat;
-    vec4 layerUvScales;  // xyzw = 第 0..3 层细节纹理平铺倍数
-    vec4 layerRoughness; // xyzw = 第 0..3 层粗糙度
-    vec4 flags;          // x = hasSplat, y = receiveShadows
+    vec4 layerUvScales;
+    vec4 layerRoughness;
+    vec4 flags;
 } terrain;
 
 layout(location = 0) out vec3 outWorldPos;
 layout(location = 1) out vec3 outWorldNormal;
 layout(location = 2) out vec2 outUV;
-layout(location = 3) out vec4 outLightSpacePos;
 
 void main() {
     vec4 worldPos = terrain.model * vec4(inPos, 1.0);
     outWorldPos = worldPos.xyz;
     outWorldNormal = normalize(mat3(terrain.normalMat) * inNormal);
     outUV = inUV;
-    outLightSpacePos = scene.lightViewProj * worldPos;
     gl_Position = scene.viewProj * worldPos;
 }

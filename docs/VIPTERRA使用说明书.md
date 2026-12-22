@@ -1,6 +1,6 @@
 # VIPTERRA 3D 游戏引擎中文使用说明书
 
-> 本文档完整说明 **VIPTERRA** 跨平台 3D 游戏引擎的 `engine/` 与 `games/` 并列解耦架构、全部构建目标与命令行参数、Blender 与 Adobe Creative Cloud 资产工作流、全部 19 类 ECS 组件、渲染与特效管线、体素/地形/载具/弹道/UI/网络子系统、完整 Lua 脚本 API、中文编辑器与 45+ 条 AI 原生 JSON-RPC 2.0 命令以及独立发布游戏导出流程。
+> 本文档完整说明 **VIPTERRA** 跨平台 3D 游戏引擎的 `engine/` 与 `games/` 并列解耦架构、全部构建目标与命令行参数、Blender 与 Adobe Creative Cloud 资产工作流、全部 27 类 ECS 组件、渲染与特效管线（4 级 CSM / Toon / 描边 / GPU 实例化 / 大气天空 / 刀光）、体素（MC 1.14.4 级）/地形/多模态角色/载具/弹道/寻路 AI/开放世界流式/战斗与物品/UI/网络子系统、完整 Lua 脚本 API、中文编辑器与 50+ 条 AI 原生 JSON-RPC 2.0 命令以及独立发布游戏导出流程。
 
 ---
 
@@ -9,7 +9,7 @@
 1. [架构总览与构建目标](#1-架构总览与构建目标)
 2. [跨平台构建与命令行参数](#2-跨平台构建与命令行参数)
 3. [目录布局与 Blender / Adobe 资产规范](#3-目录布局与-blender--adobe-资产规范)
-4. [核心模块与 ECS 组件参考（全部 19 类）](#4-核心模块与-ecs-组件参考全部-19-类)
+4. [核心模块与 ECS 组件参考（全部 27 类）](#4-核心模块与-ecs-组件参考全部-27-类)
 5. [3D PBR 渲染管线、特效与纯 NVRHI 2D HUD](#5-3d-pbr-渲染管线特效与纯-nvrhi-2d-hud)
 6. [体素世界、物理（角色/载具/弹道）、音频与 UDP 联机](#6-体素世界物理角色载具弹道音频与-udp-联机)
 7. [完整 Lua 脚本 API 手册](#7-完整-lua-脚本-api-手册)
@@ -86,7 +86,7 @@ ctest --test-dir build -C Release --output-on-failure
 | 类别 | 后缀/格式 | 制作工具与约定 | 说明 |
 | --- | --- | --- | --- |
 | 项目清单 | `.vipproj` | 文本 JSON | 定义游戏名、入口场景、默认 HDRI、窗口分辨率与渲染默认参数 |
-| 场景文件 | `.vscene` | 编辑器 / JSON | JSON 全量序列化全部实体、19 类组件、UUID 父子层级与骨骼绑定目标 |
+| 场景文件 | `.vscene` | 编辑器 / JSON | JSON 全量序列化全部实体、27 类组件、UUID 父子层级、骨骼绑定与弹簧臂相机目标 |
 | 预制体文件 | `.vprefab` | 编辑器 / JSON | 可复用实体子树模板（武器、载具、建筑、敌人等），实例化时自动重分配新 UUID |
 | 3D 模型 | `.gltf` / `.glb` | **Blender** glTF 2.0 导出 | 支持静态与骨骼蒙皮（`JOINTS_0`/`WEIGHTS_0`、最多 128 骨骼）、关键帧动画、Morph Targets、`COLOR_0` 顶点色与 5 张 PBR 贴图 |
 | 贴图与图集 | `.png` / `.jpg` | **Photoshop / Substance 3D** | 支持 PBR 贴图（支持 `nearestFilter` 最近邻像素风）、方块图集（可配合网格参数切分）、8/16 位灰度高度图、4 层 RGBA Splatmap 与九宫格 UI 纹理 |
@@ -98,7 +98,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 ---
 
-## 4. 核心模块与 ECS 组件参考（全部 19 类）
+## 4. 核心模块与 ECS 组件参考（全部 27 类）
 
 命名空间统一为 `vipterra`（编辑器子模块位于 `vipterra::editor`）。
 
@@ -133,9 +133,18 @@ ctest --test-dir build -C Release --output-on-failure
 | `VehicleComponent` | `"Vehicle"` | `chassisHalfExtents`, `mass`, `maxEngineTorque`, `maxRpm`, `minRpm`, `wheelRadius`, `wheelWidth`, `wheelBase`, `trackWidth`, `suspensionMinLength`, `suspensionMaxLength`, `suspensionFrequency`, `suspensionDamping`, `maxSteerAngleDeg`, `maxBrakeTorque`, `maxHandBrakeTorque`, `throttle`, `steer`, `brake`, `handbrake`, `speedKmh`, `rpm`, `currentGear` |
 | `TerrainComponent` | `"Terrain"` | `heightmapPath`, `splatmapPath`, `layerTextures[4]`, `layerTilings[4]`, `sizeX`, `sizeZ`, `maxHeight`, `resolution`, `collisionLayer`, `collisionMask` |
 | `ParticleEmitterComponent` | `"ParticleEmitter"` | `texturePath`, `emitRate`, `maxParticles`, `minLifetime`, `maxLifetime`, `startSize`, `endSize`, `startSpeed`, `gravity`, `coneAngleDeg`, `startColor`, `endColor`, `additive`, `loop`, `playing`, `localSpace` |
+| `InstancedMeshComponent` | `"InstancedMesh"` | `meshPath`, `primitive`, `material`, `transforms`, `colors`, `castShadows`, `receiveShadows`, `visible` |
+| `TrailRendererComponent` | `"TrailRenderer"` | `texturePath`, `width`, `lifetime`, `minVertexDistance`, `startColor`, `endColor`, `additive`, `emitting`, `points` |
+| `CameraRigComponent` | `"CameraRig"` | `mode`, `targetEntity`, `targetUuid`, `lockOnTarget`, `pivotOffset`, `armLength`, `minArmLength`, `maxArmLength`, `yawDeg`, `pitchDeg`, `targetFov`, `shakeTrauma` |
+| `NavAgentComponent` | `"NavAgent"` | `moveSpeed`, `stoppingDistance`, `autoMove`, `hasPath`, `waypoints`, `currentWaypoint` |
+| `AiPerceptionComponent` | `"AiPerception"` | `sightRange`, `sightFovDeg`, `leashDistance`, `targetTag`, `activeScheduleRole`, `currentScheduleActivity`, `threatTable`, `primaryTarget`, `outOfLeash` |
+| `AttributeSetComponent` | `"AttributeSet"` | `baseValues`, `modifiers`, `shieldAmount`, `invulnerableTimer` |
+| `StatusEffectComponent` | `"StatusEffect"` | `effects`, `icdTimers` |
+| `InventoryComponent` | `"Inventory"` | `slots`, `capacity`, `currencies` |
 
 **`PbrMaterialData` 扩展字段：**
-- `name`, `baseColorFactor`, `metallicFactor`, `roughnessFactor`, `emissiveFactor`, `normalScale`, `occlusionStrength`, `alphaCutoff`, `alphaMode` (0=Opaque, 1=Mask, 2=Blend), `doubleSided`, `nearestFilter`, `uvScale`, `uvOffset`
+- `name`, `shadingModel` (`PBR`/`Toon`/`Unlit`/`Water`), `baseColorFactor`, `metallicFactor`, `roughnessFactor`, `emissiveFactor`, `normalScale`, `occlusionStrength`, `alphaCutoff`, `alphaMode` (0=Opaque, 1=Mask, 2=Blend), `doubleSided`, `nearestFilter`, `uvScale`, `uvOffset`
+- Toon / 描边 / 风动 / 水体参数：`toonRampThreshold`, `toonRampSmoothness`, `toonShadowColor`, `rimColor`, `rimPower`, `rimIntensity`, `outlineWidth`, `outlineColor`, `windStrength`, `windSpeed`, `waterWaveSpeed`, `waterWaveScale`
 - 5 张标准纹理：`baseColorTexture`, `normalTexture`, `metallicRoughnessTexture`, `occlusionTexture`, `emissiveTexture`
 
 ---
@@ -143,13 +152,13 @@ ctest --test-dir build -C Release --output-on-failure
 ## 5. 3D PBR 渲染管线、特效与纯 NVRHI 2D HUD
 
 `SceneRenderer` 每帧执行以下完整 GPU 渲染流程：
-1. **Shadow Pass** (`shadow_depth.vert/.frag` + `terrain_splat`)：2048² `D32` 方向光软阴影，支持 128 骨骼蒙皮、`COLOR_0` 顶点色与 Texel Snapping。
-2. **Depth-Normal Prepass** (`depth_normal.vert/.frag`)：输出视图空间法线 `RGBA16F` 与主深度 `D32`（支持骨骼蒙皮与体素平滑顶点法线）。
+1. **4-Cascade CSM Shadow Pass** (`shadow_depth.vert/.frag` + `instanced_shadow.vert` + `terrain_splat`)：2048² 2×2 象限图集 `D32` 4 级级联软阴影，支持 128 骨骼蒙皮、GPU 硬件实例化、Texel Snapping 与正午垂直光奇异矩阵修正。
+2. **Depth-Normal Prepass** (`depth_normal.vert/.frag` + `instanced_depth_normal.vert`)：输出视图空间法线 `RGBA16F` 与主深度 `D32`。
 3. **SSAO + Bilateral Blur Pass**：32 样本半球核 + 4×4 旋转噪声 + Range Check + 边缘保持双边滤波。
-4. **Main HDR Forward PBR + Terrain + Fog Pass** (`pbr_forward` / `terrain_splat`)：`RGBA16F`，6 平面 Gribb-Hartmann 视锥剔除与距离 LOD、Cook-Torrance GGX BRDF + Split-Sum IBL、16-tap Poisson PCF 软阴影、4 层地形 Splatting、透明排序与指数高度雾。
-5. **Skybox + DebugDraw + Particle Pass**：HDR 天空盒、网格/碰撞体/3D Gizmo，以及 CPU 模拟的 GPU 公告板粒子（`particle.vert/.frag`，支持 Alpha 混合与 Additive 加法发光）。
-6. **Bloom & Tonemap Post-Process Pass** (`bloom.frag` -> `tonemap.frag`)：Bright-Pass 提取 + 可分离水平/垂直高斯模糊叠加泛光，`ACES Filmic` / `Reinhard` / `Neutral` 色调映射、屏幕暗角（`vignetteIntensity`）与屏幕染色（`screenTint`）。
-7. **Pure-NVRHI 2D HUD Pass** (`ui_canvas.vert/.frag` + `UiCanvas`)：零 ImGui 依赖的动态批次渲染，支持矩形、描边、纹理、`9-Slice` 九宫格、进度条、准星、内置 8×8 ASCII 与 BMFont（`.png + .json`）文本绘制以及 Scissor 裁剪栈，最后由 `blit.frag` 复制到交换链/离屏靶标。
+4. **Main HDR Forward + Outline + Terrain + Fog Pass** (`pbr_forward` / `instanced_pbr` / `outline` / `terrain_splat`)：`RGBA16F`，6 平面 Gribb-Hartmann 视锥剔除、LOD、`PBR`/`Toon`/`Unlit`/`Water` 多着色模型、背面法线挤出描边、GPU 硬件实例化植被、16-tap Poisson PCF 级联软阴影、4 层地形 Splatting 与指数高度雾。
+5. **Skybox + DebugDraw + Particle & Trail Pass**：支持 HDRI 立方体贴图与 `ProceduralAtmosphere` 程序化昼夜大气天空（云层/太阳盘/夜间星空）、网格/碰撞体/3D Gizmo，以及 CPU 模拟的 GPU 公告板粒子与丝带刀光拖尾（`TrailRendererComponent`）。
+6. **Bloom & Tonemap Post-Process Pass** (`bloom.frag` -> `tonemap.frag`)：Bright-Pass 提取 + 高斯模糊、`ACES` / `Reinhard` / `Neutral` 色调映射、饱和度（`saturation`）/对比度（`contrast`）、暗角与屏幕染色。
+7. **Pure-NVRHI 2D HUD Pass** (`ui_canvas.vert/.frag` + `UiCanvas`)：零 ImGui 依赖的动态批次渲染，新增 `DrawRadialFill` 扇形环、`DrawCircleOutline` 与 `WorldToScreen` 投影。
 
 核心设置 `RenderSettings`：
 - 阴影与 SSAO：`enableShadows`, `shadowMapResolution`, `shadowOrthoSize`, `shadowBias`, `enableSSAO`, `ssaoRadius`, `ssaoBias`, `ssaoPower`, `ssaoStrength`
@@ -163,10 +172,15 @@ ctest --test-dir build -C Release --output-on-failure
 
 - **`Noise`（`vipterra/math/Noise.h`）**：`Perlin2D/3D`, `Simplex2D/3D`, `Fbm2D/3D`, `Ridged3D`, `Cellular2D`。
 - **`VoxelWorld`（`vipterra/voxel/VoxelWorld.h`）**：
-  - `16×128×16` 区块与 `ChunkCoord` 哈希表存储，`RLE` 二进制 `'VCHK'` 区块序列化；
-  - 双通道 6 邻域 BFS 光照（高 4 位太阳光 `0..15` + 低 4 位火把/岩浆光源 `0..15`，含光源放置递增与销毁泛洪重算消除）；
-  - 隐藏面剔除与 4 采样平滑 AO（依据对角顶点遮挡和自适应翻转三角形避免阴影折痕）；
-  - `UpdateStreaming` 视距区块动态加载卸载、`SyncToWorld` 自动生成网格资产与静态 `ColliderShapeType::Mesh` 碰撞体、Amanatides-Woo 3D DDA 精确 `Raycast`。
+  - `16×256×16` 区块（16 个 16³ Section）、`meta` 16 位方块状态、`blockEntities` JSON 数据、生物群系、多维度隔离（`SetDimension` 主世界/下界/末地）与 V1/V2 `RLE` 二进制 `'VCHK'` 区块序列化；
+  - 8 种内建方块几何（全立方体/十字植物/半砖/楼梯/火把/雪层或红石薄层/连接栅栏/自定义包围盒）、`ScheduleBlockTick`/`StepSimulationTick`（计划刻与随机刻）、`StepFluidAt`（无限水与水+岩浆反应）、`UpdateRedstoneNetwork`（0..15 红石与中继器）与结构模板旋转镜像落盘；
+  - 双通道 6 邻域 BFS 光照（含跨区块边界标脏与昼夜天光倍率 `SetSkyLightMultiplier`）、`SyncToWorld`（含非立方体 `cutoutEntity` 与物理 `InvalidateBody` 即时刷新）、Amanatides-Woo 3D DDA 精确 `Raycast`。
+- **`NavigationSystem` / `AiSystem` / `WorldStreamer`**：
+  - `FindVoxelPath`（体素 3D A* 步行/游泳/飞行）与 `NavGrid`（2.5D 地形网格 A* + String-Pulling 平滑）及 `NavAgentComponent` 自动转向追踪；
+  - `AiSystem` 行为树与黑板、视锥感知与仇恨衰减/脱战牵引、NPC 昼夜日程；`WorldStreamer` 分区滞回流式加载与 `ShiftWorldOrigin` 大世界浮点原点偏移。
+- **通用 ARPG / 沙盒玩法系统与音频**：
+  - `CombatSystem`（属性修改器 + 元素/标签反应矩阵 + ICD + 顿帧 + 击退）、`InventoryRegistry`（有序/无序/工作站合成配方与权重掉落表）、`CameraSystem`（弹簧臂避障与震屏）、`QuestSystem`（分支对话图 + 依赖任务树）、`SaveSystem`（FNV-1a 校验和 + 原子写盘 + 体素区域包）；
+  - `AudioEngine` 在 5 路总线与 3D 音效基础上新增双轨 BGM `PlayMusic` / `CrossFadeMusic` / `StopMusic`。
 - **`PhysicsWorld`（JoltPhysics v5.3.0）**：
   - 支持 16 位 `collisionLayer` / `collisionMask` 位掩码碰撞过滤与 `LinearCast` 高速防穿透 CCD；
   - 集成 `JPH::CharacterVirtual`（防穿透内体、斜坡检测、自动上台阶与头顶净空校验站/蹲/趴切换）与 `JPH::VehicleConstraint`（4 轮悬架与扭矩/转向/手刹控制）；
@@ -201,8 +215,16 @@ ctest --test-dir build -C Release --output-on-failure
 | `Input` / `Key` | `is_key_down`, `is_key_pressed`, `is_mouse_down`, `is_mouse_pressed`, `is_mouse_released`, `get_mouse_position`, `get_mouse_delta`, `get_scroll_delta`, `get_window_size`, `set_cursor_locked(locked)`, `is_cursor_locked()` |
 | `Camera` / `Window` | `Camera.screen_to_ray(x, y)`, `Window.set_title(title)` |
 | `Renderer` | `set_exposure`, `set_tonemap_mode`, `set_ssao_enabled`, `set_shadows_enabled`, `load_hdri`, `import_gltf`, `capture_screenshot`, `set_fog`, `set_bloom`, `set_vignette`, `set_screen_tint` |
+| `Navigation` | `find_voxel_path`, `set_nav_target`, `stop_agent` |
+| `AI` | `register_schedule`, `query_schedule`, `set_bb_string`, `set_bb_number`, `get_bb_string`, `get_bb_number`, `add_threat` |
+| `Combat` | `register_reaction`, `apply_status`, `apply_damage` |
+| `Inventory` | `register_item`, `add_item`, `remove_item`, `count_item`, `craft` |
+| `CameraRig` | `add_shake` |
+| `Quest` | `register_quest`, `start_quest`, `update_objective`, `get_state` |
+| `Save` | `save_json`, `load_json`, `save_voxel_region`, `load_voxel_region` |
+| `Streamer` | `configure`, `bind_prefab`, `shift_origin`, `loaded_count` |
 | `Time` / `Log` | `Time`: `delta_time`, `fixed_delta_time`, `elapsed_time`, `frame_count`, `set_time_scale`；`Log`: `trace`, `info`, `warn`, `error` |
-| 枚举 | `LightType`, `MotionType`, `ColliderShape`, `CharacterStance`, `AudioBus`, `PrimitiveMesh`, `ProjectionType`, `TonemapMode` |
+| 枚举 | `LightType`, `MotionType`, `ColliderShape`, `CharacterStance`, `MovementMode`, `ShadingModel`, `CameraRigMode`, `QuestState`, `AudioBus`, `PrimitiveMesh`, `ProjectionType`, `TonemapMode` |
 
 ---
 
@@ -231,6 +253,10 @@ ctest --test-dir build -C Release --output-on-failure
 | 视角与 Gizmo | `camera.set_editor_view`, `gizmo.set_mode`, `gizmo.select_entity`, `gizmo.apply_delta` | 编辑器视角定位、Gizmo 切换与可撤销增量变换 |
 | 撤销重做 | `undo.undo`, `undo.redo` | 操作历史回退/前进 |
 | 预制体与脚本 | `prefab.save`, `prefab.instantiate`, `script.attach`, `script.reload`, `script.exec` | 预制体保存/实例化与 Lua 脚本挂载/热重载/即时执行 |
+| 类别 | 命令名 | 功能说明 |
+| --- | --- | --- |
+| 开放世界与体素扩展 | `voxel.set_block_state`, `voxel.step_tick`, `voxel.set_dimension` | 设置带 16 位 meta 的方块状态、推进一步体素模拟刻（流体/红石/计划刻/随机刻）、切换主世界/下界/末地维度 |
+| 天空、寻路与 ARPG | `renderer.set_sky_atmosphere`, `nav.find_voxel_path`, `combat.register_reaction`, `combat.apply_damage`, `quest.update_objective`, `save.write_slot` | 配置程序化大气天空与天光倍率、体素 3D A* 寻路、注册元素/标签反应与伤害结算、推进任务目标与原子存档写入 |
 | 仿真控制 | `sim.play`, `sim.pause`, `sim.stop`, `sim.step` | 启停仿真或确定性推进 N 帧 |
 
 ---

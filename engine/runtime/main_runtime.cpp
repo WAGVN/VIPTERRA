@@ -51,15 +51,15 @@ int main(int argc, char** argv) {
         }
         const Result r = ProjectConfig::LoadFromFile(resolvedProj, cfg.project);
         if (!r.ok) {
-            VIPTERRA_LOG_WARN("Runtime", "加载项目清单失败，使用默认配置: ", r.message);
+            VIPTERRA_LOG_WARN("Runtime", "Failed to load project manifest, using defaults: ", r.message);
         }
     }
 
 #if VIPTERRA_SHIPPING
     cfg.enableValidation = false;
-    VIPTERRA_LOG_INFO("Runtime", "以纯发布态（Shipping，无编辑器）启动: ", cfg.project.name);
+    VIPTERRA_LOG_INFO("Runtime", "Starting in Shipping mode (no editor): ", cfg.project.name);
 #else
-    VIPTERRA_LOG_INFO("Runtime", "以开发态（内嵌编辑器，按 F1 切换）启动: ", cfg.project.name);
+    VIPTERRA_LOG_INFO("Runtime", "Starting in Development mode (embedded editor, toggle with F1): ", cfg.project.name);
 #endif
 
     EngineApp app;

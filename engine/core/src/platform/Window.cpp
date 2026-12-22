@@ -19,7 +19,7 @@ int s_glfwRefCount = 0;
 void EnsureGlfwInit() {
     if (s_glfwRefCount == 0) {
         glfwSetErrorCallback([](int code, const char* desc) {
-            VIPTERRA_LOG_ERROR("GLFW", "错误 (", code, "): ", desc ? desc : "unknown");
+            VIPTERRA_LOG_ERROR("GLFW", "Error (", code, "): ", desc ? desc : "unknown");
         });
         glfwInit();
     }
@@ -46,13 +46,13 @@ bool Window::Initialize(const WindowConfig& config) {
     m_minimized = false;
 
     if (m_headless) {
-        VIPTERRA_LOG_INFO("Window", "以 Headless 无窗口模式初始化 (", m_width, "x", m_height, ")");
+        VIPTERRA_LOG_INFO("Window", "Initialized in Headless mode (", m_width, "x", m_height, ")");
         return true;
     }
 
     EnsureGlfwInit();
     if (!glfwVulkanSupported()) {
-        VIPTERRA_LOG_ERROR("Window", "当前系统/GLFW 环境不支持 Vulkan！");
+        VIPTERRA_LOG_ERROR("Window", "Vulkan is not supported on this system/GLFW environment!");
         return false;
     }
 
@@ -62,7 +62,7 @@ bool Window::Initialize(const WindowConfig& config) {
 
     m_window = glfwCreateWindow(m_width, m_height, config.title.c_str(), nullptr, nullptr);
     if (!m_window) {
-        VIPTERRA_LOG_ERROR("Window", "创建 GLFW 窗口失败");
+        VIPTERRA_LOG_ERROR("Window", "Failed to create GLFW window");
         return false;
     }
 
@@ -117,6 +117,11 @@ bool Window::Initialize(const WindowConfig& config) {
         if (self) self->m_input.AddScrollDelta(static_cast<float>(dx), static_cast<float>(dy));
     });
 
+    glfwSetCharCallback(m_window, [](GLFWwindow* w, unsigned int codepoint) {
+        auto* self = static_cast<Window*>(glfwGetWindowUserPointer(w));
+        if (self) self->m_input.PushCharCodepoint(static_cast<std::uint32_t>(codepoint));
+    });
+
     int winW = 0, winH = 0;
     glfwGetWindowSize(m_window, &winW, &winH);
     if (winW > 0 && winH > 0) {
@@ -135,7 +140,7 @@ bool Window::Initialize(const WindowConfig& config) {
     const float sy = static_cast<float>(m_height) / static_cast<float>(std::max(1, m_windowHeight));
     m_input.SetMousePosition(static_cast<float>(curX) * sx, static_cast<float>(curY) * sy);
 
-    VIPTERRA_LOG_INFO("Window", "已创建 GLFW 窗口: ", config.title, " (", m_width, "x", m_height, ")");
+    VIPTERRA_LOG_INFO("Window", "Created GLFW window: ", config.title, " (", m_width, "x", m_height, ")");
     return true;
 }
 
@@ -152,6 +157,20 @@ void Window::PollEvents() {
     m_input.BeginFrame();
     if (!m_headless && m_window) {
         glfwPollEvents();
+        GLFWgamepadstate gpState{};
+        if (glfwJoystickIsGamepad(GLFW_JOYSTICK_1) && glfwGetGamepadState(GLFW_JOYSTICK_1, &gpState)) {
+            std::array<bool, GamepadState::kMaxButtons> btns{};
+            std::array<float, GamepadState::kMaxAxes> axes{};
+            for (int i = 0; i < GamepadState::kMaxButtons; ++i) {
+                btns[static_cast<std::size_t>(i)] = (gpState.buttons[i] == GLFW_PRESS);
+            }
+            for (int i = 0; i < GamepadState::kMaxAxes; ++i) {
+                axes[static_cast<std::size_t>(i)] = gpState.axes[i];
+            }
+            m_input.SetGamepadState(true, btns, axes);
+        } else {
+            m_input.SetGamepadState(false, {}, {});
+        }
     }
 }
 

@@ -1,6 +1,6 @@
 /**
  * @file ParticleSystem.cpp
- * @brief GPU 公告牌序列帧粒子系统实现
+ * @brief GPU 公告牌序列帧粒子与刀光拖尾（TrailRenderer）系统实现
  */
 
 #include "vipterra/renderer/ParticleSystem.h"
@@ -41,6 +41,14 @@ void ParticleSystem::Update(World& world, float deltaTime) {
             ++it;
         }
     }
+    for (auto it = m_trails.begin(); it != m_trails.end();) {
+        const Entity e = Entity::Unpack(it->first);
+        if (!world.IsAlive(e) || !world.HasComponent<TrailRendererComponent>(e)) {
+            it = m_trails.erase(it);
+        } else {
+            ++it;
+        }
+    }
 
     if (deltaTime <= 0.0f) return;
     TransformSystem::UpdateAll(world);
@@ -51,7 +59,6 @@ void ParticleSystem::Update(World& world, float deltaTime) {
         auto& pool = m_emitters[e.Pack()];
         if (pool.rngState == 0) pool.rngState = static_cast<std::uint32_t>(e.Pack() | 1u);
 
-        // 1. 运动与寿命推进
         for (std::size_t i = 0; i < pool.particles.size();) {
             auto& p = pool.particles[i];
             p.age += deltaTime;
@@ -66,7 +73,6 @@ void ParticleSystem::Update(World& world, float deltaTime) {
             ++i;
         }
 
-        // 2. 新粒子生成（爆发 + 持续速率）
         std::uint32_t toSpawn = pe->pendingBurst;
         pe->pendingBurst = 0;
         if (pe->playing && pe->spawnRate > 0.0f) {
@@ -98,13 +104,40 @@ void ParticleSystem::Update(World& world, float deltaTime) {
             pool.particles.push_back(p);
         }
     }
+
+    // 推进所有刀光/轨迹拖尾节点
+    for (Entity e : world.View<TransformComponent, TrailRendererComponent>()) {
+        const auto* tf = world.GetComponent<TransformComponent>(e);
+        const auto* tr = world.GetComponent<TrailRendererComponent>(e);
+        auto& pool = m_trails[e.Pack()];
+
+        for (auto& node : pool.nodes) {
+            node.age += deltaTime;
+        }
+        const float maxLife = std::max(0.02f, tr->lifetime);
+        while (!pool.nodes.empty() && pool.nodes.back().age >= maxLife) {
+            pool.nodes.pop_back();
+        }
+
+        if (tr->emitting) {
+            const Vec3 curPos = tf->GetWorldPosition();
+            const float minDistSq = tr->minVertexDistance * tr->minVertexDistance;
+            if (pool.nodes.empty() || glm::length2(curPos - pool.nodes.front().position) >= minDistSq) {
+                pool.nodes.push_front({curPos, 0.0f});
+                if (pool.nodes.size() > 128) {
+                    pool.nodes.pop_back();
+                }
+            }
+        }
+    }
 }
 
 void ParticleSystem::BuildRenderBatches(
     const World& world,
     const Vec3& camRight,
     const Vec3& camUp,
-    std::vector<ParticleDrawBatch>& outBatches
+    std::vector<ParticleDrawBatch>& outBatches,
+    const Vec3& camPos
 ) const {
     outBatches.clear();
     for (Entity e : world.View<TransformComponent, ParticleEmitterComponent>()) {
@@ -154,16 +187,79 @@ void ParticleSystem::BuildRenderBatches(
         }
         outBatches.push_back(std::move(batch));
     }
+
+    // 组装所有 TrailRendererComponent 的面向相机连续 Ribbon 三角带
+    for (Entity e : world.View<TransformComponent, TrailRendererComponent>()) {
+        const auto* tag = world.GetComponent<TagComponent>(e);
+        if (tag && !tag->active) continue;
+        const auto* tr = world.GetComponent<TrailRendererComponent>(e);
+        auto it = m_trails.find(e.Pack());
+        if (it == m_trails.end() || it->second.nodes.size() < 2) continue;
+
+        const auto& nodes = it->second.nodes;
+        const float maxLife = std::max(0.02f, tr->lifetime);
+        ParticleDrawBatch batch;
+        batch.texturePath = tr->texturePath;
+        batch.additive = tr->additive;
+        batch.vertices.reserve((nodes.size() - 1) * 6);
+
+        auto computeSide = [&](std::size_t idx) -> Vec3 {
+            Vec3 tangent(0.0f, 0.0f, -1.0f);
+            if (idx == 0) tangent = nodes[0].position - nodes[1].position;
+            else if (idx + 1 == nodes.size()) tangent = nodes[idx - 1].position - nodes[idx].position;
+            else tangent = nodes[idx - 1].position - nodes[idx + 1].position;
+            if (glm::length2(tangent) < 1e-8f) tangent = camUp;
+            Vec3 toCam = camPos - nodes[idx].position;
+            if (glm::length2(toCam) < 1e-6f) toCam = glm::cross(camRight, camUp);
+            Vec3 side = glm::cross(tangent, toCam);
+            if (glm::length2(side) < 1e-8f) side = camRight;
+            return glm::normalize(side);
+        };
+
+        for (std::size_t i = 0; i + 1 < nodes.size(); ++i) {
+            const float t0 = std::clamp(nodes[i].age / maxLife, 0.0f, 1.0f);
+            const float t1 = std::clamp(nodes[i + 1].age / maxLife, 0.0f, 1.0f);
+            const float hw0 = tr->width * 0.5f * (1.0f - t0);
+            const float hw1 = tr->width * 0.5f * (1.0f - t1);
+            const Vec4 col0 = glm::mix(tr->startColor, tr->endColor, t0);
+            const Vec4 col1 = glm::mix(tr->startColor, tr->endColor, t1);
+            const Vec3 s0 = computeSide(i) * hw0;
+            const Vec3 s1 = computeSide(i + 1) * hw1;
+
+            const Vec3 a0 = nodes[i].position - s0;
+            const Vec3 b0 = nodes[i].position + s0;
+            const Vec3 a1 = nodes[i + 1].position - s1;
+            const Vec3 b1 = nodes[i + 1].position + s1;
+
+            batch.vertices.push_back({a0, {t0, 0.0f}, col0});
+            batch.vertices.push_back({b0, {t0, 1.0f}, col0});
+            batch.vertices.push_back({b1, {t1, 1.0f}, col1});
+
+            batch.vertices.push_back({a0, {t0, 0.0f}, col0});
+            batch.vertices.push_back({b1, {t1, 1.0f}, col1});
+            batch.vertices.push_back({a1, {t1, 0.0f}, col1});
+        }
+        outBatches.push_back(std::move(batch));
+    }
 }
 
 void ParticleSystem::Clear() {
     m_emitters.clear();
+    m_trails.clear();
 }
 
 std::size_t ParticleSystem::GetActiveParticleCount() const {
     std::size_t total = 0;
     for (const auto& kv : m_emitters) {
         total += kv.second.particles.size();
+    }
+    return total;
+}
+
+std::size_t ParticleSystem::GetActiveTrailNodeCount() const {
+    std::size_t total = 0;
+    for (const auto& kv : m_trails) {
+        total += kv.second.nodes.size();
     }
     return total;
 }

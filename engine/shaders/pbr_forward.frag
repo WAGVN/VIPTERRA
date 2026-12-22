@@ -1,21 +1,19 @@
 #version 450
 // =============================================================================
 // pbr_forward.frag
-// 用途：生产级 Cook-Torrance GGX PBR 片元着色器
+// 用途：生产级多着色模型片元着色器（PBR / 二次元 Toon / Unlit / 动态水体）
 // 特性：
-//   - 完整 glTF 2.0 金属-粗糙度工作流（5 张 PBR 贴图 + 法线切线空间）
-//   - Split-Sum IBL（Poly Haven HDRI 漫反射辐照度 + 镜面预滤波 + BRDF LUT）
-//   - 多光源支持（方向光 / 点光源 / 聚光灯，最多 16 盏）
-//   - 16-tap Poisson Disk PCF 软阴影贴图
-//   - SSAO 环境光遮蔽融合
+//   - 4 级级联阴影图集（2×2 Atlas + 16-tap Poisson PCF）
+//   - Cook-Torrance GGX PBR + Split-Sum IBL + SSAO
+//   - 二次元卡通分阶光影（Toon Ramp + 锐利高光 + 菲涅耳边缘光 Rim）
+//   - 动态法线水体反射与波纹闪烁
 // =============================================================================
 
 layout(location = 0) in vec3 inWorldPos;
 layout(location = 1) in vec3 inWorldNormal;
 layout(location = 2) in vec2 inUV;
 layout(location = 3) in vec4 inWorldTangent;
-layout(location = 4) in vec4 inLightSpacePos;
-layout(location = 5) in vec4 inVertexColor;
+layout(location = 4) in vec4 inVertexColor;
 
 layout(location = 0) out vec4 outColor;
 
@@ -30,13 +28,15 @@ layout(set = 0, binding = 0) uniform SceneUBO {
     mat4 viewProj;
     mat4 view;
     mat4 proj;
-    mat4 lightViewProj;
+    mat4 cascadeViewProj[4];
+    vec4 cascadeSplits;
     vec4 cameraPos;      // w = iblIntensity
     vec4 renderFlags;    // x = enableShadows, y = enableSSAO, z = lightCount, w = ssaoStrength
     vec4 shadowParams;   // x = shadowBias, y = normalBias, z = invShadowMapSize, w = envRotationRad
     vec4 screenParams;   // xy = invScreenSize, zw = screenSize
     vec4 fogParams1;     // rgb = fogColor, w = enableFog
-    vec4 fogParams2;     // x = fogDensity, y = fogStart, z = fogHeightFalloff
+    vec4 fogParams2;     // x = fogDensity, y = fogStart, z = fogHeightFalloff, w = csmBiasScale
+    vec4 timeParams;     // x = elapsedTime, y = skyLightMultiplier, z = windDirX, w = windDirZ
     LightGpu lights[16];
 } scene;
 
@@ -54,11 +54,16 @@ layout(set = 1, binding = 0) uniform ObjectUBO {
     mat4 model;
     mat4 normalMat;
     vec4 baseColorFactor;
-    vec4 materialParams;  // x = metallic, y = roughness, z = normalScale, w = occlusionStrength
-    vec4 emissiveAlpha;   // rgb = emissiveFactor, w = alphaCutoff
-    vec4 texFlags;        // x = hasBase, y = hasNormal, z = hasMR, w = hasAO
-    vec4 extraFlags;      // x = hasEmissive, y = alphaMode, z = receiveShadows, w = nearestFilter
-    vec4 uvTransform;     // xy = uvScale, zw = uvOffset
+    vec4 materialParams;   // x = metallic, y = roughness, z = normalScale, w = occlusionStrength
+    vec4 emissiveAlpha;    // rgb = emissiveFactor, w = alphaCutoff
+    vec4 texFlags;         // x = hasBase, y = hasNormal, z = hasMR, w = hasAO
+    vec4 extraFlags;       // x = hasEmissive, y = alphaMode, z = receiveShadows, w = nearestFilter
+    vec4 uvTransform;      // xy = uvScale, zw = uvOffset
+    vec4 styleParams;      // x = shadingModel, y = toonThreshold, z = toonSmoothness, w = windStrength
+    vec4 toonShadowParams; // rgb = toonShadowColor, w = windFrequency
+    vec4 rimParams;        // rgb = rimColor, w = rimPower
+    vec4 waterRimExtra;    // x = rimIntensity, y = waterWaveScale, z = waterWaveSpeed, w = outlineWidth
+    vec4 outlineColor;     // rgba = outlineColor
 } obj;
 
 vec4 SampleTex(texture2D tex, vec2 uv) {
@@ -76,7 +81,6 @@ layout(set = 1, binding = 5) uniform texture2D uEmissiveTex;
 
 const float kPi = 3.14159265359;
 
-// 16 点泊松圆盘偏移（用于柔和自然的 PCF 阴影边缘）
 const vec2 kPoissonDisk[16] = vec2[](
     vec2(-0.94201624, -0.39906216), vec2( 0.94558609, -0.76890725),
     vec2(-0.09418410, -0.92938870), vec2( 0.34495938,  0.29387760),
@@ -88,19 +92,16 @@ const vec2 kPoissonDisk[16] = vec2[](
     vec2( 0.19984126,  0.78641367), vec2( 0.14383161, -0.14100790)
 );
 
-// 绕 Y 轴旋转环境采样方向
 vec3 RotateY(vec3 v, float rad) {
     float c = cos(rad);
     float s = sin(rad);
     return vec3(c * v.x + s * v.z, v.y, -s * v.x + c * v.z);
 }
 
-// sRGB -> Linear 转换
 vec3 SrgbToLinear(vec3 c) {
     return pow(max(c, vec3(0.0)), vec3(2.2));
 }
 
-// GGX 法线分布函数（NDF）
 float DistributionGGX(vec3 N, vec3 H, float roughness) {
     float a = roughness * roughness;
     float a2 = a * a;
@@ -109,7 +110,6 @@ float DistributionGGX(vec3 N, vec3 H, float roughness) {
     return a2 / max(kPi * denom * denom, 1e-6);
 }
 
-// Smith-Schlick GGX 几何遮蔽函数
 float GeometrySchlickGGX(float NdotV, float roughness) {
     float r = roughness + 1.0;
     float k = (r * r) / 8.0;
@@ -121,7 +121,6 @@ float GeometrySmith(vec3 N, vec3 V, vec3 L, float roughness) {
          * GeometrySchlickGGX(max(dot(N, L), 0.0), roughness);
 }
 
-// Schlick 菲涅耳近似
 vec3 FresnelSchlick(float cosTheta, vec3 F0) {
     return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
@@ -130,33 +129,56 @@ vec3 FresnelSchlickRoughness(float cosTheta, vec3 F0, float roughness) {
     return F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
 
-// 计算 16-tap Poisson PCF 软阴影因子（1 = 完全照亮，0 = 完全阴影）
-float ComputeShadowFactor(vec4 lightSpacePos, vec3 N, vec3 L) {
+// 4 级级联阴影图集采样（2×2 Atlas + 象限边界防渗漏 PCF）
+float ComputeShadowFactor(vec3 worldPos, vec3 N, vec3 L) {
     if (scene.renderFlags.x < 0.5 || obj.extraFlags.z < 0.5) return 1.0;
 
+    float viewDepth = max(0.0, -(scene.view * vec4(worldPos, 1.0)).z);
+    int cascadeIdx = 0;
+    if (viewDepth > scene.cascadeSplits.x) cascadeIdx = 1;
+    if (viewDepth > scene.cascadeSplits.y) cascadeIdx = 2;
+    if (viewDepth > scene.cascadeSplits.z) cascadeIdx = 3;
+    if (viewDepth > scene.cascadeSplits.w) return 1.0;
+
+    vec4 lightSpacePos = scene.cascadeViewProj[cascadeIdx] * vec4(worldPos, 1.0);
     vec3 projCoords = lightSpacePos.xyz / max(lightSpacePos.w, 1e-5);
-    // lightProj 已通过 BuildVulkanOrtho 翻转 Y，projCoords.xy 已为 Vulkan NDC，直接映射至 [0,1]
-    vec2 shadowUV = projCoords.xy * 0.5 + 0.5;
+    vec2 localUV = projCoords.xy * 0.5 + 0.5;
     float currentDepth = projCoords.z;
 
-    if (shadowUV.x < 0.0 || shadowUV.x > 1.0 || shadowUV.y < 0.0 || shadowUV.y > 1.0 || currentDepth > 1.0 || currentDepth < 0.0) {
+    if (localUV.x < 0.0 || localUV.x > 1.0 || localUV.y < 0.0 || localUV.y > 1.0 || currentDepth > 1.0 || currentDepth < 0.0) {
         return 1.0;
     }
 
-    // 随入射角自适应增大偏移，抑制阴影痤疮（Shadow Acne）
-    float bias = max(scene.shadowParams.x * (1.0 - max(dot(N, L), 0.0)), scene.shadowParams.x * 0.45);
-    float spread = scene.shadowParams.z * 2.2;
+    vec2 qMin = vec2(float(cascadeIdx % 2) * 0.5, float(cascadeIdx / 2) * 0.5);
+    vec2 qMax = qMin + vec2(0.5);
+    vec2 shadowUV = qMin + localUV * 0.5;
+    float margin = scene.shadowParams.z * 2.5;
+
+    float csmBiasMul = (1.0 + float(cascadeIdx) * 0.45) * max(scene.fogParams2.w, 0.1);
+    float bias = max(scene.shadowParams.x * (1.0 - max(dot(N, L), 0.0)), scene.shadowParams.x * 0.45) * csmBiasMul;
+    float spread = scene.shadowParams.z * 2.0;
 
     float lit = 0.0;
     for (int i = 0; i < 16; ++i) {
-        float closestDepth = texture(sampler2D(uShadowMap, uShadowSampler), shadowUV + kPoissonDisk[i] * spread).r;
+        vec2 suv = clamp(shadowUV + kPoissonDisk[i] * spread, qMin + margin, qMax - margin);
+        float closestDepth = texture(sampler2D(uShadowMap, uShadowSampler), suv).r;
         lit += (currentDepth - bias <= closestDepth) ? 1.0 : 0.0;
     }
     return lit / 16.0;
 }
 
+vec3 ApplyDistanceFog(vec3 color) {
+    if (scene.fogParams1.w > 0.5) {
+        float viewDist = max(0.0, length(scene.cameraPos.xyz - inWorldPos) - scene.fogParams2.y);
+        float heightAtten = exp(-max(0.0, inWorldPos.y) * max(0.0, scene.fogParams2.z));
+        float fogFactor = clamp(1.0 - exp(-viewDist * scene.fogParams2.x * heightAtten), 0.0, 1.0);
+        return mix(color, scene.fogParams1.rgb, fogFactor);
+    }
+    return color;
+}
+
 void main() {
-    // 1. 采样 BaseColor（乘以顶点色，用于体素平滑 AO/光照染色与模型顶点色）与 Alpha 裁切
+    // 1. 采样 BaseColor 与 Alpha 裁切
     vec4 baseColor = obj.baseColorFactor * inVertexColor;
     if (obj.texFlags.x > 0.5) {
         vec4 texBase = SampleTex(uBaseColorTex, inUV);
@@ -168,7 +190,20 @@ void main() {
     }
     vec3 albedo = baseColor.rgb;
 
-    // 2. 采样金属度与粗糙度（glTF 规范：G=Roughness, B=Metallic）
+    vec3 emissive = obj.emissiveAlpha.rgb;
+    if (obj.extraFlags.x > 0.5) {
+        emissive *= SrgbToLinear(SampleTex(uEmissiveTex, inUV).rgb);
+    }
+
+    int shadingModel = int(obj.styleParams.x + 0.5);
+
+    // Unlit 无光照模型（元素特效 / 技能刀光 / 附魔）
+    if (shadingModel == 2) {
+        outColor = vec4(ApplyDistanceFog(albedo + emissive), baseColor.a);
+        return;
+    }
+
+    // 2. 金属度与粗糙度
     float metallic = obj.materialParams.x;
     float roughness = obj.materialParams.y;
     if (obj.texFlags.z > 0.5) {
@@ -179,7 +214,7 @@ void main() {
     roughness = clamp(roughness, 0.04, 1.0);
     metallic = clamp(metallic, 0.0, 1.0);
 
-    // 3. 法线计算（支持切线空间法线贴图与双面翻转）
+    // 3. 法线计算
     vec3 N = normalize(inWorldNormal);
     if (!gl_FrontFacing) N = -N;
     if (obj.texFlags.y > 0.5) {
@@ -193,11 +228,112 @@ void main() {
 
     vec3 V = normalize(scene.cameraPos.xyz - inWorldPos);
     float NdotV = max(dot(N, V), 1e-4);
+    float iblIntensity = scene.cameraPos.w * max(scene.timeParams.y, 0.05);
 
-    // 电介质基础反射率取 0.04，金属反射率等于 albedo
+    // 4. 动态水体着色模型（程序化双频波纹 + 菲涅耳天空反射 + 太阳闪烁）
+    if (shadingModel == 3) {
+        float t = scene.timeParams.x * obj.waterRimExtra.z;
+        float sc = max(obj.waterRimExtra.y, 0.1);
+        vec2 p = inWorldPos.xz * sc;
+        float wx = sin(p.x * 2.1 + t * 1.7) * 0.08 + cos(p.y * 3.3 - t * 1.3) * 0.06;
+        float wz = cos(p.y * 2.5 + t * 1.5) * 0.08 + sin(p.x * 2.9 + t * 1.9) * 0.06;
+        N = normalize(N + vec3(wx, 0.0, wz));
+        NdotV = max(dot(N, V), 1e-4);
+        vec3 R = RotateY(reflect(-V, N), scene.shadowParams.w);
+        vec3 envRefl = textureLod(samplerCube(uPrefilterMap, uClampSampler), R, 0.4).rgb * iblIntensity;
+        float fresnel = 0.02 + 0.98 * pow(clamp(1.0 - NdotV, 0.0, 1.0), 5.0);
+
+        vec3 sunSpec = vec3(0.0);
+        int lightCount = int(scene.renderFlags.z);
+        for (int i = 0; i < 16; ++i) {
+            if (i >= lightCount) break;
+            if (int(scene.lights[i].positionType.w) == 0) {
+                vec3 L = normalize(-scene.lights[i].directionRange.xyz);
+                vec3 H = normalize(V + L);
+                float spec = pow(max(dot(N, H), 0.0), 160.0);
+                sunSpec += scene.lights[i].colorIntensity.rgb * scene.lights[i].colorIntensity.w * spec * 1.8;
+            }
+        }
+        vec3 waterCol = mix(albedo * (0.45 + 0.55 * iblIntensity), envRefl, clamp(fresnel * 1.15, 0.08, 0.92)) + sunSpec + emissive;
+        outColor = vec4(ApplyDistanceFog(waterCol), max(baseColor.a, 0.65));
+        return;
+    }
+
+    // 环境光 AO 采样
+    float matAo = 1.0;
+    if (obj.texFlags.w > 0.5) {
+        float aoSample = SampleTex(uOcclusionTex, inUV).r;
+        matAo = mix(1.0, aoSample, obj.materialParams.w);
+    }
+    float ssao = 1.0;
+    if (scene.renderFlags.y > 0.5) {
+        vec2 screenUV = gl_FragCoord.xy * scene.screenParams.xy;
+        float rawAo = texture(sampler2D(uSsaoMap, uClampSampler), screenUV).r;
+        ssao = mix(1.0, rawAo, scene.renderFlags.w);
+    }
+    float totalAo = clamp(matAo * ssao, 0.0, 1.0);
+
+    // 5. 二次元卡通着色模型（Genshin Toon Ramp + 锐利高光 + 菲涅耳边缘光）
+    if (shadingModel == 1) {
+        float thresh = obj.styleParams.y;
+        float smoothW = max(obj.styleParams.z, 0.005);
+        vec3 toonShadowTint = SrgbToLinear(obj.toonShadowParams.rgb);
+
+        vec3 Lo = vec3(0.0);
+        int lightCount = int(scene.renderFlags.z);
+        for (int i = 0; i < 16; ++i) {
+            if (i >= lightCount) break;
+            LightGpu light = scene.lights[i];
+            int type = int(light.positionType.w);
+            vec3 L = vec3(0.0);
+            float attenuation = 1.0;
+            float shadow = 1.0;
+            if (type == 0) {
+                L = normalize(-light.directionRange.xyz);
+                if (light.spotParams.z > 0.5) {
+                    shadow = ComputeShadowFactor(inWorldPos, N, L);
+                }
+            } else {
+                vec3 toLight = light.positionType.xyz - inWorldPos;
+                float dist = length(toLight);
+                L = toLight / max(dist, 1e-4);
+                float range = max(light.directionRange.w, 0.1);
+                float falloff = clamp(1.0 - pow(dist / range, 4.0), 0.0, 1.0);
+                attenuation = (falloff * falloff) / max(dist * dist, 1.0);
+                if (type == 2) {
+                    float theta = dot(-L, normalize(light.directionRange.xyz));
+                    float eps = max(light.spotParams.x - light.spotParams.y, 1e-4);
+                    attenuation *= clamp((theta - light.spotParams.y) / eps, 0.0, 1.0);
+                }
+            }
+
+            float halfLambert = (dot(N, L) * 0.5 + 0.5) * shadow;
+            float ramp = smoothstep(thresh - smoothW, thresh + smoothW, halfLambert);
+            vec3 litTint = mix(toonShadowTint, vec3(1.0), ramp);
+            vec3 radiance = light.colorIntensity.rgb * light.colorIntensity.w * attenuation;
+
+            vec3 H = normalize(V + L);
+            float specPow = mix(96.0, 16.0, roughness);
+            float specTerm = pow(max(dot(N, H), 0.0), specPow) * shadow;
+            float specStep = smoothstep(0.45, 0.55, specTerm) * (1.0 - roughness * 0.7);
+
+            Lo += (albedo * litTint + vec3(specStep * 0.45)) * radiance * 0.28;
+        }
+
+        vec3 rotN = RotateY(N, scene.shadowParams.w);
+        vec3 irradiance = texture(samplerCube(uIrradianceMap, uClampSampler), rotN).rgb;
+        vec3 ambient = irradiance * albedo * 0.22 * iblIntensity * totalAo;
+
+        float rim = pow(clamp(1.0 - NdotV, 0.0, 1.0), max(obj.rimParams.w, 0.5)) * obj.waterRimExtra.x;
+        vec3 rimLight = SrgbToLinear(obj.rimParams.rgb) * rim;
+
+        vec3 finalColor = ApplyDistanceFog(ambient + Lo + rimLight + emissive);
+        outColor = vec4(finalColor, baseColor.a);
+        return;
+    }
+
+    // 6. 标准 Cook-Torrance GGX PBR 着色模型
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
-
-    // 4. 直接光照累计（Cook-Torrance BRDF）
     vec3 Lo = vec3(0.0);
     int lightCount = int(scene.renderFlags.z);
     for (int i = 0; i < 16; ++i) {
@@ -210,13 +346,11 @@ void main() {
         float shadow = 1.0;
 
         if (type == 0) {
-            // 方向光
             L = normalize(-light.directionRange.xyz);
             if (light.spotParams.z > 0.5) {
-                shadow = ComputeShadowFactor(inLightSpacePos, N, L);
+                shadow = ComputeShadowFactor(inWorldPos, N, L);
             }
         } else {
-            // 点光 / 聚光灯
             vec3 toLight = light.positionType.xyz - inWorldPos;
             float dist = length(toLight);
             L = toLight / max(dist, 1e-4);
@@ -247,21 +381,6 @@ void main() {
         Lo += (kD * albedo / kPi + specular) * radiance * NdotL * shadow;
     }
 
-    // 5. 环境光照明（Split-Sum IBL + 材质 AO + 屏幕空间 SSAO）
-    float matAo = 1.0;
-    if (obj.texFlags.w > 0.5) {
-        float aoSample = SampleTex(uOcclusionTex, inUV).r;
-        matAo = mix(1.0, aoSample, obj.materialParams.w);
-    }
-
-    float ssao = 1.0;
-    if (scene.renderFlags.y > 0.5) {
-        vec2 screenUV = gl_FragCoord.xy * scene.screenParams.xy;
-        float rawAo = texture(sampler2D(uSsaoMap, uClampSampler), screenUV).r;
-        ssao = mix(1.0, rawAo, scene.renderFlags.w);
-    }
-    float totalAo = clamp(matAo * ssao, 0.0, 1.0);
-
     vec3 rotN = RotateY(N, scene.shadowParams.w);
     vec3 R = reflect(-V, N);
     vec3 rotR = RotateY(R, scene.shadowParams.w);
@@ -278,21 +397,7 @@ void main() {
     vec2 brdf = texture(sampler2D(uBrdfLut, uClampSampler), vec2(NdotV, roughness)).rg;
     vec3 specularIbl = prefiltered * (F_ibl * brdf.x + brdf.y);
 
-    float iblIntensity = scene.cameraPos.w;
     vec3 ambient = (kD_ibl * diffuseIbl + specularIbl * mix(1.0, totalAo, 0.35)) * iblIntensity * totalAo;
-
-    // 6. 自发光
-    vec3 emissive = obj.emissiveAlpha.rgb;
-    if (obj.extraFlags.x > 0.5) {
-        emissive *= SrgbToLinear(SampleTex(uEmissiveTex, inUV).rgb);
-    }
-
-    vec3 finalColor = ambient + Lo + emissive;
-    if (scene.fogParams1.w > 0.5) {
-        float viewDist = max(0.0, length(scene.cameraPos.xyz - inWorldPos) - scene.fogParams2.y);
-        float heightAtten = exp(-max(0.0, inWorldPos.y) * max(0.0, scene.fogParams2.z));
-        float fogFactor = clamp(1.0 - exp(-viewDist * scene.fogParams2.x * heightAtten), 0.0, 1.0);
-        finalColor = mix(finalColor, scene.fogParams1.rgb, fogFactor);
-    }
+    vec3 finalColor = ApplyDistanceFog(ambient + Lo + emissive);
     outColor = vec4(finalColor, baseColor.a);
 }

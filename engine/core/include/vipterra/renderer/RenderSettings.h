@@ -1,7 +1,7 @@
 #pragma once
 /**
  * @file RenderSettings.h
- * @brief 渲染管线全局参数与逐帧统计数据
+ * @brief 渲染管线全局参数与逐帧统计数据（含 4 级级联阴影、程序化大气天空、后处理调色与风场）
  */
 
 #include "vipterra/core/Types.h"
@@ -16,11 +16,19 @@ enum class TonemapMode : std::uint8_t {
     Neutral  = 2
 };
 
+/// 天空盒渲染模式（HDRI 立方体贴图 / 程序化昼夜大气天空）
+enum class SkyMode : std::uint8_t {
+    HdriCubemap          = 0,
+    ProceduralAtmosphere = 1
+};
+
 struct RenderSettings {
     bool enableShadows = true;
     std::uint32_t shadowMapResolution = 2048;
     float shadowOrthoSize = 22.0f;
     float shadowBias = 0.002f;
+    Vec4 csmSplitDistances{16.0f, 50.0f, 130.0f, 280.0f};
+    float csmBiasScale = 1.0f;
 
     bool enableSSAO = true;
     float ssaoRadius = 0.65f;
@@ -32,9 +40,25 @@ struct RenderSettings {
     float iblIntensity = 1.0f;
     bool drawSkybox = true;
 
+    // 程序化大气昼夜天空与动态风场
+    SkyMode skyMode = SkyMode::HdriCubemap;
+    float skyTimeOfDay = 0.25f; // [0..1] 0=黎明, 0.25=正午, 0.5=黄昏, 0.75=午夜
+    Vec3 sunDirection{0.45f, 0.82f, 0.35f}; // 指向太阳的单位方向
+    Vec3 skyZenithColor{0.18f, 0.44f, 0.88f};
+    Vec3 skyHorizonColor{0.68f, 0.82f, 0.96f};
+    Vec3 skyGroundColor{0.22f, 0.25f, 0.28f};
+    Vec3 sunColor{1.0f, 0.95f, 0.84f};
+    float cloudCoverage = 0.45f;
+    float cloudSpeed = 0.02f;
+    float starIntensity = 0.8f;
+    float skyLightMultiplier = 1.0f; // 全局动态天光倍率（供昼夜循环与体素世界联动）
+    Vec2 windDirection{1.0f, 0.3f};
+
     TonemapMode tonemapMode = TonemapMode::ACES;
     float exposure = 0.95f;
     float gamma = 2.2f;
+    float saturation = 1.0f;
+    float contrast = 1.0f;
 
     // 大气距离/高度雾效
     bool enableFog = false;

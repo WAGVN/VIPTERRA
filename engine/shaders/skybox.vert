@@ -10,7 +10,12 @@ layout(location = 0) out vec3 outDir;
 layout(set = 0, binding = 0) uniform SkyboxUBO {
     mat4 viewNoTranslation;
     mat4 proj;
-    vec4 params; // x = exposure, y = envRotationRad
+    vec4 params;
+    vec4 sunDir;
+    vec4 zenithColor;
+    vec4 horizonColor;
+    vec4 groundColor;
+    vec4 sunColor;
 } ubo;
 
 void main() {

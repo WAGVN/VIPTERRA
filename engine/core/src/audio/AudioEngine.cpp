@@ -31,6 +31,17 @@ struct AudioEngine::Impl {
     static constexpr std::size_t kOneShotPoolSize = 16;
     ActiveSound oneShotPool[kOneShotPoolSize];
     std::size_t nextOneShotSlot = 0;
+
+    // BGM 双轨交叉淡入淡出状态
+    struct MusicSlot {
+        ActiveSound sound;
+        float currentGain = 0.0f;
+        float targetGain = 0.0f;
+        float fadeRate = 0.0f;
+        bool active = false;
+    };
+    MusicSlot musicTracks[2];
+    int activeMusicSlot = 0;
 };
 
 AudioEngine::AudioEngine() : m_impl(std::make_unique<Impl>()) {}
@@ -53,15 +64,15 @@ bool AudioEngine::Initialize(bool preferNullDevice) {
 
     if (preferNullDevice) {
         if (!initWithNull()) {
-            VIPTERRA_LOG_ERROR("Audio", "初始化 miniaudio null 后端失败");
+            VIPTERRA_LOG_ERROR("Audio", "Failed to initialize miniaudio null backend");
             return false;
         }
     } else {
         ma_engine_config cfg = ma_engine_config_init();
         if (ma_engine_init(&cfg, &m_impl->engine) != MA_SUCCESS) {
-            VIPTERRA_LOG_WARN("Audio", "未找到可用声卡或默认音频设备初始化失败，自动降级为 null 后端");
+            VIPTERRA_LOG_WARN("Audio", "No audio device found or default device init failed, falling back to null backend");
             if (!initWithNull()) {
-                VIPTERRA_LOG_ERROR("Audio", "miniaudio 初始化完全失败");
+                VIPTERRA_LOG_ERROR("Audio", "miniaudio initialization failed completely");
                 return false;
             }
         } else {
@@ -71,8 +82,8 @@ bool AudioEngine::Initialize(bool preferNullDevice) {
 
     ma_engine_set_volume(&m_impl->engine, m_busVolumes[0]);
     m_initialized = true;
-    VIPTERRA_LOG_INFO("Audio", "miniaudio 3D 音频系统初始化成功 | 后端: ",
-                      m_usingNullBackend ? "Null (无头/静音)" : "Native Audio Device");
+    VIPTERRA_LOG_INFO("Audio", "miniaudio 3D audio system initialized | Backend: ",
+                      m_usingNullBackend ? "Null (headless/silent)" : "Native Audio Device");
     return true;
 }
 
@@ -131,7 +142,7 @@ void AudioEngine::Update(World& world) {
                     entry->initialized = true;
                     if (src->playOnStart) src->requestPlay = true;
                 } else {
-                    VIPTERRA_LOG_WARN("Audio", "加载音频失败: ", resolvedClip);
+                    VIPTERRA_LOG_WARN("Audio", "Failed to load audio clip: ", resolvedClip);
                     entry->initialized = false;
                 }
             }
@@ -322,8 +333,146 @@ void AudioEngine::StopAll() {
             slot.initialized = false;
         }
     }
+    for (auto& mt : m_impl->musicTracks) {
+        if (mt.sound.initialized) {
+            ma_sound_uninit(&mt.sound.sound);
+            mt.sound.initialized = false;
+        }
+        mt.active = false;
+        mt.currentGain = 0.0f;
+        mt.targetGain = 0.0f;
+    }
+    m_currentMusicPath.clear();
     m_impl->rawClipPathCache.clear();
     m_impl->entitySounds.clear();
+}
+
+bool AudioEngine::PlayMusic(const std::string& clipPath, float volume, float fadeInSec, bool loop) {
+    if (!m_initialized || clipPath.empty()) return false;
+    const std::string resolved = FileSystem::ResolveAssetPath(clipPath);
+    if (!FileSystem::Exists(resolved)) return false;
+
+    for (auto& mt : m_impl->musicTracks) {
+        if (mt.sound.initialized) {
+            ma_sound_uninit(&mt.sound.sound);
+            mt.sound.initialized = false;
+        }
+        mt.active = false;
+    }
+
+    auto& slot = m_impl->musicTracks[0];
+    m_impl->activeMusicSlot = 0;
+    if (ma_sound_init_from_file(&m_impl->engine, resolved.c_str(),
+                                MA_SOUND_FLAG_DECODE | MA_SOUND_FLAG_NO_SPATIALIZATION,
+                                nullptr, nullptr, &slot.sound.sound) != MA_SUCCESS) {
+        return false;
+    }
+    slot.sound.initialized = true;
+    slot.sound.clipPath = resolved;
+    slot.active = true;
+    slot.targetGain = std::max(0.0f, volume);
+    if (fadeInSec > 0.01f) {
+        slot.currentGain = 0.0f;
+        slot.fadeRate = slot.targetGain / fadeInSec;
+    } else {
+        slot.currentGain = slot.targetGain;
+        slot.fadeRate = 0.0f;
+    }
+    ma_sound_set_looping(&slot.sound.sound, loop ? MA_TRUE : MA_FALSE);
+    ma_sound_set_volume(&slot.sound.sound, slot.currentGain * GetBusVolume(AudioBus::Music));
+    if (ma_sound_start(&slot.sound.sound) != MA_SUCCESS) return false;
+    m_currentMusicPath = clipPath;
+    return true;
+}
+
+bool AudioEngine::CrossFadeMusic(const std::string& nextClipPath, float fadeSec, float volume, bool loop) {
+    if (!m_initialized || nextClipPath.empty()) return false;
+    const std::string resolved = FileSystem::ResolveAssetPath(nextClipPath);
+    if (!FileSystem::Exists(resolved)) return false;
+
+    const int oldIdx = m_impl->activeMusicSlot;
+    const int newIdx = 1 - oldIdx;
+    auto& oldSlot = m_impl->musicTracks[oldIdx];
+    auto& newSlot = m_impl->musicTracks[newIdx];
+
+    if (oldSlot.active && oldSlot.sound.initialized) {
+        oldSlot.targetGain = 0.0f;
+        oldSlot.fadeRate = (fadeSec > 0.01f) ? (std::max(0.1f, oldSlot.currentGain) / fadeSec) : 100.0f;
+    }
+
+    if (newSlot.sound.initialized) {
+        ma_sound_uninit(&newSlot.sound.sound);
+        newSlot.sound.initialized = false;
+    }
+    if (ma_sound_init_from_file(&m_impl->engine, resolved.c_str(),
+                                MA_SOUND_FLAG_DECODE | MA_SOUND_FLAG_NO_SPATIALIZATION,
+                                nullptr, nullptr, &newSlot.sound.sound) != MA_SUCCESS) {
+        return false;
+    }
+    newSlot.sound.initialized = true;
+    newSlot.sound.clipPath = resolved;
+    newSlot.active = true;
+    newSlot.targetGain = std::max(0.0f, volume);
+    if (fadeSec > 0.01f) {
+        newSlot.currentGain = 0.0f;
+        newSlot.fadeRate = newSlot.targetGain / fadeSec;
+    } else {
+        newSlot.currentGain = newSlot.targetGain;
+        newSlot.fadeRate = 0.0f;
+    }
+    ma_sound_set_looping(&newSlot.sound.sound, loop ? MA_TRUE : MA_FALSE);
+    ma_sound_set_volume(&newSlot.sound.sound, newSlot.currentGain * GetBusVolume(AudioBus::Music));
+    if (ma_sound_start(&newSlot.sound.sound) != MA_SUCCESS) return false;
+
+    m_impl->activeMusicSlot = newIdx;
+    m_currentMusicPath = nextClipPath;
+    return true;
+}
+
+void AudioEngine::StopMusic(float fadeOutSec) {
+    if (!m_initialized) return;
+    for (auto& mt : m_impl->musicTracks) {
+        if (mt.active && mt.sound.initialized) {
+            if (fadeOutSec <= 0.01f) {
+                ma_sound_stop(&mt.sound.sound);
+                ma_sound_uninit(&mt.sound.sound);
+                mt.sound.initialized = false;
+                mt.active = false;
+                mt.currentGain = 0.0f;
+            } else {
+                mt.targetGain = 0.0f;
+                mt.fadeRate = std::max(0.1f, mt.currentGain) / fadeOutSec;
+            }
+        }
+    }
+    m_currentMusicPath.clear();
+}
+
+void AudioEngine::UpdateMusicFade(float deltaTime) {
+    if (!m_initialized || deltaTime <= 0.0f) return;
+    const float busGain = GetBusVolume(AudioBus::Music);
+    for (auto& mt : m_impl->musicTracks) {
+        if (!mt.active || !mt.sound.initialized) continue;
+        if (mt.currentGain < mt.targetGain) {
+            mt.currentGain = std::min(mt.targetGain, mt.currentGain + mt.fadeRate * deltaTime);
+        } else if (mt.currentGain > mt.targetGain) {
+            mt.currentGain = std::max(mt.targetGain, mt.currentGain - mt.fadeRate * deltaTime);
+            if (mt.currentGain <= 0.001f && mt.targetGain <= 0.001f) {
+                ma_sound_stop(&mt.sound.sound);
+                ma_sound_uninit(&mt.sound.sound);
+                mt.sound.initialized = false;
+                mt.active = false;
+                continue;
+            }
+        }
+        ma_sound_set_volume(&mt.sound.sound, mt.currentGain * busGain);
+    }
+}
+
+bool AudioEngine::IsMusicPlaying() const noexcept {
+    if (!m_initialized) return false;
+    const auto& mt = m_impl->musicTracks[m_impl->activeMusicSlot];
+    return mt.active && mt.sound.initialized && (ma_sound_is_playing(&mt.sound.sound) == MA_TRUE);
 }
 
 void AudioEngine::Shutdown() {

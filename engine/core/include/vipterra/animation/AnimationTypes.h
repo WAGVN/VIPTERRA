@@ -64,10 +64,16 @@ struct AnimChannel {
     std::vector<float> values;
 };
 
+struct AnimNotifyEvent {
+    std::string name;
+    float timeSec = 0.0f;
+};
+
 struct AnimationClip {
     std::string name = "Clip";
     float duration = 0.0f;
     std::vector<AnimChannel> channels;
+    std::vector<AnimNotifyEvent> events;
 };
 
 } // namespace vipterra

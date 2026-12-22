@@ -101,7 +101,7 @@ bool IblBaker::CreatePipelines() {
     auto brdfFrag = ShaderCompiler::CreateShaderFromFile(m_device, "engine://shaders/brdf_lut.frag", ShaderStage::Fragment);
 
     if (!cubeVert || !equirectFrag || !irradianceFrag || !prefilterFrag || !fsVert || !brdfFrag) {
-        VIPTERRA_LOG_ERROR("IblBaker", "IBL 着色器编译失败");
+        VIPTERRA_LOG_ERROR("IblBaker", "IBL shader compilation failed");
         return false;
     }
 
@@ -310,7 +310,7 @@ bool IblBaker::BakeFromHdri(const ImageDataRGBA32F& hdriImage, const std::string
     outResources.sourceHdriPath = sourcePath;
     outResources.valid = (outResources.envCubemap && outResources.irradianceMap && outResources.prefilterMap && outResources.brdfLut);
 
-    VIPTERRA_LOG_INFO("IblBaker", "IBL 预计算完成: ", sourcePath,
+    VIPTERRA_LOG_INFO("IblBaker", "IBL precompute finished: ", sourcePath,
                       " (Env=512², Irradiance=32², Prefilter=128²x5, BRDF_LUT=256²)");
     return outResources.valid;
 }

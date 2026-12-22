@@ -359,7 +359,7 @@ std::vector<std::uint8_t> EncodeRgbaPng(int w, int h, const std::vector<std::uin
 bool GltfLoader::LoadFromFile(const std::string& path, GltfAsset& outAsset, std::string* outError) {
     const std::string resolved = FileSystem::ResolveAssetPath(path);
     if (!FileSystem::Exists(resolved)) {
-        const std::string msg = "glTF 文件不存在: " + resolved;
+        const std::string msg = "glTF file not found: " + resolved;
         if (outError) *outError = msg;
         VIPTERRA_LOG_ERROR("GltfLoader", msg);
         return false;
@@ -377,11 +377,11 @@ bool GltfLoader::LoadFromFile(const std::string& path, GltfAsset& outAsset, std:
         : loader.LoadASCIIFromFile(&model, &err, &warn, resolved);
 
     if (!warn.empty()) {
-        VIPTERRA_LOG_WARN("GltfLoader", "加载警告 (", resolved, "): ", warn);
+        VIPTERRA_LOG_WARN("GltfLoader", "Load warning (", resolved, "): ", warn);
     }
     if (!ok) {
         if (outError) *outError = err;
-        VIPTERRA_LOG_ERROR("GltfLoader", "解析 glTF 失败 (", resolved, "): ", err);
+        VIPTERRA_LOG_ERROR("GltfLoader", "Failed to parse glTF (", resolved, "): ", err);
         return false;
     }
 
@@ -565,7 +565,7 @@ bool GltfLoader::LoadFromFile(const std::string& path, GltfAsset& outAsset, std:
         outAsset.animations.push_back(std::move(clip));
     }
 
-    VIPTERRA_LOG_INFO("GltfLoader", "成功加载 glTF: ", outAsset.sourcePath,
+    VIPTERRA_LOG_INFO("GltfLoader", "Loaded glTF: ", outAsset.sourcePath,
                       " (Primitives=", outAsset.primitives.size(),
                       ", Nodes=", outAsset.nodes.size(),
                       ", Skins=", outAsset.skeletons.size(),

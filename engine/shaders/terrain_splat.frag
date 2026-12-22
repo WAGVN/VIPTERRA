@@ -1,13 +1,12 @@
 #version 450
 // =============================================================================
 // terrain_splat.frag
-// 用途：4 层 RGBA 权重 Splatmap PBR 地形片元着色器（GGX + Split-Sum IBL + PCF 阴影 + SSAO）
+// 用途：4 层 RGBA 权重 Splatmap PBR 地形片元着色器（4 级 CSM + Split-Sum IBL + SSAO）
 // =============================================================================
 
 layout(location = 0) in vec3 inWorldPos;
 layout(location = 1) in vec3 inWorldNormal;
 layout(location = 2) in vec2 inUV;
-layout(location = 3) in vec4 inLightSpacePos;
 
 layout(location = 0) out vec4 outColor;
 
@@ -22,13 +21,15 @@ layout(set = 0, binding = 0) uniform SceneUBO {
     mat4 viewProj;
     mat4 view;
     mat4 proj;
-    mat4 lightViewProj;
+    mat4 cascadeViewProj[4];
+    vec4 cascadeSplits;
     vec4 cameraPos;      // w = iblIntensity
     vec4 renderFlags;    // x = enableShadows, y = enableSSAO, z = lightCount, w = ssaoStrength
     vec4 shadowParams;   // x = shadowBias, y = normalBias, z = invShadowMapSize, w = envRotationRad
     vec4 screenParams;   // xy = invScreenSize, zw = screenSize
     vec4 fogParams1;     // rgb = fogColor, w = enableFog
-    vec4 fogParams2;     // x = fogDensity, y = fogStart, z = fogHeightFalloff
+    vec4 fogParams2;     // x = fogDensity, y = fogStart, z = fogHeightFalloff, w = csmBiasScale
+    vec4 timeParams;     // x = elapsedTime, y = skyLightMultiplier, z = windDirX, w = windDirZ
     LightGpu lights[16];
 } scene;
 
@@ -97,26 +98,43 @@ vec3 FresnelSchlickRoughness(float cosTheta, vec3 F0, float roughness) {
     return F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
 
-float ComputeShadowFactor(vec4 lightSpacePos, vec3 N, vec3 L) {
+float ComputeShadowFactor(vec3 worldPos, vec3 N, vec3 L) {
     if (scene.renderFlags.x < 0.5 || terrain.flags.y < 0.5) return 1.0;
+
+    float viewDepth = max(0.0, -(scene.view * vec4(worldPos, 1.0)).z);
+    int cascadeIdx = 0;
+    if (viewDepth > scene.cascadeSplits.x) cascadeIdx = 1;
+    if (viewDepth > scene.cascadeSplits.y) cascadeIdx = 2;
+    if (viewDepth > scene.cascadeSplits.z) cascadeIdx = 3;
+    if (viewDepth > scene.cascadeSplits.w) return 1.0;
+
+    vec4 lightSpacePos = scene.cascadeViewProj[cascadeIdx] * vec4(worldPos, 1.0);
     vec3 projCoords = lightSpacePos.xyz / max(lightSpacePos.w, 1e-5);
-    vec2 shadowUV = projCoords.xy * 0.5 + 0.5;
+    vec2 localUV = projCoords.xy * 0.5 + 0.5;
     float currentDepth = projCoords.z;
-    if (shadowUV.x < 0.0 || shadowUV.x > 1.0 || shadowUV.y < 0.0 || shadowUV.y > 1.0 || currentDepth > 1.0 || currentDepth < 0.0) {
+    if (localUV.x < 0.0 || localUV.x > 1.0 || localUV.y < 0.0 || localUV.y > 1.0 || currentDepth > 1.0 || currentDepth < 0.0) {
         return 1.0;
     }
-    float bias = max(scene.shadowParams.x * (1.0 - max(dot(N, L), 0.0)), scene.shadowParams.x * 0.45);
-    float spread = scene.shadowParams.z * 2.2;
+
+    vec2 qMin = vec2(float(cascadeIdx % 2) * 0.5, float(cascadeIdx / 2) * 0.5);
+    vec2 qMax = qMin + vec2(0.5);
+    vec2 shadowUV = qMin + localUV * 0.5;
+    float margin = scene.shadowParams.z * 2.5;
+
+    float csmBiasMul = (1.0 + float(cascadeIdx) * 0.45) * max(scene.fogParams2.w, 0.1);
+    float bias = max(scene.shadowParams.x * (1.0 - max(dot(N, L), 0.0)), scene.shadowParams.x * 0.45) * csmBiasMul;
+    float spread = scene.shadowParams.z * 2.0;
+
     float lit = 0.0;
     for (int i = 0; i < 16; ++i) {
-        float closestDepth = texture(sampler2D(uShadowMap, uShadowSampler), shadowUV + kPoissonDisk[i] * spread).r;
+        vec2 suv = clamp(shadowUV + kPoissonDisk[i] * spread, qMin + margin, qMax - margin);
+        float closestDepth = texture(sampler2D(uShadowMap, uShadowSampler), suv).r;
         lit += (currentDepth - bias <= closestDepth) ? 1.0 : 0.0;
     }
     return lit / 16.0;
 }
 
 void main() {
-    // 1. 采样 4 层 Splatmap 权重（RGBA 对应层 0..3；无贴图时按坡度自动混草/岩）
     vec4 w = vec4(1.0, 0.0, 0.0, 0.0);
     if (terrain.flags.x > 0.5) {
         w = texture(sampler2D(uSplatMap, uClampSampler), inUV);
@@ -152,7 +170,7 @@ void main() {
         float shadow = 1.0;
         if (type == 0) {
             L = normalize(-light.directionRange.xyz);
-            if (light.spotParams.z > 0.5) shadow = ComputeShadowFactor(inLightSpacePos, N, L);
+            if (light.spotParams.z > 0.5) shadow = ComputeShadowFactor(inWorldPos, N, L);
         } else {
             vec3 toLight = light.positionType.xyz - inWorldPos;
             float dist = length(toLight);
@@ -191,7 +209,8 @@ void main() {
     vec2 brdf = texture(sampler2D(uBrdfLut, uClampSampler), vec2(NdotV, roughness)).rg;
     vec3 specularIbl = prefiltered * (F_ibl * brdf.x + brdf.y);
 
-    vec3 ambient = ((vec3(1.0) - F_ibl) * diffuseIbl + specularIbl * mix(1.0, ssao, 0.35)) * scene.cameraPos.w * ssao;
+    float iblIntensity = scene.cameraPos.w * max(scene.timeParams.y, 0.05);
+    vec3 ambient = ((vec3(1.0) - F_ibl) * diffuseIbl + specularIbl * mix(1.0, ssao, 0.35)) * iblIntensity * ssao;
     vec3 finalColor = ambient + Lo;
     if (scene.fogParams1.w > 0.5) {
         float viewDist = max(0.0, length(scene.cameraPos.xyz - inWorldPos) - scene.fogParams2.y);

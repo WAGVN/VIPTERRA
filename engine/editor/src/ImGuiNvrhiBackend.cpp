@@ -50,7 +50,7 @@ bool ImGuiNvrhiBackend::Initialize(nvrhi::IDevice* device, nvrhi::Format renderT
     io.BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
 
     m_initialized = true;
-    VIPTERRA_LOG_INFO("ImGuiNvrhi", "自研 NVRHI Dear ImGui 渲染后端初始化完成");
+    VIPTERRA_LOG_INFO("ImGuiNvrhi", "Custom NVRHI Dear ImGui render backend initialized");
     return true;
 }
 
@@ -58,7 +58,7 @@ bool ImGuiNvrhiBackend::CreatePipeline(nvrhi::Format format) {
     m_vs = ShaderCompiler::CreateShaderFromFile(m_device, "engine://shaders/imgui.vert", ShaderStage::Vertex);
     m_ps = ShaderCompiler::CreateShaderFromFile(m_device, "engine://shaders/imgui.frag", ShaderStage::Fragment);
     if (!m_vs || !m_ps) {
-        VIPTERRA_LOG_ERROR("ImGuiNvrhi", "ImGui 着色器编译失败");
+        VIPTERRA_LOG_ERROR("ImGuiNvrhi", "ImGui shader compilation failed");
         return false;
     }
 

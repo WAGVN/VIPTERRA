@@ -52,13 +52,13 @@ ExportReport GameExporter::Export(const ExportOptions& options) {
         : FileSystem::ResolveAssetPath(options.runtimeBinaryOverride);
 
     if (runtimeSrc.empty() || !FileSystem::Exists(runtimeSrc)) {
-        report.message = "未找到纯发布态运行时可执行文件 vipterra_runtime，请先构建目标 vipterra_runtime";
+        report.message = "Shipping runtime executable vipterra_runtime not found. Build target vipterra_runtime first.";
         VIPTERRA_LOG_ERROR("GameExporter", report.message);
         return report;
     }
 
     if (!FileSystem::EnsureDirectory(options.outputDir)) {
-        report.message = "无法创建导出目录: " + options.outputDir;
+        report.message = "Unable to create export directory: " + options.outputDir;
         return report;
     }
 
@@ -69,7 +69,7 @@ ExportReport GameExporter::Export(const ExportOptions& options) {
 #endif
     const std::string dstExe = FileSystem::NormalizePath((fs::u8path(options.outputDir) / dstExeName).u8string());
     if (!FileSystem::CopyFileOverwrite(runtimeSrc, dstExe)) {
-        report.message = "复制发布态运行时失败: " + runtimeSrc + " -> " + dstExe;
+        report.message = "Failed to copy shipping runtime: " + runtimeSrc + " -> " + dstExe;
         return report;
     }
     report.exportedExecutablePath = dstExe;
@@ -126,7 +126,7 @@ ExportReport GameExporter::Export(const ExportOptions& options) {
     proj.entryScene = FileSystem::NormalizePath(options.entryScene);
     const std::string projPath = FileSystem::NormalizePath((fs::u8path(options.outputDir) / "game.vipproj").u8string());
     if (!ProjectConfig::SaveToFile(projPath, proj).ok) {
-        report.message = "写入导出项目清单失败: " + projPath;
+        report.message = "Failed to write exported project manifest: " + projPath;
         return report;
     }
     report.projectManifestPath = projPath;
@@ -156,7 +156,7 @@ ExportReport GameExporter::Export(const ExportOptions& options) {
         const int exitCode = std::system(cmd.c_str());
         report.smokeTestPassed = (exitCode == 0);
         if (!report.smokeTestPassed) {
-            report.message = "导出完成但独立运行冒烟测试失败，退出码=" + std::to_string(exitCode);
+            report.message = "Export succeeded but the standalone smoke test failed, exit code=" + std::to_string(exitCode);
             return report;
         }
     } else {
@@ -164,7 +164,7 @@ ExportReport GameExporter::Export(const ExportOptions& options) {
     }
 
     report.ok = true;
-    report.message = "成功导出纯发布游戏至: " + options.outputDir + " (资源文件数=" + std::to_string(report.copiedAssetFiles) + ")";
+    report.message = "Shipping game exported to: " + options.outputDir + " (asset files=" + std::to_string(report.copiedAssetFiles) + ")";
     VIPTERRA_LOG_INFO("GameExporter", report.message);
     return report;
 }

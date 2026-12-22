@@ -33,7 +33,7 @@ bool EngineApp::Initialize(const EngineConfig& config) {
     winCfg.headless = config.headless;
     winCfg.vsync = config.project.vsync;
     if (!m_window.Initialize(winCfg)) {
-        VIPTERRA_LOG_ERROR("EngineApp", "窗口初始化失败");
+        VIPTERRA_LOG_ERROR("EngineApp", "Window initialization failed");
         return false;
     }
 
@@ -44,7 +44,7 @@ bool EngineApp::Initialize(const EngineConfig& config) {
     vkCfg.vsync = config.project.vsync;
     vkCfg.appName = config.project.name;
     if (!m_vulkan.Initialize(&m_window, vkCfg)) {
-        VIPTERRA_LOG_ERROR("EngineApp", "Vulkan RHI 初始化失败");
+        VIPTERRA_LOG_ERROR("EngineApp", "Vulkan RHI initialization failed");
         Shutdown();
         return false;
     }
@@ -53,7 +53,7 @@ bool EngineApp::Initialize(const EngineConfig& config) {
     const std::uint32_t rw = static_cast<std::uint32_t>(std::max(1, m_window.GetWidth()));
     const std::uint32_t rh = static_cast<std::uint32_t>(std::max(1, m_window.GetHeight()));
     if (!m_renderer.Initialize(&m_vulkan, &m_assets, rw, rh)) {
-        VIPTERRA_LOG_ERROR("EngineApp", "SceneRenderer 初始化失败");
+        VIPTERRA_LOG_ERROR("EngineApp", "SceneRenderer initialization failed");
         Shutdown();
         return false;
     }
@@ -61,14 +61,14 @@ bool EngineApp::Initialize(const EngineConfig& config) {
 
     // 4. 3D 物理引擎
     if (!m_physics.Initialize(&m_eventBus, &m_assets)) {
-        VIPTERRA_LOG_ERROR("EngineApp", "PhysicsWorld 初始化失败");
+        VIPTERRA_LOG_ERROR("EngineApp", "PhysicsWorld initialization failed");
         Shutdown();
         return false;
     }
 
     // 5. 3D 音频系统
     if (!m_audio.Initialize(config.enableAudioNullFallback)) {
-        VIPTERRA_LOG_WARN("EngineApp", "AudioEngine 初始化失败，继续无音频运行");
+        VIPTERRA_LOG_WARN("EngineApp", "AudioEngine initialization failed, continuing without audio");
     }
 
     // 6. Lua 脚本系统
@@ -88,8 +88,15 @@ bool EngineApp::Initialize(const EngineConfig& config) {
     sctx.ui = &m_uiCanvas;
     sctx.net = &m_network;
     sctx.eventBus = &m_eventBus;
+    sctx.navigation = &m_navigation;
+    sctx.ai = &m_ai;
+    sctx.streamer = &m_streamer;
+    sctx.combat = &m_combat;
+    sctx.inventory = &m_inventory;
+    sctx.camera = &m_camera;
+    sctx.quests = &m_quests;
     if (!m_scripts.Initialize(sctx)) {
-        VIPTERRA_LOG_ERROR("EngineApp", "ScriptEngine 初始化失败");
+        VIPTERRA_LOG_ERROR("EngineApp", "ScriptEngine initialization failed");
         Shutdown();
         return false;
     }
@@ -107,22 +114,22 @@ bool EngineApp::Initialize(const EngineConfig& config) {
         const Result lr = SceneSerializer::LoadScene(m_world, sceneToLoad);
         if (lr.ok) {
             m_activeScenePath = FileSystem::NormalizePath(sceneToLoad);
-            VIPTERRA_LOG_INFO("EngineApp", "已加载初始场景: ", m_activeScenePath);
+            VIPTERRA_LOG_INFO("EngineApp", "Loaded initial scene: ", m_activeScenePath);
         } else {
-            VIPTERRA_LOG_WARN("EngineApp", "加载初始场景失败: ", lr.message);
+            VIPTERRA_LOG_WARN("EngineApp", "Failed to load initial scene: ", lr.message);
         }
     }
 
     // 8. 挂载可选编辑器覆盖层
     if (m_overlay && !m_overlay->OnAttach(*this)) {
-        VIPTERRA_LOG_ERROR("EngineApp", "编辑器覆盖层挂载失败");
+        VIPTERRA_LOG_ERROR("EngineApp", "Editor overlay attachment failed");
         Shutdown();
         return false;
     }
 
     m_clock.Reset();
     m_initialized = true;
-    VIPTERRA_LOG_INFO("EngineApp", "VIPTERRA 引擎启动成功 (", config.project.name, ")");
+    VIPTERRA_LOG_INFO("EngineApp", "VIPTERRA engine started (", config.project.name, ")");
     return true;
 }
 
@@ -150,7 +157,7 @@ void EngineApp::RestorePlayModeSnapshot() {
             const Json doc = Json::parse(m_playSnapshotJson);
             SceneSerializer::DeserializeWorld(m_world, doc);
         } catch (const std::exception& ex) {
-            VIPTERRA_LOG_ERROR("EngineApp", "恢复 Play 快照失败: ", ex.what());
+            VIPTERRA_LOG_ERROR("EngineApp", "Failed to restore play-mode snapshot: ", ex.what());
         }
         m_playSnapshotJson.clear();
     }
@@ -196,6 +203,7 @@ bool EngineApp::TickFrame(float fixedDtOverride) {
         dt = m_clock.Tick(0.1f);
     }
 
+    m_renderer.SetElapsedTime(m_clock.ElapsedTime());
     m_network.Poll(dt);
     m_uiCanvas.BeginFrame(
         static_cast<float>(std::max(1u, m_renderer.GetStats().viewportWidth > 0 ? m_renderer.GetStats().viewportWidth : static_cast<std::uint32_t>(std::max(1, m_window.GetWidth())))),
@@ -208,16 +216,31 @@ bool EngineApp::TickFrame(float fixedDtOverride) {
 
     const bool doSim = m_overlay ? m_overlay->ShouldSimulateGame() : m_simulationRunning;
     if (doSim) {
+        if (m_streamer.IsEnabled()) {
+            Vec3 viewerPos(0.0f);
+            const Entity camEnt = m_world.GetPrimaryCamera();
+            if (m_world.IsAlive(camEnt)) {
+                if (const auto* ctf = m_world.GetComponent<TransformComponent>(camEnt)) viewerPos = ctf->GetWorldPosition();
+            }
+            m_streamer.Update(m_world, viewerPos);
+        }
         m_terrain.Update(m_world, m_assets, &m_renderer, &m_physics);
-        // 物理固定步长推进 + 弹道求解 + 派发碰撞/触发器回调给 Lua
-        m_physics.Step(m_world, dt);
+        // 物理固定步长推进 + 弹道求解 + 按实际固定步数派发脚本回调
+        const int fixedSteps = m_physics.Step(m_world, dt);
         m_ballistics.Update(m_world, m_physics, &m_eventBus, dt);
+        m_navigation.Update(m_world, &m_physics, dt);
+        m_ai.Update(m_world, dt, m_renderer.GetSettings().skyTimeOfDay);
+        m_combat.Update(m_world, dt, &m_eventBus);
         const auto events = m_physics.DrainEvents();
-        m_scripts.OnFixedUpdate(m_physics.GetFixedTimeStep());
+        for (int s = 0; s < fixedSteps; ++s) {
+            m_scripts.OnFixedUpdate(m_physics.GetFixedTimeStep());
+        }
         m_scripts.DispatchPhysicsEvents(events);
         m_scripts.OnUpdate(dt);
         m_particles.Update(m_world, dt);
         m_animation.Update(m_world, m_assets, dt);
+        m_camera.Update(m_world, &m_physics, &m_voxels, dt);
+        m_audio.UpdateMusicFade(dt);
         m_audio.Update(m_world);
     } else {
         m_terrain.Update(m_world, m_assets, &m_renderer, nullptr);
@@ -289,10 +312,15 @@ void EngineApp::Shutdown() {
 
     // 严格按初始化逆序释放全部子系统
     m_scripts.Shutdown();
+    m_quests.Clear();
+    m_inventory.Clear();
+    m_combat.ClearReactions();
+    m_ai.Clear();
+    m_streamer.Clear(&m_world);
     m_network.Disconnect();
     m_particles.Clear();
     m_ballistics.Clear();
-    m_voxels.Clear(&m_world);
+    m_voxels.ClearAllDimensions(&m_world);
     m_audio.Shutdown();
     m_physics.Shutdown();
     m_renderer.ClearBackBufferCache();
@@ -303,7 +331,7 @@ void EngineApp::Shutdown() {
     m_window.Shutdown();
 
     m_initialized = false;
-    VIPTERRA_LOG_INFO("EngineApp", "VIPTERRA 引擎已安全退出");
+    VIPTERRA_LOG_INFO("EngineApp", "VIPTERRA engine shut down safely");
 }
 
 } // namespace vipterra

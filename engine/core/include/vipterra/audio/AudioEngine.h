@@ -56,12 +56,21 @@ public:
     /// 停止并清理全部正在播放的实体声音句柄（场景切换时调用）
     void StopAll();
 
+    /// BGM 背景音乐双轨平滑淡入淡出接口（无声卡 null 后端安全）
+    bool PlayMusic(const std::string& clipPath, float volume = 0.8f, float fadeInSec = 0.5f, bool loop = true);
+    bool CrossFadeMusic(const std::string& nextClipPath, float fadeSec = 1.2f, float volume = 0.8f, bool loop = true);
+    void StopMusic(float fadeOutSec = 0.5f);
+    void UpdateMusicFade(float deltaTime);
+    bool IsMusicPlaying() const noexcept;
+    const std::string& GetCurrentMusicPath() const noexcept { return m_currentMusicPath; }
+
 private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;
     bool m_initialized = false;
     bool m_usingNullBackend = false;
     std::array<float, 5> m_busVolumes{1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    std::string m_currentMusicPath;
 };
 
 } // namespace vipterra

@@ -1,15 +1,16 @@
 #version 450
 // =============================================================================
 // tonemap.frag
-// 用途：HDR -> LDR 色调映射、Bloom 叠加、屏幕色调（受伤/毒圈）与渐晕后处理
+// 用途：HDR -> LDR 色调映射、Bloom 叠加、饱和度/对比度调色、屏幕色调与渐晕后处理
 // =============================================================================
 
 layout(location = 0) in vec2 inUV;
 layout(location = 0) out vec4 outColor;
 
 layout(set = 0, binding = 0) uniform TonemapUBO {
-    vec4 params;     // x = exposure, y = mode (0=ACES, 1=Reinhard, 2=Neutral), z = gamma, w = bloomIntensity
-    vec4 screenTint; // rgb = 屏幕色彩叠加, w = vignetteIntensity
+    vec4 params;      // x = exposure, y = mode (0=ACES, 1=Reinhard, 2=Neutral), z = gamma, w = bloomIntensity
+    vec4 screenTint;  // rgb = 屏幕色彩叠加, w = vignetteIntensity
+    vec4 colorGrade;  // x = saturation, y = contrast
 } ubo;
 
 layout(set = 0, binding = 1) uniform sampler uLinearSampler;
@@ -57,6 +58,11 @@ void main() {
     if (mode == 1) mapped = TonemapReinhard(hdr);
     else if (mode == 2) mapped = TonemapNeutral(hdr);
     else mapped = TonemapACES(hdr);
+
+    // 饱和度与对比度调色（默认为 1.0 时保持恒等输出）
+    float luma = dot(mapped, vec3(0.2126, 0.7152, 0.0722));
+    mapped = mix(vec3(luma), mapped, ubo.colorGrade.x);
+    mapped = clamp((mapped - vec3(0.5)) * ubo.colorGrade.y + vec3(0.5), 0.0, 1.0);
 
     // 应用战术画面色调与暗角渐晕
     mapped *= ubo.screenTint.rgb;

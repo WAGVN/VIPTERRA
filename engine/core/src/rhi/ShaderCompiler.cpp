@@ -105,7 +105,7 @@ bool ShaderCompiler::CompileGlslToSpirv(
     if (!shader.parse(GetDefaultResources(), 450, false, messages)) {
         const std::string err = std::string(shader.getInfoLog()) + "\n" + shader.getInfoDebugLog();
         if (outError) *outError = err;
-        VIPTERRA_LOG_ERROR("ShaderCompiler", "GLSL 解析失败 (", debugName, "): ", err);
+        VIPTERRA_LOG_ERROR("ShaderCompiler", "GLSL parse failed (", debugName, "): ", err);
         return false;
     }
 
@@ -114,7 +114,7 @@ bool ShaderCompiler::CompileGlslToSpirv(
     if (!program.link(messages)) {
         const std::string err = std::string(program.getInfoLog()) + "\n" + program.getInfoDebugLog();
         if (outError) *outError = err;
-        VIPTERRA_LOG_ERROR("ShaderCompiler", "GLSL 链接失败 (", debugName, "): ", err);
+        VIPTERRA_LOG_ERROR("ShaderCompiler", "GLSL link failed (", debugName, "): ", err);
         return false;
     }
 
@@ -139,7 +139,7 @@ nvrhi::ShaderHandle ShaderCompiler::CreateShaderFromFile(
     const std::string resolved = FileSystem::ResolveAssetPath(path);
     std::string source;
     if (!FileSystem::ReadTextFile(resolved, source)) {
-        VIPTERRA_LOG_ERROR("ShaderCompiler", "读取着色器文件失败: ", resolved);
+        VIPTERRA_LOG_ERROR("ShaderCompiler", "Failed to read shader file: ", resolved);
         return nullptr;
     }
 

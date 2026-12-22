@@ -768,6 +768,133 @@ void EditorCommandRegistry::RegisterDefaults(const EditorStateRefs& refs) {
             };
         }
     });
+
+    // -------------------------------------------------------------------------
+    // 11. 开放世界 / MC 1.14.4 / ARPG 新增能力指令集
+    // -------------------------------------------------------------------------
+    Register({
+        "voxel.set_block_state", "设置指定体素世界坐标的方块 ID 与 16 位状态 meta",
+        { {"x", "int"}, {"y", "int"}, {"z", "int"}, {"id", "int"}, {"meta", "int?"} },
+        [app](const Json& p) -> Json {
+            const bool ok = app->GetVoxels().SetBlockState(
+                p.at("x").get<int>(), p.at("y").get<int>(), p.at("z").get<int>(),
+                static_cast<BlockId>(p.at("id").get<int>()),
+                static_cast<std::uint16_t>(p.value("meta", 0))
+            );
+            app->GetVoxels().SyncToWorld(app->GetWorld(), app->GetAssets(), &app->GetRenderer(), &app->GetPhysics());
+            return { {"set", ok} };
+        }
+    });
+    Register({
+        "voxel.step_tick", "推进一步体素世界游戏刻（计划刻/随机刻/流体/红石）",
+        { {"randomTicksPerSection", "int?"} },
+        [app](const Json& p) -> Json {
+            const VoxelTickResult r = app->GetVoxels().StepSimulationTick(static_cast<std::uint32_t>(p.value("randomTicksPerSection", 3)));
+            app->GetVoxels().SyncToWorld(app->GetWorld(), app->GetAssets(), &app->GetRenderer(), &app->GetPhysics());
+            return {
+                {"tick", r.currentTick},
+                {"scheduledCount", r.scheduledEvents.size()},
+                {"randomCount", r.randomEvents.size()},
+                {"fluidUpdated", r.fluidUpdated.size()},
+                {"redstoneUpdated", r.redstoneUpdated.size()}
+            };
+        }
+    });
+    Register({
+        "voxel.set_dimension", "切换体素世界维度（0=主世界, -1=下界, 1=末地）",
+        { {"dimension", "int"} },
+        [app](const Json& p) -> Json {
+            app->GetVoxels().SetDimension(p.at("dimension").get<int>(), &app->GetWorld());
+            app->GetVoxels().SyncToWorld(app->GetWorld(), app->GetAssets(), &app->GetRenderer(), &app->GetPhysics());
+            return { {"dimension", app->GetVoxels().GetDimension()}, {"chunkCount", app->GetVoxels().GetChunkCount()} };
+        }
+    });
+    Register({
+        "renderer.set_sky_atmosphere", "配置程序化大气昼夜天空与全局天光倍率",
+        { {"procedural", "bool"}, {"timeOfDay", "number?"}, {"sunDir", "vec3?"}, {"skyLightMultiplier", "number?"} },
+        [app](const Json& p) -> Json {
+            auto& s = app->GetRenderer().GetSettings();
+            s.skyMode = p.at("procedural").get<bool>() ? SkyMode::ProceduralAtmosphere : SkyMode::HdriCubemap;
+            if (p.contains("timeOfDay")) s.skyTimeOfDay = p["timeOfDay"].get<float>();
+            if (p.contains("sunDir")) s.sunDirection = ReadVec3Param(p, "sunDir", s.sunDirection);
+            if (p.contains("skyLightMultiplier")) {
+                s.skyLightMultiplier = p["skyLightMultiplier"].get<float>();
+                app->GetVoxels().SetSkyLightMultiplier(s.skyLightMultiplier);
+            }
+            return { {"skyMode", static_cast<int>(s.skyMode)}, {"timeOfDay", s.skyTimeOfDay} };
+        }
+    });
+    Register({
+        "nav.find_voxel_path", "计算 3D 体素 A* 导航路径",
+        { {"start", "vec3"}, {"goal", "vec3"}, {"mode", "int?"} },
+        [app](const Json& p) -> Json {
+            const Vec3 s = ReadVec3Param(p, "start");
+            const Vec3 g = ReadVec3Param(p, "goal");
+            VoxelPathParams vp;
+            vp.mode = static_cast<VoxelMoveMode>(p.value("mode", 0));
+            const auto path = NavigationSystem::FindVoxelPath(
+                app->GetVoxels(),
+                IVec3(static_cast<int>(std::floor(s.x)), static_cast<int>(std::floor(s.y)), static_cast<int>(std::floor(s.z))),
+                IVec3(static_cast<int>(std::floor(g.x)), static_cast<int>(std::floor(g.y)), static_cast<int>(std::floor(g.z))),
+                vp
+            );
+            Json arr = Json::array();
+            for (const Vec3& pt : path) arr.push_back({pt.x, pt.y, pt.z});
+            return { {"found", !path.empty()}, {"waypoints", std::move(arr)} };
+        }
+    });
+    Register({
+        "combat.register_reaction", "注册数据驱动的元素/标签反应规则",
+        { {"name", "string"}, {"aura", "string"}, {"trigger", "string"}, {"multiplier", "number?"}, {"bonusDamage", "number?"} },
+        [app](const Json& p) -> Json {
+            TagReactionDef def;
+            def.name = p.at("name").get<std::string>();
+            def.auraTag = p.at("aura").get<std::string>();
+            def.triggerTag = p.at("trigger").get<std::string>();
+            def.damageMultiplier = p.value("multiplier", 1.0f);
+            def.bonusFlatDamage = p.value("bonusDamage", 0.0f);
+            app->GetCombat().RegisterReaction(std::move(def));
+            return { {"registered", true} };
+        }
+    });
+    Register({
+        "combat.apply_damage", "对目标实体执行统一战斗伤害与反应结算",
+        { {"target", "string"}, {"damage", "number"}, {"element", "string?"} },
+        [app](const Json& p) -> Json {
+            const Entity target = app->GetWorld().FindEntityByName(p.at("target").get<std::string>());
+            if (!app->GetWorld().IsAlive(target)) throw std::runtime_error("目标实体不存在");
+            DamageRequest req;
+            req.target = target;
+            req.rawDamage = p.at("damage").get<float>();
+            req.elementTag = p.value("element", "Physical");
+            const DamageEvent ev = app->GetCombat().ApplyDamage(app->GetWorld(), req, &app->GetPhysics(), &app->GetEventBus());
+            return {
+                {"finalDamage", ev.finalDamage},
+                {"isCrit", ev.isCrit},
+                {"killed", ev.killed},
+                {"reaction", ev.reactionTriggered}
+            };
+        }
+    });
+    Register({
+        "quest.update_objective", "推进指定任务目标进度",
+        { {"questId", "string"}, {"objectiveId", "string"}, {"addCount", "int?"} },
+        [app](const Json& p) -> Json {
+            const bool ok = app->GetQuests().UpdateObjective(
+                p.at("questId").get<std::string>(), p.at("objectiveId").get<std::string>(), p.value("addCount", 1)
+            );
+            return { {"updated", ok}, {"state", static_cast<int>(app->GetQuests().GetQuestState(p.at("questId").get<std::string>()))} };
+        }
+    });
+    Register({
+        "save.write_slot", "保存当前世界场景快照至版本化校验和存档槽位",
+        { {"path", "string"} },
+        [app](const Json& p) -> Json {
+            const Result r = SaveSystem::SaveJson(p.at("path").get<std::string>(), 1u, SceneSerializer::SerializeWorld(app->GetWorld()));
+            if (!r.ok) throw std::runtime_error(r.message);
+            return { {"saved", true} };
+        }
+    });
 }
 
 } // namespace vipterra::editor

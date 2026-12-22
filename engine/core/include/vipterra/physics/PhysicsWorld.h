@@ -38,11 +38,14 @@ public:
     /// 重建物理世界内的全部刚体、虚拟角色与载具约束（场景切换或点击 Play 时调用）
     void ResetBodies();
 
-    /// 推进固定步长物理仿真并同步刚体/角色/载具位姿回 ECS
-    void Step(World& world, float deltaTime);
+    /// 推进固定步长物理仿真并同步刚体/角色/载具位姿回 ECS，返回实际执行的固定步数
+    int Step(World& world, float deltaTime);
 
     /// 立即同步 ECS 新增/移除的刚体、虚拟角色与载具
     void SyncBodies(World& world);
+
+    /// 使指定实体的 Jolt 物理体失效并移除（下次 SyncBodies 将按最新网格/碰撞体/变换重建）
+    bool InvalidateBody(Entity entity);
 
     /// 取出并清空本帧累计的碰撞/触发器事件（供 ScriptEngine 派发回调）
     std::vector<PhysicsContactEvent> DrainEvents();
@@ -74,9 +77,11 @@ public:
         std::uint16_t collisionMask = 0xFFFF
     );
 
-    // ---------------- 虚拟角色控制（FPS / TPS） ----------------
-    bool MoveCharacter(World& world, Entity entity, const Vec3& desiredHorizontalVelocity, bool jump = false);
+    // ---------------- 虚拟角色控制（FPS / TPS / ARPG / 沙盒） ----------------
+    bool MoveCharacter(World& world, Entity entity, const Vec3& desiredVelocity, bool jump = false);
     bool SetCharacterStance(World& world, Entity entity, CharacterStance newStance);
+    bool SetCharacterMovementMode(World& world, Entity entity, CharacterMovementMode mode);
+    bool ApplyCharacterKnockback(World& world, Entity entity, const Vec3& velocity);
     bool TeleportCharacter(World& world, Entity entity, const Vec3& position);
 
     // ---------------- 四轮载具控制 ----------------
@@ -101,7 +106,9 @@ public:
         Entity ignoreEntity = Entity::Null()
     ) const;
 
-    std::vector<Entity> OverlapSphere(const Vec3& center, float radius) const;
+    std::vector<Entity> OverlapSphere(const Vec3& center, float radius, std::uint16_t layerMask = 0xFFFF) const;
+    std::vector<Entity> OverlapBox(const Vec3& center, const Vec3& halfExtents, const Quat& rotation = Quat(1, 0, 0, 0), std::uint16_t layerMask = 0xFFFF) const;
+    std::vector<Entity> OverlapCone(const Vec3& origin, const Vec3& forward, float radius, float halfAngleDeg, std::uint16_t layerMask = 0xFFFF, Entity ignoreEntity = Entity::Null()) const;
 
     bool HasBody(Entity entity) const;
     std::size_t GetBodyCount() const;

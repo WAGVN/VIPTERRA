@@ -82,6 +82,7 @@ public:
     const RenderSettings& GetSettings() const noexcept { return m_settings; }
     const RenderStats& GetStats() const noexcept { return m_stats; }
     const std::string& GetActiveHdriPath() const noexcept { return m_ibl.sourceHdriPath; }
+    void SetElapsedTime(double elapsedSeconds) noexcept { m_elapsedTime = static_cast<float>(elapsedSeconds); }
 
     /// 生成 Vulkan 兼容的右手透视投影矩阵（depth [0,1] 且翻转 Y 以保持 CCW 正面）
     static Mat4 BuildVulkanPerspective(float fovDegrees, float aspect, float nearPlane, float farPlane);
@@ -144,7 +145,15 @@ private:
     Vec4 m_ssaoKernel[32]{};
 
     // GPU 资源与持久化描述符集缓存（避免每帧重复分配）
+    struct GpuInstanceBuffer {
+        nvrhi::BufferHandle buffer;
+        std::uint32_t instanceCount = 0;
+        std::size_t capacity = 0;
+        AABB localBounds;
+    };
     std::unordered_map<std::string, GpuMesh> m_meshCache;
+    std::unordered_map<std::uint64_t, std::vector<float>> m_morphWeightsCache;
+    std::unordered_map<std::uint64_t, GpuInstanceBuffer> m_instanceBufferCache;
     std::unordered_map<std::string, nvrhi::TextureHandle> m_textureCache;
     std::unordered_map<MaterialTexKey, nvrhi::BindingSetHandle, MaterialTexKeyHash> m_objectBsCache;
     std::unordered_map<MaterialTexKey, nvrhi::BindingSetHandle, MaterialTexKeyHash> m_terrainBsCache;
@@ -195,6 +204,7 @@ private:
 
     // 顶点布局与管线状态对象
     nvrhi::InputLayoutHandle m_meshInputLayout;
+    nvrhi::InputLayoutHandle m_instancedInputLayout;
     nvrhi::InputLayoutHandle m_posOnlyInputLayout;
     nvrhi::InputLayoutHandle m_debugInputLayout;
     nvrhi::InputLayoutHandle m_particleInputLayout;
@@ -202,9 +212,11 @@ private:
 
     nvrhi::BindingLayoutHandle m_shadowLayout;
     nvrhi::GraphicsPipelineHandle m_shadowPipeline;
+    nvrhi::GraphicsPipelineHandle m_instancedShadowPipeline;
 
     nvrhi::BindingLayoutHandle m_depthNormalLayout;
     nvrhi::GraphicsPipelineHandle m_depthNormalPipeline;
+    nvrhi::GraphicsPipelineHandle m_instancedDepthNormalPipeline;
 
     nvrhi::BindingLayoutHandle m_ssaoLayout;
     nvrhi::GraphicsPipelineHandle m_ssaoPipeline;
@@ -218,6 +230,10 @@ private:
     nvrhi::GraphicsPipelineHandle m_pbrOpaquePipeline;
     nvrhi::GraphicsPipelineHandle m_pbrBlendPipeline;
     nvrhi::GraphicsPipelineHandle m_pbrDoubleSidedPipeline;
+    nvrhi::GraphicsPipelineHandle m_outlinePipeline;
+    nvrhi::GraphicsPipelineHandle m_instancedPbrOpaquePipeline;
+    nvrhi::GraphicsPipelineHandle m_instancedPbrDoubleSidedPipeline;
+    nvrhi::GraphicsPipelineHandle m_instancedPbrBlendPipeline;
     nvrhi::GraphicsPipelineHandle m_terrainPipeline;
 
     nvrhi::BindingLayoutHandle m_skyboxLayout;
@@ -268,6 +284,7 @@ private:
     nvrhi::BufferHandle m_uiVertexBuffer;
     std::size_t m_uiVertexCapacity = 0;
 
+    float m_elapsedTime = 0.0f;
     bool m_initialized = false;
 };
 

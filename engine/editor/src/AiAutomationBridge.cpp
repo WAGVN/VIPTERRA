@@ -41,7 +41,7 @@ bool AiAutomationBridge::RunBatchFile(
 ) {
     std::string text;
     if (!FileSystem::ReadTextFile(inputJsonPath, text)) {
-        VIPTERRA_LOG_ERROR("AiBridge", "无法读取 Batch 指令文件: ", inputJsonPath);
+        VIPTERRA_LOG_ERROR("AiBridge", "Unable to read batch command file: ", inputJsonPath);
         return false;
     }
 
@@ -49,7 +49,7 @@ bool AiAutomationBridge::RunBatchFile(
     try {
         doc = Json::parse(text);
     } catch (const std::exception& ex) {
-        VIPTERRA_LOG_ERROR("AiBridge", "解析 Batch JSON 失败: ", ex.what());
+        VIPTERRA_LOG_ERROR("AiBridge", "Failed to parse batch JSON: ", ex.what());
         return false;
     }
 
@@ -114,7 +114,7 @@ bool AiAutomationBridge::StartHttpServer(int port) {
 #endif
         SocketHandle serverSock = socket(AF_INET, SOCK_STREAM, 0);
         if (serverSock == kInvalidSocket) {
-            VIPTERRA_LOG_ERROR("AiBridge", "创建本地 HTTP Socket 失败");
+            VIPTERRA_LOG_ERROR("AiBridge", "Failed to create local HTTP socket");
             m_running.store(false);
             return;
         }
@@ -129,13 +129,13 @@ bool AiAutomationBridge::StartHttpServer(int port) {
 
         if (bind(serverSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 ||
             listen(serverSock, 8) < 0) {
-            VIPTERRA_LOG_ERROR("AiBridge", "绑定端口失败: 127.0.0.1:", port);
+            VIPTERRA_LOG_ERROR("AiBridge", "Failed to bind port: 127.0.0.1:", port);
             CloseSocket(serverSock);
             m_running.store(false);
             return;
         }
 
-        VIPTERRA_LOG_INFO("AiBridge", "AI HTTP JSON-RPC 服务已启动: http://127.0.0.1:", port, "/rpc");
+        VIPTERRA_LOG_INFO("AiBridge", "AI HTTP JSON-RPC service started: http://127.0.0.1:", port, "/rpc");
 
         while (m_running.load()) {
             fd_set readSet;

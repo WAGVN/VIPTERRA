@@ -1,0 +1,162 @@
+/**
+ * @file test_voxel_mc1144.cpp
+ * @brief Minecraft 1.14.4 级体素引擎单元测试（256 高度、非立方体几何、物理碰撞即时失效重建、流体反应、红石信号、多维度、结构旋转落盘、V2 RLE）
+ */
+
+#include <doctest/doctest.h>
+
+#include "vipterra/asset/AssetManager.h"
+#include "vipterra/ecs/World.h"
+#include "vipterra/physics/PhysicsWorld.h"
+#include "vipterra/voxel/VoxelWorld.h"
+
+#include <cmath>
+
+using namespace vipterra;
+
+TEST_CASE("VoxelWorld MC 1.14.4 - 256 高度、8 种方块几何与物理碰撞即时刷新") {
+    VoxelWorld voxels;
+    AssetManager assets;
+    World world;
+    PhysicsWorld physics;
+    REQUIRE(physics.Initialize(nullptr, &assets));
+    voxels.BuildDefaultAtlas(assets);
+    voxels.GetOrCreateChunk(0, 0);
+
+    // 1. 256 高度与状态读写
+    CHECK(voxels.SetBlockState(4, 220, 4, 3, 2));
+    CHECK(voxels.GetBlock(4, 220, 4) == 3);
+    CHECK(voxels.GetBlockMeta(4, 220, 4) == 2);
+
+    // 2. 放置非立方体方块：半砖 (16)、楼梯 (17)、火把 (18)、十字植物 (19)、栅栏 (20)、雪层 (24)
+    CHECK(voxels.SetBlockState(2, 10, 2, 16, 0)); // 下半砖
+    CHECK(voxels.SetBlockState(3, 10, 2, 17, 1)); // 楼梯朝向 1
+    CHECK(voxels.SetBlockState(4, 10, 2, 18, 0)); // 火把 (cutout + 自发光 14)
+    CHECK(voxels.SetBlockState(5, 10, 2, 19, 0)); // 十字草 (cutout + 非实心)
+    CHECK(voxels.SetBlockState(6, 10, 2, 20, 0)); // 栅栏
+    CHECK(voxels.SetBlockState(7, 10, 2, 20, 0)); // 相邻栅栏自动连接横梁
+    CHECK(voxels.SetBlockState(8, 10, 2, 24, 3)); // 4 层厚雪
+
+    MeshData opaque, liquid, cutout, collision;
+    voxels.RebuildChunkMeshes(0, 0, opaque, liquid, &cutout, &collision);
+    CHECK(!opaque.indices.empty());
+    CHECK(!cutout.indices.empty());
+    CHECK(!collision.indices.empty());
+
+    // 3. 验证物理碰撞同步及挖掉方块后即时失效重建（Bug 修复验证）
+    voxels.SetBlock(10, 5, 10, 3);
+    voxels.SyncToWorld(world, assets, nullptr, &physics);
+    const RaycastHit hitBefore = physics.Raycast(Vec3(10.5f, 8.0f, 10.5f), Vec3(0.0f, -1.0f, 0.0f), 10.0f);
+    CHECK(hitBefore.hit);
+
+    // 挖掉 (10, 5, 10) 后立即 SyncToWorld，射线必须穿透不再命中该位置
+    voxels.SetBlock(10, 5, 10, kBlockAir);
+    voxels.SyncToWorld(world, assets, nullptr, &physics);
+    const RaycastHit hitAfter = physics.Raycast(Vec3(10.5f, 8.0f, 10.5f), Vec3(0.0f, -1.0f, 0.0f), 10.0f);
+    CHECK(!hitAfter.hit);
+
+    physics.Shutdown();
+}
+
+TEST_CASE("VoxelWorld MC 1.14.4 - 流体扩散/无限水/黑曜石反应、红石信号、多维度、生物群系、方块实体、结构模板与 V2 RLE") {
+    VoxelWorld voxels;
+    AssetManager assets;
+    World world;
+    voxels.BuildDefaultAtlas(assets);
+    voxels.GetOrCreateChunk(0, 0);
+
+    // 1. 生物群系与方块实体 JSON 存储
+    voxels.SetBiome(5, 5, 7);
+    CHECK(voxels.GetBiome(5, 5) == 7);
+    voxels.SetBlockState(5, 12, 5, 15, 0);
+    voxels.SetBlockEntityData(5, 12, 5, R"({"type":"chest","items":[{"id":"diamond","count":3}]})");
+    CHECK(voxels.GetBlockEntityData(5, 12, 5).find("diamond") != std::string::npos);
+
+    // 2. 搭建石槽测试水扩散、无限水与水+岩浆反应
+    for (int x = 1; x <= 9; ++x) {
+        for (int z = 1; z <= 5; ++z) {
+            voxels.SetBlock(x, 1, z, 3); // 石底
+        }
+    }
+    // 无限水测试：(2,2,2) 与 (4,2,2) 放水源，(3,2,2) 应被生成新水源 (meta == 0)
+    voxels.SetBlockState(2, 2, 2, 8, 0);
+    voxels.SetBlockState(4, 2, 2, 8, 0);
+    CHECK(voxels.StepFluidAt(2, 2, 2));
+    CHECK(voxels.GetBlock(3, 2, 2) == 8);
+    CHECK(voxels.GetBlockMeta(3, 2, 2) == 0);
+
+    // 水 + 岩浆反应：水源旁边放岩浆源 -> 应生成黑曜石 (14)
+    voxels.SetBlockState(7, 2, 4, 8, 0);  // 水源
+    voxels.SetBlockState(8, 2, 4, 13, 0); // 岩浆源
+    voxels.StepFluidAt(7, 2, 4);
+    CHECK(voxels.GetBlock(8, 2, 4) == 14); // 黑曜石
+
+    // 流动岩浆与水接触 -> 圆石 (4)
+    voxels.SetBlockState(6, 2, 4, 13, 1); // 流动岩浆
+    voxels.StepFluidAt(7, 2, 4);
+    CHECK(voxels.GetBlock(6, 2, 4) == 4); // 圆石
+
+    // 3. 红石信号网络（红石火把 22 -> 红石线 21 -> 中继器 23 -> 红石线 21）
+    voxels.SetBlockState(2, 2, 8, 22, 0);  // 信号源 15
+    voxels.SetBlockState(3, 2, 8, 21, 0);  // 线 -> 15
+    voxels.SetBlockState(4, 2, 8, 21, 0);  // 线 -> 14
+    voxels.SetBlockState(5, 2, 8, 23, 3);  // 中继器朝向 +X (3)
+    voxels.SetBlockState(6, 2, 8, 21, 0);  // 中继器输出 -> 15
+    voxels.UpdateRedstoneNetwork(2, 2, 8);
+    CHECK(voxels.GetRedstonePower(3, 2, 8) == 15);
+    CHECK(voxels.GetRedstonePower(4, 2, 8) == 14);
+    CHECK(voxels.GetRedstonePower(5, 2, 8) == 15);
+    CHECK(voxels.GetRedstonePower(6, 2, 8) == 15);
+
+    // 4. 计划刻与随机刻（填充足量方块并采样随机刻，验证确定性触发）
+    for (int x = 0; x < 16; ++x) {
+        for (int z = 0; z < 16; ++z) {
+            voxels.SetBlock(x, 0, z, 3);
+        }
+    }
+    voxels.ScheduleBlockTick(IVec3(2, 2, 8), 2, 0, "redstone");
+    const auto t1 = voxels.StepSimulationTick(256);
+    CHECK(t1.scheduledEvents.empty());
+    const auto t2 = voxels.StepSimulationTick(256);
+    CHECK(t2.scheduledEvents.size() == 1);
+    CHECK(t2.randomEvents.size() > 0);
+
+    // 5. 结构模板抓取与旋转落盘
+    voxels.SetBlockState(12, 2, 12, 15, 0);
+    voxels.SetBlockState(13, 2, 12, 17, 0); // 楼梯朝向 0
+    const VoxelStructure st = voxels.CaptureStructure(IVec3(12, 2, 12), IVec3(13, 2, 12), "MiniStair");
+    voxels.StampStructure(IVec3(12, 5, 12), st, 1, false, false, true);
+    CHECK(voxels.GetBlock(12, 5, 12) == 15);
+    CHECK(voxels.GetBlock(12, 5, 13) == 17);
+    CHECK(voxels.GetBlockMeta(12, 5, 13) == 1);
+
+    // 6. 跨区块光照边界标脏修复 + 昼夜天光倍率
+    voxels.GetOrCreateChunk(1, 0);
+    voxels.SetBlock(15, 15, 8, 12); // 放在 chunk(0,0) 边界 x=15
+    CHECK(voxels.GetBlockLight(16, 15, 8) == 14);
+    CHECK(voxels.GetChunk(1, 0)->meshDirty);
+    voxels.SetSkyLightMultiplier(0.25f);
+    CHECK(voxels.GetSkyLightMultiplier() == doctest::Approx(0.25f));
+
+    // 7. V2 RLE 序列化往返（含方块、meta、生物群系与方块实体）
+    const auto rle = voxels.SerializeChunkRle(0, 0);
+    REQUIRE(!rle.empty());
+    VoxelWorld restored;
+    int rx = 0, rz = 0;
+    REQUIRE(restored.DeserializeChunkRle(rle.data(), rle.size(), &rx, &rz));
+    CHECK(rx == 0);
+    CHECK(rz == 0);
+    CHECK(restored.GetBiome(5, 5) == 7);
+    CHECK(restored.GetBlockMeta(13, 2, 12) == 0);
+    CHECK(restored.GetBlockEntityData(5, 12, 5).find("diamond") != std::string::npos);
+
+    // 8. 多维度隔离（主世界 0 vs 下界 -1）
+    voxels.SetDimension(-1, &world);
+    CHECK(voxels.GetDimension() == -1);
+    CHECK(voxels.GetChunkCount() == 0);
+    voxels.SetBlock(0, 10, 0, 14);
+    voxels.SetDimension(0, &world);
+    CHECK(voxels.GetBlock(0, 10, 0) != 14);
+    voxels.SetDimension(-1, &world);
+    CHECK(voxels.GetBlock(0, 10, 0) == 14);
+}

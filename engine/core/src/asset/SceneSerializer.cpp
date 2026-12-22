@@ -4,9 +4,14 @@
  */
 
 #include "vipterra/asset/SceneSerializer.h"
+#include "vipterra/ai/AiSystem.h"
+#include "vipterra/ai/NavigationSystem.h"
 #include "vipterra/core/FileSystem.h"
 #include "vipterra/core/Log.h"
 #include "vipterra/ecs/TransformSystem.h"
+#include "vipterra/gameplay/CameraSystem.h"
+#include "vipterra/gameplay/CombatSystem.h"
+#include "vipterra/gameplay/InventorySystem.h"
 
 #include <unordered_map>
 
@@ -66,7 +71,20 @@ Json SerializeMaterial(const PbrMaterialData& m) {
         {"normalTexture", m.normalTexture},
         {"metallicRoughnessTexture", m.metallicRoughnessTexture},
         {"occlusionTexture", m.occlusionTexture},
-        {"emissiveTexture", m.emissiveTexture}
+        {"emissiveTexture", m.emissiveTexture},
+        {"shadingModel", static_cast<int>(m.shadingModel)},
+        {"toonShadowColor", Vec3ToJson(m.toonShadowColor)},
+        {"toonShadowThreshold", m.toonShadowThreshold},
+        {"toonShadowSmoothness", m.toonShadowSmoothness},
+        {"rimColor", Vec3ToJson(m.rimColor)},
+        {"rimPower", m.rimPower},
+        {"rimIntensity", m.rimIntensity},
+        {"outlineWidth", m.outlineWidth},
+        {"outlineColor", Vec4ToJson(m.outlineColor)},
+        {"windStrength", m.windStrength},
+        {"windFrequency", m.windFrequency},
+        {"waterWaveScale", m.waterWaveScale},
+        {"waterWaveSpeed", m.waterWaveSpeed}
     };
 }
 
@@ -89,6 +107,19 @@ void DeserializeMaterial(const Json& j, PbrMaterialData& m) {
     if (j.contains("metallicRoughnessTexture")) m.metallicRoughnessTexture = j["metallicRoughnessTexture"].get<std::string>();
     if (j.contains("occlusionTexture")) m.occlusionTexture = j["occlusionTexture"].get<std::string>();
     if (j.contains("emissiveTexture")) m.emissiveTexture = j["emissiveTexture"].get<std::string>();
+    if (j.contains("shadingModel")) m.shadingModel = static_cast<ShadingModel>(j["shadingModel"].get<int>());
+    if (j.contains("toonShadowColor")) m.toonShadowColor = JsonToVec3(j["toonShadowColor"], m.toonShadowColor);
+    if (j.contains("toonShadowThreshold")) m.toonShadowThreshold = j["toonShadowThreshold"].get<float>();
+    if (j.contains("toonShadowSmoothness")) m.toonShadowSmoothness = j["toonShadowSmoothness"].get<float>();
+    if (j.contains("rimColor")) m.rimColor = JsonToVec3(j["rimColor"], m.rimColor);
+    if (j.contains("rimPower")) m.rimPower = j["rimPower"].get<float>();
+    if (j.contains("rimIntensity")) m.rimIntensity = j["rimIntensity"].get<float>();
+    if (j.contains("outlineWidth")) m.outlineWidth = j["outlineWidth"].get<float>();
+    if (j.contains("outlineColor")) m.outlineColor = JsonToVec4(j["outlineColor"], m.outlineColor);
+    if (j.contains("windStrength")) m.windStrength = j["windStrength"].get<float>();
+    if (j.contains("windFrequency")) m.windFrequency = j["windFrequency"].get<float>();
+    if (j.contains("waterWaveScale")) m.waterWaveScale = j["waterWaveScale"].get<float>();
+    if (j.contains("waterWaveSpeed")) m.waterWaveSpeed = j["waterWaveSpeed"].get<float>();
 }
 
 void CollectSubtree(const World& world, Entity e, std::vector<Entity>& out) {
@@ -240,7 +271,12 @@ Json SceneSerializer::SerializeComponentJson(const World& world, Entity entity, 
                 {"upperBodyWeight", c->upperBodyWeight},
                 {"upperBodyRootBone", c->upperBodyRootBone},
                 {"upperBodyLoop", c->upperBodyLoop},
-                {"morphWeights", c->morphWeights}
+                {"morphWeights", c->morphWeights},
+                {"lookAtEnabled", c->lookAtEnabled},
+                {"lookAtWorldTarget", Vec3ToJson(c->lookAtWorldTarget)},
+                {"lookAtBoneName", c->lookAtBoneName},
+                {"lookAtWeight", c->lookAtWeight},
+                {"lookAtMaxAngleDeg", c->lookAtMaxAngleDeg}
             };
         }
     } else if (componentName == "BoneAttachment") {
@@ -279,7 +315,15 @@ Json SceneSerializer::SerializeComponentJson(const World& world, Entity entity, 
                 {"jumpSpeed", c->jumpSpeed},
                 {"collisionLayer", c->collisionLayer},
                 {"collisionMask", c->collisionMask},
-                {"stance", static_cast<int>(c->stance)}
+                {"stance", static_cast<int>(c->stance)},
+                {"swimHeight", c->swimHeight},
+                {"movementMode", static_cast<int>(c->movementMode)},
+                {"climbSpeed", c->climbSpeed},
+                {"glideGravityScale", c->glideGravityScale},
+                {"glideMaxFallSpeed", c->glideMaxFallSpeed},
+                {"swimSpeed", c->swimSpeed},
+                {"flySpeed", c->flySpeed},
+                {"sneakEdgeClamp", c->sneakEdgeClamp}
             };
         }
     } else if (componentName == "Vehicle") {
@@ -356,6 +400,114 @@ Json SceneSerializer::SerializeComponentJson(const World& world, Entity entity, 
                 {"startColor", Vec4ToJson(c->startColor)},
                 {"endColor", Vec4ToJson(c->endColor)}
             };
+        }
+    } else if (componentName == "InstancedMesh") {
+        if (const auto* c = world.GetComponent<InstancedMeshComponent>(entity)) {
+            Json tArr = Json::array();
+            for (const auto& m : c->transforms) {
+                Json row = Json::array();
+                for (int col = 0; col < 4; ++col) {
+                    for (int r = 0; r < 4; ++r) row.push_back(m[col][r]);
+                }
+                tArr.push_back(std::move(row));
+            }
+            Json cArr = Json::array();
+            for (const auto& col : c->colors) cArr.push_back(Vec4ToJson(col));
+            return {
+                {"meshPath", c->meshPath},
+                {"primitive", static_cast<int>(c->primitive)},
+                {"material", SerializeMaterial(c->material)},
+                {"castShadows", c->castShadows},
+                {"receiveShadows", c->receiveShadows},
+                {"visible", c->visible},
+                {"transforms", std::move(tArr)},
+                {"colors", std::move(cArr)}
+            };
+        }
+    } else if (componentName == "TrailRenderer") {
+        if (const auto* c = world.GetComponent<TrailRendererComponent>(entity)) {
+            return {
+                {"width", c->width},
+                {"lifetime", c->lifetime},
+                {"minVertexDistance", c->minVertexDistance},
+                {"texturePath", c->texturePath},
+                {"additive", c->additive},
+                {"emitting", c->emitting},
+                {"startColor", Vec4ToJson(c->startColor)},
+                {"endColor", Vec4ToJson(c->endColor)}
+            };
+        }
+    } else if (componentName == "CameraRig") {
+        if (const auto* c = world.GetComponent<CameraRigComponent>(entity)) {
+            Uuid tUuid = c->targetUuid;
+            if (!c->targetEntity.IsNull() && world.IsAlive(c->targetEntity)) {
+                if (const auto* tt = world.GetComponent<TagComponent>(c->targetEntity)) tUuid = tt->uuid;
+            }
+            return {
+                {"mode", static_cast<int>(c->mode)},
+                {"targetUuid", tUuid.IsValid() ? tUuid.ToHexString() : std::string{}},
+                {"pivotOffset", Vec3ToJson(c->pivotOffset)},
+                {"armLength", c->armLength},
+                {"minArmLength", c->minArmLength},
+                {"maxArmLength", c->maxArmLength},
+                {"yawDeg", c->yawDeg},
+                {"pitchDeg", c->pitchDeg},
+                {"followSmoothness", c->followSmoothness},
+                {"collisionProbeRadius", c->collisionProbeRadius},
+                {"baseFov", c->baseFov},
+                {"targetFov", c->targetFov}
+            };
+        }
+    } else if (componentName == "NavAgent") {
+        if (const auto* c = world.GetComponent<NavAgentComponent>(entity)) {
+            return {
+                {"moveSpeed", c->moveSpeed},
+                {"stoppingDistance", c->stoppingDistance},
+                {"autoMove", c->autoMove}
+            };
+        }
+    } else if (componentName == "AiPerception") {
+        if (const auto* c = world.GetComponent<AiPerceptionComponent>(entity)) {
+            return {
+                {"sightRange", c->sightRange},
+                {"sightFovDeg", c->sightFovDeg},
+                {"hearingRange", c->hearingRange},
+                {"leashDistance", c->leashDistance},
+                {"homePosition", Vec3ToJson(c->homePosition)},
+                {"hasHome", c->hasHome},
+                {"targetTag", c->targetTag},
+                {"activeScheduleRole", c->activeScheduleRole}
+            };
+        }
+    } else if (componentName == "AttributeSet") {
+        if (const auto* c = world.GetComponent<AttributeSetComponent>(entity)) {
+            return {
+                {"baseValues", c->baseValues},
+                {"shieldAmount", c->shieldAmount},
+                {"invulnerableTimer", c->invulnerableTimer}
+            };
+        }
+    } else if (componentName == "StatusEffect") {
+        if (const auto* c = world.GetComponent<StatusEffectComponent>(entity)) {
+            Json arr = Json::array();
+            for (const auto& ef : c->effects) {
+                arr.push_back({
+                    {"id", ef.id}, {"tag", ef.tag}, {"duration", ef.duration},
+                    {"remaining", ef.remaining}, {"stacks", ef.stacks}, {"gaugeUnits", ef.gaugeUnits}
+                });
+            }
+            return { {"effects", std::move(arr)} };
+        }
+    } else if (componentName == "Inventory") {
+        if (const auto* c = world.GetComponent<InventoryComponent>(entity)) {
+            Json arr = Json::array();
+            for (const auto& s : c->slots) {
+                arr.push_back({
+                    {"itemId", s.itemId}, {"count", s.count},
+                    {"durability", s.durability}, {"metadataJson", s.metadataJson}
+                });
+            }
+            return { {"selectedSlot", c->selectedSlot}, {"slots", std::move(arr)} };
         }
     }
     return nullptr;
@@ -482,6 +634,11 @@ Result SceneSerializer::ApplyComponentJson(World& world, Entity entity, const st
         if (j.contains("morphWeights") && j["morphWeights"].is_array()) {
             c.morphWeights = j["morphWeights"].get<std::vector<float>>();
         }
+        if (j.contains("lookAtEnabled")) c.lookAtEnabled = j["lookAtEnabled"].get<bool>();
+        if (j.contains("lookAtWorldTarget")) c.lookAtWorldTarget = JsonToVec3(j["lookAtWorldTarget"], c.lookAtWorldTarget);
+        if (j.contains("lookAtBoneName")) c.lookAtBoneName = j["lookAtBoneName"].get<std::string>();
+        if (j.contains("lookAtWeight")) c.lookAtWeight = j["lookAtWeight"].get<float>();
+        if (j.contains("lookAtMaxAngleDeg")) c.lookAtMaxAngleDeg = j["lookAtMaxAngleDeg"].get<float>();
     } else if (componentName == "BoneAttachment") {
         auto& c = world.GetOrAddComponent<BoneAttachmentComponent>(entity);
         if (j.contains("targetUuid")) {
@@ -518,6 +675,14 @@ Result SceneSerializer::ApplyComponentJson(World& world, Entity entity, const st
         if (j.contains("collisionLayer")) c.collisionLayer = j["collisionLayer"].get<std::uint16_t>();
         if (j.contains("collisionMask")) c.collisionMask = j["collisionMask"].get<std::uint16_t>();
         if (j.contains("stance")) c.stance = static_cast<CharacterStance>(j["stance"].get<int>());
+        if (j.contains("swimHeight")) c.swimHeight = j["swimHeight"].get<float>();
+        if (j.contains("movementMode")) c.movementMode = static_cast<CharacterMovementMode>(j["movementMode"].get<int>());
+        if (j.contains("climbSpeed")) c.climbSpeed = j["climbSpeed"].get<float>();
+        if (j.contains("glideGravityScale")) c.glideGravityScale = j["glideGravityScale"].get<float>();
+        if (j.contains("glideMaxFallSpeed")) c.glideMaxFallSpeed = j["glideMaxFallSpeed"].get<float>();
+        if (j.contains("swimSpeed")) c.swimSpeed = j["swimSpeed"].get<float>();
+        if (j.contains("flySpeed")) c.flySpeed = j["flySpeed"].get<float>();
+        if (j.contains("sneakEdgeClamp")) c.sneakEdgeClamp = j["sneakEdgeClamp"].get<bool>();
     } else if (componentName == "Vehicle") {
         auto& c = world.GetOrAddComponent<VehicleComponent>(entity);
         if (j.contains("chassisHalfExtents")) c.chassisHalfExtents = JsonToVec3(j["chassisHalfExtents"], c.chassisHalfExtents);
@@ -584,6 +749,109 @@ Result SceneSerializer::ApplyComponentJson(World& world, Entity entity, const st
         if (j.contains("endSize")) c.endSize = j["endSize"].get<float>();
         if (j.contains("startColor")) c.startColor = JsonToVec4(j["startColor"], c.startColor);
         if (j.contains("endColor")) c.endColor = JsonToVec4(j["endColor"], c.endColor);
+    } else if (componentName == "InstancedMesh") {
+        auto& c = world.GetOrAddComponent<InstancedMeshComponent>(entity);
+        if (j.contains("meshPath")) c.meshPath = j["meshPath"].get<std::string>();
+        if (j.contains("primitive")) c.primitive = static_cast<PrimitiveMeshType>(j["primitive"].get<int>());
+        if (j.contains("material")) DeserializeMaterial(j["material"], c.material);
+        if (j.contains("castShadows")) c.castShadows = j["castShadows"].get<bool>();
+        if (j.contains("receiveShadows")) c.receiveShadows = j["receiveShadows"].get<bool>();
+        if (j.contains("visible")) c.visible = j["visible"].get<bool>();
+        if (j.contains("transforms") && j["transforms"].is_array()) {
+            c.transforms.clear();
+            for (const auto& tj : j["transforms"]) {
+                if (tj.is_array() && tj.size() >= 16) {
+                    Mat4 m(1.0f);
+                    for (int col = 0; col < 4; ++col) {
+                        for (int r = 0; r < 4; ++r) m[col][r] = tj[static_cast<std::size_t>(col * 4 + r)].get<float>();
+                    }
+                    c.transforms.push_back(m);
+                }
+            }
+        }
+        if (j.contains("colors") && j["colors"].is_array()) {
+            c.colors.clear();
+            for (const auto& cj : j["colors"]) c.colors.push_back(JsonToVec4(cj, Vec4(1.0f)));
+        }
+        c.dirty = true;
+    } else if (componentName == "TrailRenderer") {
+        auto& c = world.GetOrAddComponent<TrailRendererComponent>(entity);
+        if (j.contains("width")) c.width = j["width"].get<float>();
+        if (j.contains("lifetime")) c.lifetime = j["lifetime"].get<float>();
+        if (j.contains("minVertexDistance")) c.minVertexDistance = j["minVertexDistance"].get<float>();
+        if (j.contains("texturePath")) c.texturePath = j["texturePath"].get<std::string>();
+        if (j.contains("additive")) c.additive = j["additive"].get<bool>();
+        if (j.contains("emitting")) c.emitting = j["emitting"].get<bool>();
+        if (j.contains("startColor")) c.startColor = JsonToVec4(j["startColor"], c.startColor);
+        if (j.contains("endColor")) c.endColor = JsonToVec4(j["endColor"], c.endColor);
+    } else if (componentName == "CameraRig") {
+        auto& c = world.GetOrAddComponent<CameraRigComponent>(entity);
+        if (j.contains("mode")) c.mode = static_cast<CameraRigMode>(j["mode"].get<int>());
+        if (j.contains("targetUuid")) {
+            const std::string us = j["targetUuid"].get<std::string>();
+            if (!us.empty()) c.targetUuid = Uuid::FromHexString(us);
+        }
+        if (j.contains("pivotOffset")) c.pivotOffset = JsonToVec3(j["pivotOffset"], c.pivotOffset);
+        if (j.contains("armLength")) c.armLength = j["armLength"].get<float>();
+        if (j.contains("minArmLength")) c.minArmLength = j["minArmLength"].get<float>();
+        if (j.contains("maxArmLength")) c.maxArmLength = j["maxArmLength"].get<float>();
+        if (j.contains("yawDeg")) c.yawDeg = j["yawDeg"].get<float>();
+        if (j.contains("pitchDeg")) c.pitchDeg = j["pitchDeg"].get<float>();
+        if (j.contains("followSmoothness")) c.followSmoothness = j["followSmoothness"].get<float>();
+        if (j.contains("collisionProbeRadius")) c.collisionProbeRadius = j["collisionProbeRadius"].get<float>();
+        if (j.contains("baseFov")) c.baseFov = j["baseFov"].get<float>();
+        if (j.contains("targetFov")) c.targetFov = j["targetFov"].get<float>();
+    } else if (componentName == "NavAgent") {
+        auto& c = world.GetOrAddComponent<NavAgentComponent>(entity);
+        if (j.contains("moveSpeed")) c.moveSpeed = j["moveSpeed"].get<float>();
+        if (j.contains("stoppingDistance")) c.stoppingDistance = j["stoppingDistance"].get<float>();
+        if (j.contains("autoMove")) c.autoMove = j["autoMove"].get<bool>();
+    } else if (componentName == "AiPerception") {
+        auto& c = world.GetOrAddComponent<AiPerceptionComponent>(entity);
+        if (j.contains("sightRange")) c.sightRange = j["sightRange"].get<float>();
+        if (j.contains("sightFovDeg")) c.sightFovDeg = j["sightFovDeg"].get<float>();
+        if (j.contains("hearingRange")) c.hearingRange = j["hearingRange"].get<float>();
+        if (j.contains("leashDistance")) c.leashDistance = j["leashDistance"].get<float>();
+        if (j.contains("homePosition")) c.homePosition = JsonToVec3(j["homePosition"], c.homePosition);
+        if (j.contains("hasHome")) c.hasHome = j["hasHome"].get<bool>();
+        if (j.contains("targetTag")) c.targetTag = j["targetTag"].get<std::string>();
+        if (j.contains("activeScheduleRole")) c.activeScheduleRole = j["activeScheduleRole"].get<std::string>();
+    } else if (componentName == "AttributeSet") {
+        auto& c = world.GetOrAddComponent<AttributeSetComponent>(entity);
+        if (j.contains("baseValues") && j["baseValues"].is_object()) {
+            c.baseValues = j["baseValues"].get<std::unordered_map<std::string, float>>();
+        }
+        if (j.contains("shieldAmount")) c.shieldAmount = j["shieldAmount"].get<float>();
+        if (j.contains("invulnerableTimer")) c.invulnerableTimer = j["invulnerableTimer"].get<float>();
+    } else if (componentName == "StatusEffect") {
+        auto& c = world.GetOrAddComponent<StatusEffectComponent>(entity);
+        if (j.contains("effects") && j["effects"].is_array()) {
+            c.effects.clear();
+            for (const auto& ej : j["effects"]) {
+                StatusEffectInstance ef;
+                ef.id = ej.value("id", "");
+                ef.tag = ej.value("tag", "");
+                ef.duration = ej.value("duration", 5.0f);
+                ef.remaining = ej.value("remaining", ef.duration);
+                ef.stacks = ej.value("stacks", 1);
+                ef.gaugeUnits = ej.value("gaugeUnits", 1.0f);
+                c.effects.push_back(std::move(ef));
+            }
+        }
+    } else if (componentName == "Inventory") {
+        auto& c = world.GetOrAddComponent<InventoryComponent>(entity);
+        if (j.contains("selectedSlot")) c.selectedSlot = j["selectedSlot"].get<int>();
+        if (j.contains("slots") && j["slots"].is_array()) {
+            c.slots.clear();
+            for (const auto& sj : j["slots"]) {
+                ItemStack s;
+                s.itemId = sj.value("itemId", "");
+                s.count = sj.value("count", 0);
+                s.durability = sj.value("durability", 0);
+                s.metadataJson = sj.value("metadataJson", "");
+                c.slots.push_back(std::move(s));
+            }
+        }
     } else {
         return Result::Fail("未知组件名称: " + componentName);
     }
@@ -613,7 +881,9 @@ Json SceneSerializer::SerializeEntity(const World& world, Entity entity) {
         "Tag", "Transform", "Camera", "MeshRenderer", "Light", "Environment",
         "RigidBody", "Collider", "AudioSource", "AudioListener", "Script",
         "Animator", "BoneAttachment", "LodGroup", "CharacterController",
-        "Vehicle", "Terrain", "ParticleEmitter"
+        "Vehicle", "Terrain", "ParticleEmitter",
+        "InstancedMesh", "TrailRenderer", "CameraRig", "NavAgent",
+        "AiPerception", "AttributeSet", "StatusEffect", "Inventory"
     };
     Json comps = Json::object();
     for (const char* name : kAllComponents) {
@@ -680,6 +950,13 @@ Result SceneSerializer::DeserializeWorld(World& world, const Json& json) {
         if (ba && ba->targetUuid.IsValid()) {
             auto it = uuidToEntity.find(ba->targetUuid.ToHexString());
             if (it != uuidToEntity.end()) ba->targetEntity = it->second;
+        }
+    }
+    for (Entity e : world.View<CameraRigComponent>()) {
+        auto* rig = world.GetComponent<CameraRigComponent>(e);
+        if (rig && rig->targetUuid.IsValid()) {
+            auto it = uuidToEntity.find(rig->targetUuid.ToHexString());
+            if (it != uuidToEntity.end()) rig->targetEntity = it->second;
         }
     }
 
@@ -749,7 +1026,7 @@ Entity SceneSerializer::InstantiatePrefab(
     const std::string resolved = FileSystem::ResolveAssetPath(path);
     std::string text;
     if (!FileSystem::ReadTextFile(resolved, text)) {
-        VIPTERRA_LOG_ERROR("Prefab", "读取预制体失败: ", resolved);
+        VIPTERRA_LOG_ERROR("Prefab", "Failed to read prefab: ", resolved);
         return Entity::Null();
     }
 
@@ -757,7 +1034,7 @@ Entity SceneSerializer::InstantiatePrefab(
     try {
         doc = Json::parse(text);
     } catch (const std::exception& ex) {
-        VIPTERRA_LOG_ERROR("Prefab", "解析预制体 JSON 失败: ", ex.what());
+        VIPTERRA_LOG_ERROR("Prefab", "Failed to parse prefab JSON: ", ex.what());
         return Entity::Null();
     }
 

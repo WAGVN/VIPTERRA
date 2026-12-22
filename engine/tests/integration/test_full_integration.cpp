@@ -298,6 +298,171 @@ TEST_CASE("Integration - 全引擎能力闭环验证与三幅视觉截图生成"
     app.Shutdown();
 
     // =========================================================================
+    // 场景二 B：二次元开放世界综合视觉验证（Toon 角色 + 背面描边 + 程序化天空 + CSM + 实例化草地 + 刀光拖尾 + 环形 HUD）
+    // =========================================================================
+    {
+        EngineApp owApp;
+        EngineConfig owCfg = cfg;
+        owCfg.project.windowWidth = 960;
+        owCfg.project.windowHeight = 540;
+        REQUIRE(owApp.Initialize(owCfg));
+        auto& owWorld = owApp.GetWorld();
+
+        owApp.GetRenderer().GetSettings().skyMode = SkyMode::ProceduralAtmosphere;
+        owApp.GetRenderer().GetSettings().sunDirection = Vec3(0.42f, 0.72f, 0.55f);
+        owApp.GetRenderer().GetSettings().skyZenithColor = Vec3(0.16f, 0.48f, 0.92f);
+        owApp.GetRenderer().GetSettings().skyHorizonColor = Vec3(0.72f, 0.86f, 0.98f);
+        owApp.GetRenderer().GetSettings().enableBloom = true;
+        owApp.GetRenderer().GetSettings().bloomIntensity = 0.35f;
+
+        Entity sunOw = owWorld.CreateEntity("OwSun");
+        owWorld.GetComponent<TransformComponent>(sunOw)->SetEulerDegrees(Vec3(-48.0f, 35.0f, 0.0f));
+        auto& sunOwL = owWorld.AddComponent<LightComponent>(sunOw);
+        sunOwL.type = LightType::Directional;
+        sunOwL.intensity = 3.2f;
+        sunOwL.castShadows = true;
+
+        Entity envOw = owWorld.CreateEntity("OwEnv");
+        owWorld.AddComponent<EnvironmentComponent>(envOw).drawSkybox = true;
+
+        Entity groundOw = owWorld.CreateEntity("OwGround");
+        owWorld.GetComponent<TransformComponent>(groundOw)->scale = Vec3(3.0f, 1.0f, 3.0f);
+        auto& gMr = owWorld.AddComponent<MeshRendererComponent>(groundOw);
+        gMr.primitive = PrimitiveMeshType::Plane;
+        gMr.material.shadingModel = ShadingModel::Toon;
+        gMr.material.baseColorFactor = Vec4(0.32f, 0.66f, 0.28f, 1.0f);
+        gMr.material.toonShadowColor = Vec3(0.24f, 0.48f, 0.36f);
+
+        Entity waterOw = owWorld.CreateEntity("OwLake");
+        owWorld.GetComponent<TransformComponent>(waterOw)->position = Vec3(3.8f, 0.08f, -1.5f);
+        owWorld.GetComponent<TransformComponent>(waterOw)->scale = Vec3(0.7f, 1.0f, 0.7f);
+        auto& wMr = owWorld.AddComponent<MeshRendererComponent>(waterOw);
+        wMr.primitive = PrimitiveMeshType::Plane;
+        wMr.material.shadingModel = ShadingModel::Water;
+        wMr.material.baseColorFactor = Vec4(0.14f, 0.56f, 0.78f, 0.85f);
+        wMr.material.alphaMode = AlphaMode::Blend;
+
+        Entity heroOw = owWorld.CreateEntity("AnimeCharacter");
+        owWorld.GetComponent<TransformComponent>(heroOw)->position = Vec3(-0.8f, 1.1f, 0.0f);
+        owWorld.GetComponent<TransformComponent>(heroOw)->scale = Vec3(0.95f, 1.15f, 0.95f);
+        auto& heroMr = owWorld.AddComponent<MeshRendererComponent>(heroOw);
+        heroMr.primitive = PrimitiveMeshType::Capsule;
+        heroMr.material.shadingModel = ShadingModel::Toon;
+        heroMr.material.baseColorFactor = Vec4(0.96f, 0.76f, 0.66f, 1.0f);
+        heroMr.material.rimColor = Vec3(1.0f, 0.95f, 0.82f);
+        heroMr.material.rimIntensity = 0.65f;
+        heroMr.material.outlineWidth = 0.035f;
+
+        Entity grassOw = owWorld.CreateEntity("InstancedMeadow");
+        auto& gim = owWorld.AddComponent<InstancedMeshComponent>(grassOw);
+        gim.primitive = PrimitiveMeshType::Cube;
+        gim.material.shadingModel = ShadingModel::Toon;
+        gim.material.windStrength = 0.14f;
+        for (int gz = -8; gz <= 8; ++gz) {
+            for (int gx = -10; gx <= 10; ++gx) {
+                if (gx > 1 && gz < 2) continue; // 让开水面区域
+                Mat4 m = glm::translate(Mat4(1.0f), Vec3(static_cast<float>(gx) * 0.65f, 0.25f, static_cast<float>(gz) * 0.65f))
+                       * glm::scale(Mat4(1.0f), Vec3(0.08f, 0.52f, 0.08f));
+                gim.transforms.push_back(m);
+                gim.colors.emplace_back(0.28f, 0.76f, 0.26f, 1.0f);
+            }
+        }
+
+        Entity trailOw = owWorld.CreateEntity("SwordSlashTrail");
+        owWorld.GetComponent<TransformComponent>(trailOw)->position = Vec3(-1.8f, 1.2f, 0.8f);
+        auto& trOw = owWorld.AddComponent<TrailRendererComponent>(trailOw);
+        trOw.width = 0.42f;
+        trOw.lifetime = 0.65f;
+        trOw.startColor = Vec4(0.35f, 0.92f, 1.0f, 1.0f);
+        trOw.endColor = Vec4(0.10f, 0.45f, 1.0f, 0.0f);
+
+        Entity camOw = owWorld.CreateEntity("OwCam");
+        owWorld.GetComponent<TransformComponent>(camOw)->position = Vec3(0.0f, 2.8f, 7.2f);
+        owWorld.GetComponent<TransformComponent>(camOw)->SetEulerDegrees(Vec3(-16.0f, 0.0f, 0.0f));
+        owWorld.AddComponent<CameraComponent>(camOw).isPrimary = true;
+
+        Entity hudDriver = owWorld.CreateEntity("OwHud");
+        owWorld.AddComponent<ScriptComponent>(hudDriver).inlineSource = R"lua(
+            local M = {}
+            function M:on_update(dt)
+                UI.draw_radial_fill(Math.vec2(540, 260), 16.0, 24.0, 0.72, -1.57, Math.vec4(0.98, 0.86, 0.22, 0.95))
+                UI.draw_circle_outline(Math.vec2(540, 260), 25.0, 2.0, Math.vec4(1.0, 1.0, 1.0, 0.9))
+                UI.draw_progress_bar(Math.vec2(320, 488), Math.vec2(320, 14), 0.86, Math.vec4(0.32, 0.88, 0.36, 1.0), Math.vec4(0.08, 0.08, 0.1, 0.85))
+                UI.draw_text("LV.90 HP 18420", Math.vec2(380, 468), 14.0, Math.vec4(1, 1, 1, 1))
+            end
+            return M
+        )lua";
+
+        for (int f = 0; f < 16; ++f) {
+            const float a = static_cast<float>(f) * 0.22f;
+            owWorld.GetComponent<TransformComponent>(trailOw)->position = Vec3(-0.8f + std::cos(a) * 1.4f, 1.25f + std::sin(a) * 0.5f, std::sin(a) * 1.2f);
+            REQUIRE(owApp.TickFrame(1.0f / 60.0f));
+        }
+        ImageDataRGBA8 owImg;
+        REQUIRE(owApp.GetRenderer().ReadbackOutputRGBA8(owImg));
+        REQUIRE(owApp.GetRenderer().CaptureViewportToPng("test_output/engine_genshin_toon_openworld.png"));
+        CHECK(owApp.GetVulkan().GetValidationErrorCount() == 0);
+        owApp.Shutdown();
+    }
+
+    // =========================================================================
+    // 场景二 C：MC 1.14.4 丰富体素方块视觉验证（半砖/楼梯/十字草/栅栏/火把夜光）
+    // =========================================================================
+    {
+        EngineApp mcApp;
+        EngineConfig mcCfg = cfg;
+        mcCfg.project.windowWidth = 960;
+        mcCfg.project.windowHeight = 540;
+        REQUIRE(mcApp.Initialize(mcCfg));
+        auto& mcWorld = mcApp.GetWorld();
+
+        mcApp.GetRenderer().GetSettings().skyMode = SkyMode::ProceduralAtmosphere;
+        mcApp.GetRenderer().GetSettings().sunDirection = Vec3(0.45f, 0.78f, 0.42f);
+        mcApp.GetVoxels().BuildDefaultAtlas(mcApp.GetAssets(), &mcApp.GetRenderer());
+        mcApp.GetVoxels().GetOrCreateChunk(0, 0);
+
+        for (int z = 1; z <= 9; ++z) {
+            for (int x = 1; x <= 9; ++x) {
+                mcApp.GetVoxels().SetBlockState(x, 1, z, 1, 0); // Grass floor
+            }
+        }
+        for (int x = 2; x <= 8; ++x) {
+            mcApp.GetVoxels().SetBlockState(x, 2, 2, 16, 0); // 半砖台阶
+            mcApp.GetVoxels().SetBlockState(x, 2, 3, 17, 2); // 楼梯
+        }
+        mcApp.GetVoxels().SetBlockState(3, 2, 6, 20, 0); // 栅栏
+        mcApp.GetVoxels().SetBlockState(4, 2, 6, 20, 0); // 连通栅栏
+        mcApp.GetVoxels().SetBlockState(6, 2, 6, 18, 0); // 火把
+        mcApp.GetVoxels().SetBlockState(7, 2, 7, 19, 0); // 十字草
+        mcApp.GetVoxels().SetBlockState(2, 2, 7, 24, 2); // 积雪层
+        mcApp.GetVoxels().SetBlockState(5, 2, 5, 12, 0); // 荧光石
+        mcApp.GetVoxels().RecomputeAllLighting();
+        mcApp.GetVoxels().SyncToWorld(mcWorld, mcApp.GetAssets(), &mcApp.GetRenderer(), &mcApp.GetPhysics());
+
+        Entity mcSun = mcWorld.CreateEntity("McSun");
+        mcWorld.GetComponent<TransformComponent>(mcSun)->SetEulerDegrees(Vec3(-52.0f, 28.0f, 0.0f));
+        auto& mcSunL = mcWorld.AddComponent<LightComponent>(mcSun);
+        mcSunL.type = LightType::Directional;
+        mcSunL.intensity = 2.8f;
+        mcSunL.castShadows = true;
+
+        Entity mcEnv = mcWorld.CreateEntity("McEnv");
+        mcWorld.AddComponent<EnvironmentComponent>(mcEnv).drawSkybox = true;
+
+        Entity mcCam = mcWorld.CreateEntity("McCam");
+        mcWorld.GetComponent<TransformComponent>(mcCam)->position = Vec3(5.0f, 6.2f, 13.5f);
+        mcWorld.GetComponent<TransformComponent>(mcCam)->SetEulerDegrees(Vec3(-24.0f, 0.0f, 0.0f));
+        mcWorld.AddComponent<CameraComponent>(mcCam).isPrimary = true;
+
+        for (int f = 0; f < 5; ++f) {
+            REQUIRE(mcApp.TickFrame(1.0f / 60.0f));
+        }
+        REQUIRE(mcApp.GetRenderer().CaptureViewportToPng("test_output/engine_mc1144_shapes_voxel.png"));
+        CHECK(mcApp.GetVulkan().GetValidationErrorCount() == 0);
+        mcApp.Shutdown();
+    }
+
+    // =========================================================================
     // 场景三：中文编辑器 UI + AI JSON-RPC + project.create_game + GameExporter 导出校验
     // =========================================================================
 #ifdef VIPTERRA_HAS_EDITOR_TESTS
