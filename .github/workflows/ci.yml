@@ -23,11 +23,12 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libasound2-dev libwayland-dev libxkbcommon-dev
+          sudo apt-get install -y libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libasound2-dev libwayland-dev libxkbcommon-dev libgl1-mesa-dev libglu1-mesa-dev pkg-config
 
       - name: 配置 CMake
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          # 注意：-D 参数必须加引号，否则 PowerShell 会把 3.5 拆成 "3" 和 ".5" 两个参数
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
 
       - name: 构建全量目标
         run: |

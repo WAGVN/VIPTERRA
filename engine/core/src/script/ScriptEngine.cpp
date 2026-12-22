@@ -44,13 +44,13 @@ struct ScriptEngine::Impl {
     };
     std::unordered_map<std::uint64_t, ScriptInstance> instances;
 
-    bool CallHook(ScriptInstance& inst, const char* hookName, ScriptEngine& owner, sol::object arg1 = sol::nil) {
+    bool CallHook(ScriptInstance& inst, const char* hookName, ScriptEngine& owner, sol::object arg1 = sol::lua_nil) {
         if (!inst.self.valid()) return false;
         sol::object fnObj = inst.self[hookName];
         if (!fnObj.is<sol::protected_function>()) return true;
 
         sol::protected_function fn = fnObj.as<sol::protected_function>();
-        sol::protected_function_result res = arg1.valid() && arg1 != sol::nil
+        sol::protected_function_result res = arg1.valid() && arg1 != sol::lua_nil
             ? fn(inst.self, arg1)
             : fn(inst.self);
         if (!res.valid()) {
@@ -1377,7 +1377,7 @@ Result ScriptEngine::ExecuteFile(const std::string& path) {
 std::string ScriptEngine::GetGlobalString(const std::string& varName) const {
     if (!m_initialized) return {};
     sol::object obj = m_impl->lua[varName];
-    if (!obj.valid() || obj == sol::nil) return {};
+    if (!obj.valid() || obj == sol::lua_nil) return {};
     return m_impl->lua["tostring"](obj).get<std::string>();
 }
 
