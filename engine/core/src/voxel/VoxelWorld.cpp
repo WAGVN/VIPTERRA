@@ -4,7 +4,9 @@
  */
 
 #include "vipterra/voxel/VoxelWorld.h"
+#include "vipterra/core/FileSystem.h"
 #include "vipterra/core/JobSystem.h"
+#include "vipterra/core/SaveSystem.h"
 #include "vipterra/math/Noise.h"
 #include "vipterra/physics/PhysicsWorld.h"
 #include "vipterra/renderer/SceneRenderer.h"
@@ -579,6 +581,7 @@ void VoxelWorld::Clear(World* ecsWorld) {
 }
 
 void VoxelWorld::ClearAllDimensions(World* ecsWorld) {
+    FlushPersistence();
     const int saved = m_currentDimension;
     for (auto& kv : m_dimensions) {
         m_currentDimension = kv.first;
@@ -670,6 +673,7 @@ bool VoxelWorld::SetBlockMeta(int wx, int wy, int wz, std::uint16_t meta) {
     if (ch->GetMeta(lx, wy, lz) == meta) return false;
     ch->SetMeta(lx, wy, lz, meta);
     ch->MarkSectionDirty(wy);
+    ch->modifiedByUser = true;
     MarkChunkAndNeighborsDirty(wx, wz, true);
     return true;
 }
@@ -887,6 +891,7 @@ bool VoxelWorld::FillColumn(int wx, int wz, int yMin, int yMax, BlockId id) {
         ch.SetBlock(lx, y, lz, id);
         ch.SetMeta(lx, y, lz, 0);
         ch.MarkSectionDirty(y);
+        ch.modifiedByUser = true;
         if (oldId != id) {
             const std::uint32_t localIdx = static_cast<std::uint32_t>(VoxelChunk::Index(lx, y, lz));
             if (ch.blockEntities) ch.blockEntities->erase(localIdx);
@@ -946,6 +951,7 @@ bool VoxelWorld::SetBlockState(int wx, int wy, int wz, BlockId id, std::uint16_t
     ch.SetBlock(lx, wy, lz, id);
     ch.SetMeta(lx, wy, lz, meta);
     ch.MarkSectionDirty(wy);
+    ch.modifiedByUser = true;
     if (oldId != id) {
         const std::uint32_t idx = static_cast<std::uint32_t>(VoxelChunk::Index(lx, wy, lz));
         if (ch.blockEntities) ch.blockEntities->erase(idx);
@@ -1481,6 +1487,47 @@ void VoxelWorld::GenerateChunkTerrain(int cx, int cz, std::uint32_t seed) {
     GenerateChunkTerrainInto(ch, seed);
 }
 
+void VoxelWorld::SetPersistenceDirectory(const std::string& dirPath) {
+    std::lock_guard<std::mutex> lock(m_persistMutex);
+    m_persistenceDir = dirPath;
+}
+
+void VoxelWorld::FlushPersistence() {
+    std::vector<std::future<Result>> futures;
+    const int savedDim = m_currentDimension;
+    {
+        std::lock_guard<std::mutex> lock(m_persistMutex);
+        if (!m_persistenceDir.empty()) {
+            for (const auto& dkv : m_dimensions) {
+                for (const auto& ckv : dkv.second.chunks) {
+                    const VoxelChunk& ch = *ckv.second;
+                    if (!ch.modifiedByUser) continue;
+                    m_currentDimension = dkv.first;
+                    m_activeDim = &m_dimensions[dkv.first];
+                    std::vector<std::uint8_t> bytes = SerializeChunkRle(ch.cx, ch.cz);
+                    if (bytes.empty()) continue;
+                    m_lastPersistenceBytes = bytes.size();
+                    const std::uint64_t dimBits = static_cast<std::uint64_t>(static_cast<std::uint32_t>(dkv.first));
+                    const std::uint64_t cacheKey = (dimBits << 48) ^ PackChunkKey(ch.cx, ch.cz);
+                    m_pendingSavedChunks[cacheKey] = bytes;
+                    const std::string filePath = m_persistenceDir + "/dim_" + std::to_string(dkv.first) +
+                                                 "/chunk_" + std::to_string(ch.cx) + "_" + std::to_string(ch.cz) + ".vchk";
+                    futures.push_back(SaveSystem::SaveBinaryAsync(filePath, 2u, std::move(bytes)));
+                }
+            }
+            m_currentDimension = savedDim;
+            m_activeDim = &m_dimensions[savedDim];
+        }
+        for (auto& f : m_pendingSaveFutures) {
+            futures.push_back(std::move(f));
+        }
+        m_pendingSaveFutures.clear();
+    }
+    for (auto& f : futures) {
+        if (f.valid()) (void)f.get();
+    }
+}
+
 void VoxelWorld::UpdateStreaming(
     const Vec3& viewerPos,
     int loadRadiusChunks,
@@ -1490,17 +1537,47 @@ void VoxelWorld::UpdateStreaming(
     int maxNewChunks,
     bool strictCircle
 ) {
-    const IVec2 center = WorldToChunk(static_cast<int>(std::floor(viewerPos.x)), static_cast<int>(std::floor(viewerPos.z)));
+    const IVec2 center = WorldToChunk(
+        static_cast<int>(std::floor(viewerPos.x + m_worldOriginOffset.x)),
+        static_cast<int>(std::floor(viewerPos.z + m_worldOriginOffset.z))
+    );
     unloadRadiusChunks = std::max(loadRadiusChunks + 1, unloadRadiusChunks);
     auto& dim = CurrentDim();
 
-    // 1. 卸载超出范围的区块并标脏存活的 8 邻域边界
+    auto makePersistKey = [&](int cx, int cz) noexcept -> std::uint64_t {
+        const std::uint64_t dimBits = static_cast<std::uint64_t>(static_cast<std::uint32_t>(m_currentDimension));
+        return (dimBits << 48) ^ PackChunkKey(cx, cz);
+    };
+    auto makeChunkFilePath = [&](int cx, int cz) -> std::string {
+        return m_persistenceDir + "/dim_" + std::to_string(m_currentDimension) +
+               "/chunk_" + std::to_string(cx) + "_" + std::to_string(cz) + ".vchk";
+    };
+
+    // 1. 卸载超出范围的区块：若被用户修改且配置了持久化目录，异步原子落盘并缓存在待写表
     std::vector<IVec2> unloadedCoords;
     for (auto it = dim.chunks.begin(); it != dim.chunks.end(); ) {
         const int dx = std::abs(it->second->cx - center.x);
         const int dz = std::abs(it->second->cz - center.y);
         if (dx > unloadRadiusChunks || dz > unloadRadiusChunks) {
-            unloadedCoords.emplace_back(it->second->cx, it->second->cz);
+            const int cx = it->second->cx;
+            const int cz = it->second->cz;
+            if (it->second->modifiedByUser && !m_persistenceDir.empty()) {
+                std::vector<std::uint8_t> bytes = SerializeChunkRle(cx, cz);
+                if (!bytes.empty()) {
+                    m_lastPersistenceBytes = bytes.size();
+                    std::lock_guard<std::mutex> lock(m_persistMutex);
+                    m_pendingSavedChunks[makePersistKey(cx, cz)] = bytes;
+                    m_pendingSaveFutures.erase(
+                        std::remove_if(m_pendingSaveFutures.begin(), m_pendingSaveFutures.end(),
+                            [](const std::future<Result>& f) {
+                                return !f.valid() || f.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+                            }),
+                        m_pendingSaveFutures.end()
+                    );
+                    m_pendingSaveFutures.push_back(SaveSystem::SaveBinaryAsync(makeChunkFilePath(cx, cz), 2u, std::move(bytes)));
+                }
+            }
+            unloadedCoords.emplace_back(cx, cz);
             DestroyChunkEntities(*it->second, ecsWorld);
             it = dim.chunks.erase(it);
         } else {
@@ -1543,14 +1620,37 @@ void VoxelWorld::UpdateStreaming(
         candidates.resize(static_cast<std::size_t>(maxNewChunks));
     }
 
-    // 3. 主线程先创建空壳并标脏邻域，再在工作线程并行生成地形，最后批量重光照
+    // 3. 优先从持久化内存写回缓存或磁盘恢复已修改区块，未存档区块走程序化生成
     std::vector<VoxelChunk*> genPtrs;
     std::vector<IVec2> newlyLoaded;
     genPtrs.reserve(candidates.size());
     newlyLoaded.reserve(candidates.size());
     for (const Candidate& c : candidates) {
-        VoxelChunk& ch = GetOrCreateChunk(c.cx, c.cz);
-        genPtrs.push_back(&ch);
+        bool restored = false;
+        if (!m_persistenceDir.empty()) {
+            std::vector<std::uint8_t> savedBytes;
+            {
+                std::lock_guard<std::mutex> lock(m_persistMutex);
+                if (auto pit = m_pendingSavedChunks.find(makePersistKey(c.cx, c.cz)); pit != m_pendingSavedChunks.end()) {
+                    savedBytes = pit->second;
+                }
+            }
+            if (savedBytes.empty()) {
+                std::uint32_t ver = 0;
+                (void)SaveSystem::LoadBinary(makeChunkFilePath(c.cx, c.cz), ver, savedBytes);
+            }
+            if (!savedBytes.empty() && DeserializeChunkRle(savedBytes.data(), savedBytes.size(), nullptr, nullptr, true)) {
+                if (VoxelChunk* rch = GetChunk(c.cx, c.cz)) {
+                    rch->modifiedByUser = true;
+                }
+                restored = true;
+            }
+        }
+        if (!restored) {
+            VoxelChunk& ch = GetOrCreateChunk(c.cx, c.cz);
+            ch.modifiedByUser = false;
+            genPtrs.push_back(&ch);
+        }
         newlyLoaded.emplace_back(c.cx, c.cz);
     }
 
@@ -1560,7 +1660,7 @@ void VoxelWorld::UpdateStreaming(
                 GenerateChunkTerrainInto(*genPtrs[idx], seed);
             }
         });
-    } else {
+    } else if (genPtrs.size() == 1) {
         GenerateChunkTerrainInto(*genPtrs[0], seed);
     }
 

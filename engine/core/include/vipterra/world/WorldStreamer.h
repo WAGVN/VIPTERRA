@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -41,6 +42,15 @@ struct WorldShiftTargets {
     ParticleSystem* particles = nullptr;
 };
 
+/// 流式分区状态持久化存储抽象接口
+class ICellStateStore {
+public:
+    virtual ~ICellStateStore() = default;
+    virtual bool SaveCellState(int cx, int cz, const std::vector<std::uint8_t>& data) = 0;
+    virtual bool LoadCellState(int cx, int cz, std::vector<std::uint8_t>& outData) = 0;
+    virtual void Flush() {}
+};
+
 class WorldStreamer {
 public:
     using CellLoadCallback = std::function<void(int cx, int cz, std::vector<Entity>& outSpawnedEntities)>;
@@ -53,6 +63,10 @@ public:
     bool IsEnabled() const noexcept { return m_enabled; }
     void BindCellPrefab(int cx, int cz, const std::string& prefabPath);
     void SetCellCallbacks(CellLoadCallback onLoad, CellUnloadCallback onUnload);
+    void SetCellStateStore(std::shared_ptr<ICellStateStore> store);
+    void SetPersistenceDirectory(const std::string& dirPath);
+    void FlushPersistence(World* world = nullptr);
+    std::size_t GetLastPersistBytes() const noexcept { return m_lastPersistBytes; }
 
     /// 按观察者世界位置执行滞回区块流式加载/卸载（受 maxLoadsPerFrame 预算控制）
     void Update(World& world, const Vec3& viewerPos);
@@ -104,6 +118,9 @@ private:
 
     CellLoadCallback m_onLoad;
     CellUnloadCallback m_onUnload;
+    std::shared_ptr<ICellStateStore> m_cellStore;
+    std::string m_persistenceDir;
+    std::size_t m_lastPersistBytes = 0;
     glm::dvec3 m_originOffset{0.0};
     bool m_enabled = false;
 };

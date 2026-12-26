@@ -1120,6 +1120,12 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
         return t;
     };
     voxMod["clear"] = [this]() { if (m_ctx.voxels) m_ctx.voxels->Clear(m_ctx.world); };
+    voxMod["set_persistence_dir"] = [this](const std::string& dir) {
+        if (m_ctx.voxels) m_ctx.voxels->SetPersistenceDirectory(dir);
+    };
+    voxMod["flush_persistence"] = [this]() {
+        if (m_ctx.voxels) m_ctx.voxels->FlushPersistence();
+    };
     voxMod["set_block_state"] = [this](int x, int y, int z, int id, int meta) {
         return m_ctx.voxels && m_ctx.voxels->SetBlockState(x, y, z, static_cast<BlockId>(id), static_cast<std::uint16_t>(meta));
     };
@@ -1580,6 +1586,18 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
         if (!m_ctx.streamer) return Vec3(0.0f);
         const glm::dvec3 o = m_ctx.streamer->GetWorldOriginOffset();
         return Vec3(static_cast<float>(o.x), static_cast<float>(o.y), static_cast<float>(o.z));
+    };
+    streamMod["set_persistence_dir"] = [this](const std::string& dir) {
+        if (m_ctx.streamer) m_ctx.streamer->SetPersistenceDirectory(dir);
+    };
+    streamMod["flush_persistence"] = [this]() {
+        if (m_ctx.streamer) m_ctx.streamer->FlushPersistence(m_ctx.world);
+    };
+    streamMod["is_cell_loaded"] = [this](int cx, int cz) {
+        return m_ctx.streamer ? m_ctx.streamer->IsCellLoaded(cx, cz) : false;
+    };
+    streamMod["get_loaded_count"] = [this]() {
+        return m_ctx.streamer ? m_ctx.streamer->GetLoadedCellCount() : 0u;
     };
 
     auto rigMod = lua.create_named_table("CameraRig");

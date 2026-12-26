@@ -17,7 +17,9 @@
 
 #include <array>
 #include <cstdint>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -129,6 +131,7 @@ struct VoxelChunk {
     bool meshDirty = true;
     bool collisionDirty = true;
     bool lightInitialized = false;
+    bool modifiedByUser = false; // 仅玩家/脚本编辑置位，程序化生成保持 false（流式卸载时仅脏块落盘）
 
     Entity opaqueEntity = Entity::Null();
     Entity cutoutEntity = Entity::Null();
@@ -459,6 +462,14 @@ public:
         bool strictCircle = false
     );
 
+    /// 配置体素区块持久化存档目录（留空则禁用卸载落盘；默认禁用）
+    void SetPersistenceDirectory(const std::string& dirPath);
+    const std::string& GetPersistenceDirectory() const noexcept { return m_persistenceDir; }
+
+    /// 刷盘：等待异步写盘完成并将当前已修改区块写入持久化目录
+    void FlushPersistence();
+    std::size_t GetLastPersistenceBytes() const noexcept { return m_lastPersistenceBytes; }
+
     /// 为单个区块重建渲染网格与物理碰撞网格（支持 Opaque / Cutout / Liquid / Emissive 分离）
     void RebuildChunkMeshes(
         int cx,
@@ -573,6 +584,11 @@ private:
 
     int m_bulkEditDepth = 0;
     std::vector<std::uint64_t> m_bulkTouchedChunks;
+    std::string m_persistenceDir;
+    std::size_t m_lastPersistenceBytes = 0;
+    mutable std::mutex m_persistMutex;
+    std::unordered_map<std::uint64_t, std::vector<std::uint8_t>> m_pendingSavedChunks;
+    std::vector<std::future<Result>> m_pendingSaveFutures;
     std::uint64_t m_cacheEpoch = 1;
     bool m_defaultAtlasBuilt = false;
     bool m_hasSyncedPhysicsCollision = false;

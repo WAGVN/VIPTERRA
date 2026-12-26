@@ -7,6 +7,8 @@
 #include "vipterra/ai/AiSystem.h"
 #include "vipterra/ai/NavigationSystem.h"
 #include "vipterra/asset/SceneSerializer.h"
+#include "vipterra/core/FileSystem.h"
+#include "vipterra/core/SaveSystem.h"
 #include "vipterra/ecs/TransformSystem.h"
 #include "vipterra/gameplay/BallisticsSystem.h"
 #include "vipterra/gameplay/CameraSystem.h"
@@ -14,10 +16,183 @@
 #include "vipterra/renderer/ParticleSystem.h"
 #include "vipterra/voxel/VoxelWorld.h"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <cmath>
+#include <future>
+#include <mutex>
 
 namespace vipterra {
+
+namespace {
+
+class DiskCellStateStore final : public ICellStateStore {
+public:
+    explicit DiskCellStateStore(std::string dir) : m_dir(std::move(dir)) {}
+
+    bool SaveCellState(int cx, int cz, const std::vector<std::uint8_t>& data) override {
+        if (m_dir.empty()) return false;
+        const std::uint64_t key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(cx)) << 32) |
+                                  static_cast<std::uint32_t>(cz);
+        const std::string path = m_dir + "/cell_" + std::to_string(cx) + "_" + std::to_string(cz) + ".vcell";
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_writeCache[key] = data;
+        m_pending.erase(
+            std::remove_if(m_pending.begin(), m_pending.end(),
+                [](const std::future<Result>& f) {
+                    return !f.valid() || f.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+                }),
+            m_pending.end()
+        );
+        m_pending.push_back(SaveSystem::SaveBinaryAsync(path, 1u, data));
+        return true;
+    }
+
+    bool LoadCellState(int cx, int cz, std::vector<std::uint8_t>& outData) override {
+        if (m_dir.empty()) return false;
+        const std::uint64_t key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(cx)) << 32) |
+                                  static_cast<std::uint32_t>(cz);
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (auto it = m_writeCache.find(key); it != m_writeCache.end()) {
+                outData = it->second;
+                return true;
+            }
+        }
+        const std::string path = m_dir + "/cell_" + std::to_string(cx) + "_" + std::to_string(cz) + ".vcell";
+        std::uint32_t ver = 0;
+        return SaveSystem::LoadBinary(path, ver, outData).ok;
+    }
+
+    void Flush() override {
+        std::vector<std::future<Result>> futs;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            futs.swap(m_pending);
+        }
+        for (auto& f : futs) {
+            if (f.valid()) (void)f.get();
+        }
+    }
+
+private:
+    std::string m_dir;
+    std::mutex m_mutex;
+    std::unordered_map<std::uint64_t, std::vector<std::uint8_t>> m_writeCache;
+    std::vector<std::future<Result>> m_pending;
+};
+
+Vec3 ComputeCellOrigin(int cx, int cz, float cellSize, const glm::dvec3& originOffset) noexcept {
+    return Vec3(
+        static_cast<float>(static_cast<double>(cx) * static_cast<double>(cellSize) - originOffset.x),
+        static_cast<float>(-originOffset.y),
+        static_cast<float>(static_cast<double>(cz) * static_cast<double>(cellSize) - originOffset.z)
+    );
+}
+
+std::vector<std::uint8_t> SerializeCellEntities(
+    const World& world,
+    int cx,
+    int cz,
+    float cellSize,
+    const glm::dvec3& originOffset,
+    const std::vector<Entity>& rootEntities
+) {
+    const Vec3 origin = ComputeCellOrigin(cx, cz, cellSize, originOffset);
+    std::vector<Entity> all;
+    std::function<void(Entity)> collect = [&](Entity e) {
+        if (!world.IsAlive(e)) return;
+        all.push_back(e);
+        for (Entity c : world.GetChildrenRaw(e)) {
+            collect(c);
+        }
+    };
+    for (Entity r : rootEntities) collect(r);
+
+    nlohmann::json root;
+    root["format"] = "vipterra.cell";
+    root["version"] = 1;
+    root["cx"] = cx;
+    root["cz"] = cz;
+    nlohmann::json arr = nlohmann::json::array();
+    for (Entity e : all) {
+        nlohmann::json ej = SceneSerializer::SerializeEntity(world, e);
+        // 根实体存储相对于 cellOrigin 的局部偏移，消除原点平移对持久化坐标的影响
+        if (world.GetParent(e).IsNull()) {
+            if (const auto* tf = world.GetComponent<TransformComponent>(e)) {
+                const Vec3 rel = tf->position - origin;
+                ej["components"]["Transform"]["position"] = {rel.x, rel.y, rel.z};
+            }
+        }
+        arr.push_back(std::move(ej));
+    }
+    root["entities"] = std::move(arr);
+    const std::string text = root.dump();
+    return std::vector<std::uint8_t>(text.begin(), text.end());
+}
+
+bool DeserializeCellEntities(
+    World& world,
+    const std::vector<std::uint8_t>& bytes,
+    const Vec3& cellOrigin,
+    std::vector<Entity>& outEntities
+) {
+    try {
+        const nlohmann::json root = nlohmann::json::parse(bytes.begin(), bytes.end());
+        if (!root.is_object() || !root.contains("entities") || !root["entities"].is_array()) return false;
+
+        std::unordered_map<Uuid, Entity> uuidToEntity;
+        std::vector<std::pair<Entity, Uuid>> pendingParents;
+        std::vector<Entity> created;
+
+        for (const auto& ej : root["entities"]) {
+            const std::string name = ej.value("name", "Entity");
+            const std::string uuidStr = ej.value("uuid", "");
+            const Uuid forcedUuid = uuidStr.empty() ? Uuid::Generate() : Uuid::FromHexString(uuidStr);
+            Entity e = world.CreateEntity(name, forcedUuid);
+            uuidToEntity[forcedUuid] = e;
+            created.push_back(e);
+
+            if (ej.contains("components") && ej["components"].is_object()) {
+                for (const auto& [compName, compVal] : ej["components"].items()) {
+                    SceneSerializer::ApplyComponentJson(world, e, compName, compVal);
+                }
+            }
+            const std::string parentUuidStr = ej.value("parentUuid", "");
+            if (!parentUuidStr.empty()) {
+                const Uuid pUuid = Uuid::FromHexString(parentUuidStr);
+                if (pUuid.IsValid()) pendingParents.emplace_back(e, pUuid);
+            } else if (auto* tf = world.GetComponent<TransformComponent>(e)) {
+                tf->position += cellOrigin;
+                tf->InvalidateLocalCache();
+            }
+        }
+
+        for (const auto& [child, pUuid] : pendingParents) {
+            if (auto it = uuidToEntity.find(pUuid); it != uuidToEntity.end()) {
+                world.SetParent(child, it->second);
+            }
+        }
+        for (Entity e : created) {
+            if (auto* ba = world.GetComponent<BoneAttachmentComponent>(e); ba && ba->targetUuid.IsValid()) {
+                if (auto it = uuidToEntity.find(ba->targetUuid); it != uuidToEntity.end()) ba->targetEntity = it->second;
+            }
+            if (auto* rig = world.GetComponent<CameraRigComponent>(e); rig && rig->targetUuid.IsValid()) {
+                if (auto it = uuidToEntity.find(rig->targetUuid); it != uuidToEntity.end()) rig->targetEntity = it->second;
+            }
+            if (auto* sl = world.GetComponent<SkeletonLinkComponent>(e); sl && sl->animatorUuid.IsValid()) {
+                if (auto it = uuidToEntity.find(sl->animatorUuid); it != uuidToEntity.end()) sl->animatorEntity = it->second;
+            }
+        }
+        outEntities.insert(outEntities.end(), created.begin(), created.end());
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+} // namespace
 
 std::uint64_t WorldStreamer::PackCellKey(int cx, int cz) noexcept {
     const std::uint64_t ux = static_cast<std::uint32_t>(cx);
@@ -59,6 +234,31 @@ void WorldStreamer::SetCellCallbacks(CellLoadCallback onLoad, CellUnloadCallback
     if (m_onLoad || m_onUnload) m_enabled = true;
 }
 
+void WorldStreamer::SetCellStateStore(std::shared_ptr<ICellStateStore> store) {
+    m_cellStore = std::move(store);
+}
+
+void WorldStreamer::SetPersistenceDirectory(const std::string& dirPath) {
+    m_persistenceDir = dirPath;
+    if (dirPath.empty()) {
+        m_cellStore.reset();
+    } else {
+        m_cellStore = std::make_shared<DiskCellStateStore>(dirPath);
+    }
+}
+
+void WorldStreamer::FlushPersistence(World* world) {
+    if (!m_cellStore) return;
+    if (world) {
+        for (const auto& kv : m_loadedCells) {
+            auto bytes = SerializeCellEntities(*world, kv.second.cx, kv.second.cz, m_cellSize, m_originOffset, kv.second.entities);
+            m_lastPersistBytes = bytes.size();
+            m_cellStore->SaveCellState(kv.second.cx, kv.second.cz, bytes);
+        }
+    }
+    m_cellStore->Flush();
+}
+
 bool WorldStreamer::IsCellLoaded(int cx, int cz) const {
     return m_loadedCells.find(PackCellKey(cx, cz)) != m_loadedCells.end();
 }
@@ -86,6 +286,11 @@ void WorldStreamer::Update(World& world, const Vec3& viewerPos) {
                 unload = (dx * dx + dz * dz) > (m_unloadRadius * m_unloadRadius);
             }
             if (unload) {
+                if (m_cellStore) {
+                    auto bytes = SerializeCellEntities(world, it->second.cx, it->second.cz, m_cellSize, m_originOffset, it->second.entities);
+                    m_lastPersistBytes = bytes.size();
+                    m_cellStore->SaveCellState(it->second.cx, it->second.cz, bytes);
+                }
                 if (m_onUnload) m_onUnload(it->second.cx, it->second.cz);
                 for (Entity e : it->second.entities) {
                     if (world.IsAlive(e)) world.DestroyEntity(e, true);
@@ -129,22 +334,26 @@ void WorldStreamer::Update(World& world, const Vec3& viewerPos) {
         lc.cx = cell.cx;
         lc.cz = cell.cz;
 
-        if (auto pIt = m_cellPrefabs.find(key); pIt != m_cellPrefabs.end() && !pIt->second.empty()) {
-            const Vec3 cellOrigin(
-                static_cast<float>(static_cast<double>(cell.cx) * static_cast<double>(m_cellSize) - m_originOffset.x),
-                static_cast<float>(-m_originOffset.y),
-                static_cast<float>(static_cast<double>(cell.cz) * static_cast<double>(m_cellSize) - m_originOffset.z)
-            );
-            Entity inst = SceneSerializer::InstantiatePrefab(
-                world, pIt->second, cellOrigin, std::nullopt, std::string{}, false
-            );
-            if (!inst.IsNull()) {
-                lc.entities.push_back(inst);
+        const Vec3 cellOrigin = ComputeCellOrigin(cell.cx, cell.cz, m_cellSize, m_originOffset);
+        std::vector<std::uint8_t> savedBytes;
+        const bool hasSavedState = m_cellStore && m_cellStore->LoadCellState(cell.cx, cell.cz, savedBytes);
+        if (hasSavedState) {
+            if (DeserializeCellEntities(world, savedBytes, cellOrigin, lc.entities)) {
                 spawnedPrefab = true;
             }
-        }
-        if (m_onLoad) {
-            m_onLoad(cell.cx, cell.cz, lc.entities);
+        } else {
+            if (auto pIt = m_cellPrefabs.find(key); pIt != m_cellPrefabs.end() && !pIt->second.empty()) {
+                Entity inst = SceneSerializer::InstantiatePrefab(
+                    world, pIt->second, cellOrigin, std::nullopt, std::string{}, false
+                );
+                if (!inst.IsNull()) {
+                    lc.entities.push_back(inst);
+                    spawnedPrefab = true;
+                }
+            }
+            if (m_onLoad) {
+                m_onLoad(cell.cx, cell.cz, lc.entities);
+            }
         }
         m_loadedCells.emplace(key, std::move(lc));
         ++loadedThisFrame;
@@ -156,6 +365,7 @@ void WorldStreamer::Update(World& world, const Vec3& viewerPos) {
 
 void WorldStreamer::Clear(World* world) {
     if (world) {
+        FlushPersistence(world);
         for (auto& kv : m_loadedCells) {
             if (m_onUnload) m_onUnload(kv.second.cx, kv.second.cz);
             for (Entity e : kv.second.entities) {

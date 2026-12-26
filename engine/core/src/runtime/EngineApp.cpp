@@ -105,6 +105,27 @@ bool EngineApp::Initialize(const EngineConfig& config) {
         return false;
     }
 
+    // 6b. 应用项目流式加载与持久化配置（默认全部关闭，可在 .vipproj 中显式启用）
+    {
+        const auto& st = config.project.streaming;
+        m_voxelStreaming.enabled = st.voxelEnabled;
+        m_voxelStreaming.loadRadiusChunks = st.voxelLoadRadiusChunks;
+        m_voxelStreaming.unloadRadiusChunks = st.voxelUnloadRadiusChunks;
+        m_voxelStreaming.seed = st.voxelSeed;
+        m_voxelStreaming.maxNewChunksPerFrame = st.voxelMaxNewChunksPerFrame;
+        m_voxelStreaming.maxSyncChunksPerFrame = st.voxelMaxSyncChunksPerFrame;
+        m_voxelStreaming.strictCircle = st.voxelStrictCircle;
+
+        if (!st.persistenceDir.empty()) {
+            m_voxels.SetPersistenceDirectory(st.persistenceDir + "/voxels");
+            m_streamer.SetPersistenceDirectory(st.persistenceDir + "/cells");
+        }
+        if (st.worldEnabled) {
+            m_streamer.Configure(st.cellSize, st.worldLoadRadius, st.worldUnloadRadius, st.worldMaxLoadsPerFrame);
+            m_streamer.SetStreamShape(st.worldCircleShape ? StreamShape::Circle : StreamShape::Square);
+        }
+    }
+
     // 7. 设置当前游戏项目根目录并加载初始场景
     if (!config.projectPath.empty()) {
         const std::string resolvedProj = FileSystem::ResolveAssetPath(config.projectPath);
@@ -424,7 +445,9 @@ void EngineApp::Shutdown() {
         m_overlay = nullptr;
     }
 
-    // 严格按初始化逆序释放全部子系统
+    // 严格按初始化逆序释放全部子系统（先刷盘流式持久化状态）
+    m_streamer.FlushPersistence(&m_world);
+    m_voxels.FlushPersistence();
     m_scripts.Shutdown();
     m_localization.Clear();
     m_quests.Clear();

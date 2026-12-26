@@ -8,14 +8,17 @@
 #include "vipterra/ai/AiSystem.h"
 #include "vipterra/ai/NavigationSystem.h"
 #include "vipterra/asset/AssetManager.h"
+#include "vipterra/asset/SceneSerializer.h"
 #include "vipterra/gameplay/BallisticsSystem.h"
 #include "vipterra/gameplay/CameraSystem.h"
 #include "vipterra/physics/PhysicsWorld.h"
+#include "vipterra/runtime/ProjectConfig.h"
 #include "vipterra/terrain/TerrainSystem.h"
 #include "vipterra/voxel/VoxelWorld.h"
 #include "vipterra/world/WorldStreamer.h"
 
 #include <cmath>
+#include <filesystem>
 
 using namespace vipterra;
 
@@ -265,4 +268,110 @@ TEST_CASE("WorldStreamer - 分区流式加载/卸载预算与大世界浮点原�
         CHECK(camRig.smoothedPivot.x == doctest::Approx(150.0f));
         CHECK(navComp.waypoints.front().x == doctest::Approx(prevWpX - 100.0f));
     }
+}
+
+TEST_CASE("STR-01 - 体素区块与 WorldStreamer 单元格流式卸载-重载-跨会话持久化与 ProjectConfig 接入") {
+    namespace fs = std::filesystem;
+    const std::string persistRoot = "test_output/str01_persist";
+    std::error_code ec;
+    fs::remove_all(persistRoot, ec);
+
+    // 1. 体素编辑 -> 移出 unload 半径卸载 -> 移回重载 -> 销毁实例重建后从磁盘恢复
+    {
+        VoxelWorld vw;
+        AssetManager assets;
+        World world;
+        vw.BuildDefaultAtlas(assets);
+        vw.SetPersistenceDirectory(persistRoot + "/voxels");
+
+        vw.UpdateStreaming(Vec3(8.0f, 40.0f, 8.0f), 1, 2, 777u, &world, 16);
+        REQUIRE(vw.GetChunk(0, 0) != nullptr);
+        vw.SetBlockState(4, 180, 4, 14, 3); // 放置黑曜石标记方块（非自然高空 y=180）
+        CHECK(vw.GetChunk(0, 0)->modifiedByUser);
+
+        // 移出 unload 半径触发卸载并保存脏块
+        vw.UpdateStreaming(Vec3(200.0f, 40.0f, 200.0f), 1, 2, 777u, &world, 16);
+        CHECK(vw.GetChunk(0, 0) == nullptr);
+        CHECK(vw.GetChunk(1, 1) == nullptr); // 未修改的区块不会产生冗余磁盘文件
+        vw.FlushPersistence();
+        CHECK(fs::exists(persistRoot + "/voxels/dim_0/chunk_0_0.vchk"));
+        CHECK(!fs::exists(persistRoot + "/voxels/dim_0/chunk_1_1.vchk"));
+
+        // 移回，恢复编辑
+        vw.UpdateStreaming(Vec3(8.0f, 40.0f, 8.0f), 1, 2, 777u, &world, 16);
+        REQUIRE(vw.GetChunk(0, 0) != nullptr);
+        CHECK(vw.GetBlock(4, 180, 4) == 14);
+        CHECK(vw.GetBlockMeta(4, 180, 4) == 3);
+    }
+
+    // 模拟全新进程/世界实例，仅从磁盘恢复
+    {
+        VoxelWorld vwReloaded;
+        World world2;
+        vwReloaded.SetPersistenceDirectory(persistRoot + "/voxels");
+        vwReloaded.UpdateStreaming(Vec3(8.0f, 40.0f, 8.0f), 1, 2, 777u, &world2, 16);
+        REQUIRE(vwReloaded.GetChunk(0, 0) != nullptr);
+        CHECK(vwReloaded.GetBlock(4, 180, 4) == 14);
+        CHECK(vwReloaded.GetBlockMeta(4, 180, 4) == 3);
+    }
+
+    // 2. WorldStreamer 单元格实体改动持久化（加载 -> 修改实体 -> 卸载 -> 移回恢复 -> 跨会话恢复）
+    {
+        World world;
+        WorldStreamer streamer;
+        streamer.Configure(32.0f, 0, 1, 4);
+        streamer.SetPersistenceDirectory(persistRoot + "/cells");
+        int spawnCalls = 0;
+        streamer.SetCellCallbacks(
+            [&](int cx, int cz, std::vector<Entity>& spawned) {
+                ++spawnCalls;
+                Entity e = world.CreateEntity("Camp_" + std::to_string(cx) + "_" + std::to_string(cz));
+                world.GetComponent<TransformComponent>(e)->position = Vec3(cx * 32.0f + 5.0f, 1.0f, cz * 32.0f + 5.0f);
+                spawned.push_back(e);
+            },
+            nullptr
+        );
+
+        streamer.Update(world, Vec3(16.0f, 0.0f, 16.0f));
+        REQUIRE(streamer.IsCellLoaded(0, 0));
+        Entity camp = world.FindEntityByName("Camp_0_0");
+        REQUIRE(world.IsAlive(camp));
+        world.GetComponent<TransformComponent>(camp)->position = Vec3(12.0f, 9.0f, 14.0f);
+
+        // 移出卸载
+        streamer.Update(world, Vec3(320.0f, 0.0f, 320.0f));
+        CHECK(!streamer.IsCellLoaded(0, 0));
+        CHECK(!world.IsAlive(camp));
+        streamer.FlushPersistence(&world);
+        CHECK(fs::exists(persistRoot + "/cells/cell_0_0.vcell"));
+
+        // 移回，必须从持久化恢复修改后的位置，而不走默认 callback 重生成
+        const int prevSpawns = spawnCalls;
+        streamer.Update(world, Vec3(16.0f, 0.0f, 16.0f));
+        CHECK(spawnCalls == prevSpawns);
+        Entity restored = world.FindEntityByName("Camp_0_0");
+        REQUIRE(world.IsAlive(restored));
+        CHECK(world.GetComponent<TransformComponent>(restored)->position.y == doctest::Approx(9.0f));
+    }
+
+    // 3. ProjectConfig 流式配置序列化往返（默认关闭）
+    {
+        ProjectConfig cfg;
+        CHECK(!cfg.streaming.voxelEnabled);
+        CHECK(!cfg.streaming.worldEnabled);
+        cfg.streaming.voxelEnabled = true;
+        cfg.streaming.worldEnabled = true;
+        cfg.streaming.cellSize = 128.0f;
+        cfg.streaming.persistenceDir = persistRoot;
+        const std::string cfgPath = persistRoot + "/test.vipproj";
+        REQUIRE(ProjectConfig::SaveToFile(cfgPath, cfg).ok);
+        ProjectConfig loaded;
+        REQUIRE(ProjectConfig::LoadFromFile(cfgPath, loaded).ok);
+        CHECK(loaded.streaming.voxelEnabled);
+        CHECK(loaded.streaming.worldEnabled);
+        CHECK(loaded.streaming.cellSize == doctest::Approx(128.0f));
+        CHECK(loaded.streaming.persistenceDir == persistRoot);
+    }
+
+    fs::remove_all(persistRoot, ec);
 }

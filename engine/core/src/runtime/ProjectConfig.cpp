@@ -87,6 +87,26 @@ Result ProjectConfig::LoadFromFile(const std::string& path, ProjectConfig& outCo
                 r.value("tonemapMode", static_cast<int>(d.tonemapMode))
             );
         }
+        if (j.contains("streaming") && j["streaming"].is_object()) {
+            const auto& st = j["streaming"];
+            auto& s = outConfig.streaming;
+            s.voxelEnabled = st.value("voxelEnabled", s.voxelEnabled);
+            s.voxelLoadRadiusChunks = std::max(0, st.value("voxelLoadRadiusChunks", s.voxelLoadRadiusChunks));
+            s.voxelUnloadRadiusChunks = std::max(s.voxelLoadRadiusChunks + 1, st.value("voxelUnloadRadiusChunks", s.voxelUnloadRadiusChunks));
+            s.voxelSeed = st.value("voxelSeed", s.voxelSeed);
+            s.voxelMaxNewChunksPerFrame = std::max(1, st.value("voxelMaxNewChunksPerFrame", s.voxelMaxNewChunksPerFrame));
+            s.voxelMaxSyncChunksPerFrame = std::max(1, st.value("voxelMaxSyncChunksPerFrame", s.voxelMaxSyncChunksPerFrame));
+            s.voxelStrictCircle = st.value("voxelStrictCircle", s.voxelStrictCircle);
+            s.worldEnabled = st.value("worldEnabled", s.worldEnabled);
+            s.cellSize = std::max(4.0f, st.value("cellSize", s.cellSize));
+            s.worldLoadRadius = std::max(0, st.value("worldLoadRadius", s.worldLoadRadius));
+            s.worldUnloadRadius = std::max(s.worldLoadRadius + 1, st.value("worldUnloadRadius", s.worldUnloadRadius));
+            s.worldMaxLoadsPerFrame = std::max(1, st.value("worldMaxLoadsPerFrame", s.worldMaxLoadsPerFrame));
+            s.worldCircleShape = st.value("worldCircleShape", s.worldCircleShape);
+            s.persistenceDir = st.value("persistenceDir", s.persistenceDir);
+            s.autoOriginShift = st.value("autoOriginShift", s.autoOriginShift);
+            s.originShiftThreshold = std::max(64.0f, st.value("originShiftThreshold", s.originShiftThreshold));
+        }
         return Result::Ok();
     } catch (const std::exception& ex) {
         return Result::Fail(std::string("解析项目配置 JSON 异常: ") + ex.what());
@@ -141,6 +161,25 @@ Result ProjectConfig::SaveToFile(const std::string& path, const ProjectConfig& c
         {"saturation", d.saturation},
         {"contrast", d.contrast},
         {"tonemapMode", static_cast<int>(d.tonemapMode)}
+    };
+    const auto& s = cfg.streaming;
+    j["streaming"] = {
+        {"voxelEnabled", s.voxelEnabled},
+        {"voxelLoadRadiusChunks", s.voxelLoadRadiusChunks},
+        {"voxelUnloadRadiusChunks", s.voxelUnloadRadiusChunks},
+        {"voxelSeed", s.voxelSeed},
+        {"voxelMaxNewChunksPerFrame", s.voxelMaxNewChunksPerFrame},
+        {"voxelMaxSyncChunksPerFrame", s.voxelMaxSyncChunksPerFrame},
+        {"voxelStrictCircle", s.voxelStrictCircle},
+        {"worldEnabled", s.worldEnabled},
+        {"cellSize", s.cellSize},
+        {"worldLoadRadius", s.worldLoadRadius},
+        {"worldUnloadRadius", s.worldUnloadRadius},
+        {"worldMaxLoadsPerFrame", s.worldMaxLoadsPerFrame},
+        {"worldCircleShape", s.worldCircleShape},
+        {"persistenceDir", s.persistenceDir},
+        {"autoOriginShift", s.autoOriginShift},
+        {"originShiftThreshold", s.originShiftThreshold}
     };
     const std::string resolved = FileSystem::ResolveWritePath(path);
     if (!FileSystem::WriteTextFile(resolved, j.dump(2))) {
