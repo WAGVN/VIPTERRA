@@ -13,11 +13,14 @@
 #include "vipterra/core/Types.h"
 #include "vipterra/ecs/World.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace vipterra {
@@ -42,6 +45,24 @@ public:
 enum class StreamShape : std::uint8_t {
     Square = 0, // 方形区块网格（默认，保证 3x3 严格网格语义兼容）
     Circle = 1  // 圆形半径剔除（可减约 21% 角部分区）
+};
+
+/// 开放世界流式加载每帧预算（同时约束耗时、字节数、实体数与区块数）
+struct StreamBudget {
+    float maxTimeMs = 2.0f;
+    std::size_t maxBytes = 8ull * 1024ull * 1024ull;
+    std::uint32_t maxEntities = 64u;
+    int maxCellsPerFrame = 2;
+};
+
+/// 分区 2 级 HLOD 代理配置（远距用低模代理替代完整分区实体）
+struct CellHlodBinding {
+    int cx = 0;
+    int cz = 0;
+    std::string lod1MeshPath;
+    std::string lod2MeshPath;
+    float lod1RadiusCells = 4.0f;
+    float lod2RadiusCells = 7.0f;
 };
 
 struct WorldShiftTargets {
@@ -69,11 +90,26 @@ public:
     using CellUnloadCallback = std::function<void(int cx, int cz)>;
 
     void Configure(float cellSize, int loadRadius, int unloadRadius, int maxLoadsPerFrame = 2);
+    void SetStreamBudget(const StreamBudget& budget) noexcept;
+    const StreamBudget& GetStreamBudget() const noexcept { return m_budget; }
+    void SetAsyncLoading(bool enabled) noexcept { m_asyncLoading = enabled; }
+    bool IsAsyncLoading() const noexcept { return m_asyncLoading; }
     void SetStreamShape(StreamShape shape) noexcept;
     StreamShape GetStreamShape() const noexcept { return m_streamShape; }
     void SetEnabled(bool enabled) noexcept { m_enabled = enabled; }
     bool IsEnabled() const noexcept { return m_enabled; }
     void BindCellPrefab(int cx, int cz, const std::string& prefabPath);
+    void BindCellHlod(
+        int cx,
+        int cz,
+        const std::string& lod1MeshPath,
+        const std::string& lod2MeshPath,
+        float lod1RadiusCells = 4.0f,
+        float lod2RadiusCells = 7.0f
+    );
+    void BindCellDataLayer(int cx, int cz, const std::string& layerName);
+    void SetDataLayerEnabled(const std::string& layerName, bool enabled);
+    bool IsDataLayerEnabled(const std::string& layerName) const;
     void BindCellPrefetchAssets(int cx, int cz, std::vector<std::string> gltfPaths, std::vector<std::string> texPaths);
     void SetResourceTargets(AssetManager* assets, SceneRenderer* renderer) noexcept {
         m_assets = assets;
@@ -85,11 +121,14 @@ public:
     void FlushPersistence(World* world = nullptr);
     std::size_t GetLastPersistBytes() const noexcept { return m_lastPersistBytes; }
 
-    /// 按观察者世界位置执行滞回区块流式加载/卸载（受 maxLoadsPerFrame 预算控制）
+    /// 按观察者世界位置执行滞回区块流式加载/卸载（受 StreamBudget 预算控制）
     void Update(World& world, const Vec3& viewerPos);
 
     bool IsCellLoaded(int cx, int cz) const;
+    bool HasPendingAsyncLoads() const noexcept { return !m_asyncLoads.empty(); }
+    void FlushAsyncLoads(World& world);
     std::size_t GetLoadedCellCount() const noexcept { return m_loadedCells.size(); }
+    std::size_t GetActiveHlodProxyCount() const noexcept { return m_hlodProxies.size(); }
     void Clear(World* world = nullptr);
 
     /// 平移全部根实体与各子系统坐标，防止超大世界单精度浮点抖动
@@ -116,6 +155,9 @@ private:
         const std::vector<std::string>& candidateTextures
     );
     void PrefetchNextQueuedCells();
+    void UpdateHlodProxies(World& world, const IVec2& center);
+    void DestroyHlodProxy(World& world, std::uint64_t key);
+    bool IsCellAllowedByDataLayer(std::uint64_t key) const;
 
     struct CellPrefetchEntry {
         std::vector<std::string> gltfPaths;
@@ -134,15 +176,45 @@ private:
         int distSq = 0;
     };
 
+    struct PreparedCellPayload {
+        int cx = 0;
+        int cz = 0;
+        bool hasSavedState = false;
+        std::vector<std::uint8_t> savedBytes;
+        std::string prefabPath;
+        bool hasPrefab = false;
+        std::size_t estimatedBytes = 0;
+        std::uint32_t estimatedEntities = 1u;
+    };
+
+    struct AsyncCellLoad {
+        int cx = 0;
+        int cz = 0;
+        int distSq = 0;
+        std::shared_ptr<std::atomic<bool>> cancelled;
+        std::future<PreparedCellPayload> future;
+    };
+
+    struct HlodProxyState {
+        Entity entity = Entity::Null();
+        int level = 0;
+    };
+
     float m_cellSize = 64.0f;
     int m_loadRadius = 2;
     int m_unloadRadius = 3;
     int m_maxLoadsPerFrame = 2;
+    StreamBudget m_budget;
     StreamShape m_streamShape = StreamShape::Square;
 
     std::unordered_map<std::uint64_t, LoadedCell> m_loadedCells;
     std::unordered_map<std::uint64_t, std::string> m_cellPrefabs;
     std::unordered_map<std::uint64_t, CellPrefetchEntry> m_cellPrefetch;
+    std::unordered_map<std::uint64_t, AsyncCellLoad> m_asyncLoads;
+    std::unordered_map<std::uint64_t, CellHlodBinding> m_hlodBindings;
+    std::unordered_map<std::uint64_t, HlodProxyState> m_hlodProxies;
+    std::unordered_map<std::uint64_t, std::string> m_cellDataLayers;
+    std::unordered_set<std::string> m_disabledDataLayers;
     std::vector<PendingCell> m_pendingQueue;
     std::size_t m_queueCursor = 0;
     IVec2 m_lastCenter{0, 0};
@@ -160,6 +232,7 @@ private:
     std::vector<IWorldOriginAware*> m_originListeners;
     std::vector<std::function<void(const Vec3&, const glm::dvec3&)>> m_originCallbacks;
     bool m_enabled = false;
+    bool m_asyncLoading = false;
 };
 
 } // namespace vipterra

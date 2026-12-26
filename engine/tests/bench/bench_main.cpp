@@ -18,6 +18,7 @@
 #include "vipterra/renderer/SceneRenderer.h"
 #include "vipterra/rhi/VulkanContext.h"
 #include "vipterra/voxel/VoxelWorld.h"
+#include "vipterra/world/WorldStreamer.h"
 
 #include <nlohmann/json.hpp>
 
@@ -99,18 +100,24 @@ BenchMetric MakeMetricFromSamples(
 
 int main(int argc, char** argv) {
     std::string jsonOutPath;
+    std::string filterSubstr;
     int repeats = 5;
     bool cpuOnly = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--json-out" && i + 1 < argc) {
             jsonOutPath = argv[++i];
+        } else if (arg == "--filter" && i + 1 < argc) {
+            filterSubstr = argv[++i];
         } else if (arg == "--repeats" && i + 1 < argc) {
             repeats = std::max(1, std::atoi(argv[++i]));
         } else if (arg == "--cpu-only") {
             cpuOnly = true;
         }
     }
+    auto wantsBench = [&](const char* group) -> bool {
+        return filterSubstr.empty() || std::string(group).find(filterSubstr) != std::string::npos;
+    };
 
     Logger::Instance().SetMinLevel(LogLevel::Warn);
     std::vector<BenchMetric> metrics;
@@ -487,8 +494,42 @@ int main(int argc, char** argv) {
         metrics.push_back(MakeMetricFromSamples("Serializer.InstantiatePrefab50", prefabSamples, FrameProfiler::GetProcessRssBytes()));
     }
 
+    // 6b. 开放世界 20km 分区流式穿越 + 2 级 HLOD 代理基准
+    if (wantsBench("Streaming")) {
+        std::vector<double> streamSamples;
+        std::uint64_t rssStream = 0;
+        for (int r = 0; r < repeats; ++r) {
+            World sw;
+            WorldStreamer streamer;
+            streamer.Configure(100.0f, 1, 2, 8);
+            streamer.SetCellCallbacks(
+                [&](int cx, int cz, std::vector<Entity>& out) {
+                    Entity e = sw.CreateEntity("S_" + std::to_string(cx) + "_" + std::to_string(cz));
+                    out.push_back(e);
+                },
+                nullptr
+            );
+            for (int c = 0; c <= 200; ++c) {
+                streamer.BindCellHlod(c, 0, "hlod://l1", "hlod://l2", 3.0f, 6.0f);
+            }
+            streamSamples.push_back(MeasureMs([&]() {
+                for (int step = 0; step <= 200; ++step) {
+                    streamer.Update(sw, Vec3(static_cast<float>(step) * 100.0f, 0.0f, 0.0f));
+                }
+            }));
+            rssStream = FrameProfiler::GetProcessRssBytes();
+            streamer.Clear(&sw);
+        }
+        metrics.push_back(MakeMetricFromSamples(
+            "Streaming.Traverse20km",
+            streamSamples,
+            rssStream,
+            "20km (201 steps, 100m cells + 2-level HLOD)"
+        ));
+    }
+
     // 7. 无头渲染压力基准（500 静态网格 + 60 真实骨骼蒙皮 + 16 光源 + 10k 静态收集）
-    if (!cpuOnly) {
+    if (!cpuOnly && wantsBench("Render")) {
         VulkanContext vk;
         VulkanContextConfig vcfg;
         vcfg.headless = true;

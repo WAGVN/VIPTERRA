@@ -416,3 +416,143 @@ TEST_CASE("MEM-01: WorldStreamer 卸载 cell 时自动清理未引用资产并�
     // (0,0) 卸载后其独占的网格与纹理应从 AssetManager 清除
     CHECK(assets.GetTotalCpuBytes() < bytesWithCell0);
 }
+
+TEST_CASE("T3-01: WorldStreamer 异步流式预算、2 级 HLOD 代理、DataLayer 与 20km 遍历稳定性") {
+    namespace fs = std::filesystem;
+    const std::string rootDir = (fs::temp_directory_path() / "vipterra_test_t3_01").string();
+    std::error_code ec;
+    fs::remove_all(rootDir, ec);
+    fs::create_directories(rootDir, ec);
+
+    const std::string prefabPath = rootDir + "/cell_prop.vprefab";
+    {
+        World pw;
+        Entity p = pw.CreateEntity("CellProp");
+        pw.GetComponent<TransformComponent>(p)->position = Vec3(2.0f, 3.0f, 4.0f);
+        REQUIRE(SceneSerializer::SavePrefab(pw, p, prefabPath).ok);
+    }
+
+    // 1. 异步 Prefab 加载 + StreamBudget 逐帧限额 + 传送取消无孤儿实体
+    {
+        World world;
+        WorldStreamer streamer;
+        streamer.Configure(64.0f, 1, 2, 2);
+        StreamBudget budget;
+        budget.maxTimeMs = 10.0f;
+        budget.maxBytes = 1024ull * 1024ull;
+        budget.maxEntities = 32u;
+        budget.maxCellsPerFrame = 2;
+        streamer.SetStreamBudget(budget);
+
+        for (int cz = -1; cz <= 1; ++cz) {
+            for (int cx = -1; cx <= 1; ++cx) {
+                streamer.BindCellPrefab(cx, cz, prefabPath);
+            }
+        }
+        streamer.Update(world, Vec3(32.0f, 0.0f, 32.0f));
+        CHECK(streamer.HasPendingAsyncLoads());
+        // 等待异步任务完成后按 maxCellsPerFrame=2 逐步提交
+        for (int step = 0; step < 20 && streamer.GetLoadedCellCount() < 9; ++step) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            streamer.Update(world, Vec3(32.0f, 0.0f, 32.0f));
+        }
+        CHECK(streamer.GetLoadedCellCount() == 9);
+        CHECK(!streamer.HasPendingAsyncLoads());
+
+        // 传送到 5km 外，应卸载全部旧区块并取消在途异步任务
+        streamer.Update(world, Vec3(5000.0f, 0.0f, 5000.0f));
+        streamer.FlushAsyncLoads(world);
+        for (int cz = -1; cz <= 1; ++cz) {
+            for (int cx = -1; cx <= 1; ++cx) {
+                CHECK(!streamer.IsCellLoaded(cx, cz));
+            }
+        }
+        CHECK(!world.IsAlive(world.FindEntityByName("CellProp")));
+        streamer.Clear(&world);
+    }
+
+    // 2. 2 级 HLOD 代理切换（LOD2 -> LOD1 -> Full -> LOD1 -> LOD2 -> 卸载）零重叠零空洞
+    {
+        World world;
+        WorldStreamer streamer;
+        streamer.Configure(64.0f, 0, 1, 4);
+        streamer.SetAsyncLoading(true);
+        streamer.BindCellPrefab(0, 0, prefabPath);
+        streamer.BindCellHlod(0, 0, "hlod://cell_0_0_lod1", "hlod://cell_0_0_lod2", 2.0f, 4.0f);
+
+        // 距离 3 格 -> 应生成 LOD2 代理且 cell(0,0) 未全加载
+        streamer.Update(world, Vec3(3.0f * 64.0f + 16.0f, 0.0f, 16.0f));
+        CHECK(!streamer.IsCellLoaded(0, 0));
+        CHECK(streamer.GetActiveHlodProxyCount() == 1);
+        CHECK(world.IsAlive(world.FindEntityByName("HLOD_L2_0_0")));
+
+        // 距离 2 格 -> 应切换为 LOD1 代理（销毁 LOD2）
+        streamer.Update(world, Vec3(2.0f * 64.0f + 16.0f, 0.0f, 16.0f));
+        CHECK(!streamer.IsCellLoaded(0, 0));
+        CHECK(streamer.GetActiveHlodProxyCount() == 1);
+        CHECK(!world.IsAlive(world.FindEntityByName("HLOD_L2_0_0")));
+        CHECK(world.IsAlive(world.FindEntityByName("HLOD_L1_0_0")));
+
+        // 进入加载半径 0 格 -> 异步提交完整 cell 后 HLOD 代理必须立即销毁（绝不重叠）
+        streamer.Update(world, Vec3(16.0f, 0.0f, 16.0f));
+        streamer.FlushAsyncLoads(world);
+        CHECK(streamer.IsCellLoaded(0, 0));
+        CHECK(streamer.GetActiveHlodProxyCount() == 0);
+        CHECK(!world.IsAlive(world.FindEntityByName("HLOD_L1_0_0")));
+
+        // 移出到 6 格 -> 卸载完整 cell 且超出 LOD2 半径，代理数归 0
+        streamer.Update(world, Vec3(6.0f * 64.0f + 16.0f, 0.0f, 16.0f));
+        CHECK(!streamer.IsCellLoaded(0, 0));
+        CHECK(streamer.GetActiveHlodProxyCount() == 0);
+        streamer.Clear(&world);
+    }
+
+    // 3. Data Layer 动态开关
+    {
+        World world;
+        WorldStreamer streamer;
+        streamer.Configure(64.0f, 0, 1, 4);
+        streamer.BindCellDataLayer(0, 0, "NightQuest");
+        streamer.SetCellCallbacks(
+            [&](int cx, int cz, std::vector<Entity>& out) {
+                Entity e = world.CreateEntity("LayerObj_" + std::to_string(cx) + "_" + std::to_string(cz));
+                out.push_back(e);
+            },
+            nullptr
+        );
+        streamer.Update(world, Vec3(16.0f, 0.0f, 16.0f));
+        CHECK(streamer.IsCellLoaded(0, 0));
+
+        streamer.SetDataLayerEnabled("NightQuest", false);
+        streamer.Update(world, Vec3(16.0f, 0.0f, 16.0f));
+        CHECK(!streamer.IsCellLoaded(0, 0));
+
+        streamer.SetDataLayerEnabled("NightQuest", true);
+        streamer.Update(world, Vec3(16.0f, 0.0f, 16.0f));
+        CHECK(streamer.IsCellLoaded(0, 0));
+        streamer.Clear(&world);
+    }
+
+    // 4. 20km 连续穿越无重复实体与内存泄漏
+    {
+        World world;
+        WorldStreamer streamer;
+        streamer.Configure(100.0f, 1, 2, 8);
+        streamer.SetCellCallbacks(
+            [&](int cx, int cz, std::vector<Entity>& out) {
+                Entity e = world.CreateEntity("Trav_" + std::to_string(cx) + "_" + std::to_string(cz));
+                out.push_back(e);
+            },
+            nullptr
+        );
+        for (int step = 0; step <= 200; ++step) {
+            streamer.Update(world, Vec3(static_cast<float>(step) * 100.0f, 0.0f, 0.0f));
+        }
+        CHECK(streamer.GetLoadedCellCount() <= 25u);
+        CHECK(world.GetAliveEntities().size() == streamer.GetLoadedCellCount());
+        streamer.Clear(&world);
+        CHECK(world.GetAliveEntities().empty());
+    }
+
+    fs::remove_all(rootDir, ec);
+}
