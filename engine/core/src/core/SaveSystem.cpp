@@ -7,9 +7,13 @@
 #include "vipterra/core/FileSystem.h"
 #include "vipterra/core/JobSystem.h"
 
+#include <algorithm>
+#include <array>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <unordered_map>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -24,8 +28,36 @@
 namespace vipterra {
 namespace {
 
-constexpr std::uint32_t kSaveMagic = 0x56545356u;   // 'VTSV'
+constexpr std::uint32_t kSaveMagic = 0x56545356u;   // 'VTSV' (V1: FNV-1a)
+constexpr std::uint32_t kSaveMagicV2 = 0x32565456u; // 'VTV2' (V2: IEEE CRC32)
 constexpr std::uint32_t kRegionMagic = 0x56545247u; // 'VTRG'
+
+struct MigrationEntry {
+    std::uint32_t fromVersion = 0;
+    std::uint32_t toVersion = 0;
+    SaveSystem::JsonMigrationFn fn;
+};
+
+std::mutex& MigrationMutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::unordered_map<std::string, std::vector<MigrationEntry>>& MigrationRegistry() {
+    static std::unordered_map<std::string, std::vector<MigrationEntry>> reg = []() {
+        std::unordered_map<std::string, std::vector<MigrationEntry>> r;
+        r["vipterra.save"].push_back({1u, 2u, [](nlohmann::json& j) {
+            if (!j.is_object()) return false;
+            j["schemaVersion"] = 2u;
+            if (!j.contains("metadata") || !j["metadata"].is_object()) {
+                j["metadata"] = nlohmann::json::object();
+            }
+            return true;
+        }});
+        return r;
+    }();
+    return reg;
+}
 
 std::string ResolveSaveWritePath(const std::string& path) {
     return FileSystem::ResolveWritePath(path);
@@ -85,13 +117,33 @@ std::uint32_t SaveSystem::ComputeChecksum(const std::uint8_t* data, std::size_t 
     return hash;
 }
 
+std::uint32_t SaveSystem::ComputeCrc32(const std::uint8_t* data, std::size_t size) noexcept {
+    static const std::array<std::uint32_t, 256> kTable = []() {
+        std::array<std::uint32_t, 256> t{};
+        for (std::uint32_t i = 0; i < 256; ++i) {
+            std::uint32_t c = i;
+            for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            t[i] = c;
+        }
+        return t;
+    }();
+    std::uint32_t crc = 0xFFFFFFFFu;
+    for (std::size_t i = 0; i < size; ++i) {
+        crc = kTable[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
 Result SaveSystem::SaveBinaryRaw(const std::string& path, std::uint32_t formatVersion, const void* payloadData, std::size_t payloadSize) {
+    if (payloadSize > kMaxBinaryPayloadBytes) {
+        return Result::Fail("存档负载超出 64MB 上限");
+    }
     const auto* bytePtr = static_cast<const std::uint8_t*>(payloadData);
-    const std::uint32_t checksum = (bytePtr && payloadSize > 0) ? ComputeChecksum(bytePtr, payloadSize) : 2166136261u;
+    const std::uint32_t checksum = (bytePtr && payloadSize > 0) ? ComputeCrc32(bytePtr, payloadSize) : ComputeCrc32(nullptr, 0);
     const std::uint32_t pSize32 = static_cast<std::uint32_t>(payloadSize);
 
     std::uint8_t header[16]{};
-    std::memcpy(header + 0, &kSaveMagic, 4);
+    std::memcpy(header + 0, &kSaveMagicV2, 4);
     std::memcpy(header + 4, &formatVersion, 4);
     std::memcpy(header + 8, &checksum, 4);
     std::memcpy(header + 12, &pSize32, 4);
@@ -134,19 +186,28 @@ Result SaveSystem::LoadBinary(const std::string& path, std::uint32_t& outVersion
     std::memcpy(&checksum, header + 8, 4);
     std::memcpy(&payloadSize, header + 12, 4);
 
-    if (magic != kSaveMagic) return Result::Fail("存档魔数校验失败");
+    if (magic != kSaveMagic && magic != kSaveMagicV2) return Result::Fail("存档魔数校验失败");
+    if (static_cast<std::size_t>(payloadSize) > kMaxBinaryPayloadBytes) {
+        return Result::Fail("存档负载超出 64MB 安全上限");
+    }
     if (16u + static_cast<std::size_t>(payloadSize) != fileSize) return Result::Fail("存档负载长度不一致");
 
     outPayload.resize(payloadSize);
-    if (payloadSize > 0) {
-        ifs.read(reinterpret_cast<char*>(outPayload.data()), static_cast<std::streamsize>(payloadSize));
+    constexpr std::size_t kChunkBytes = 65536u;
+    std::size_t readTotal = 0;
+    while (readTotal < payloadSize) {
+        const std::size_t step = std::min<std::size_t>(kChunkBytes, payloadSize - readTotal);
+        ifs.read(reinterpret_cast<char*>(outPayload.data() + readTotal), static_cast<std::streamsize>(step));
         if (!ifs.good() && !ifs.eof()) {
             outPayload.clear();
-            return Result::Fail("读取存档负载失败");
+            return Result::Fail("流式读取存档负载失败");
         }
+        readTotal += step;
     }
 
-    const std::uint32_t actual = ComputeChecksum(outPayload.data(), outPayload.size());
+    const std::uint32_t actual = (magic == kSaveMagicV2)
+        ? ComputeCrc32(outPayload.data(), outPayload.size())
+        : ComputeChecksum(outPayload.data(), outPayload.size());
     if (actual != checksum) {
         outPayload.clear();
         return Result::Fail("存档校验和损坏");
@@ -171,6 +232,59 @@ Result SaveSystem::LoadJson(const std::string& path, std::uint32_t& outVersion, 
     } catch (const std::exception& ex) {
         return Result::Fail(std::string("解析存档 JSON 失败: ") + ex.what());
     }
+}
+
+void SaveSystem::RegisterMigration(
+    const std::string& schemaName,
+    std::uint32_t fromVersion,
+    std::uint32_t toVersion,
+    JsonMigrationFn fn
+) {
+    if (schemaName.empty() || !fn || toVersion <= fromVersion) return;
+    std::lock_guard<std::mutex> lock(MigrationMutex());
+    auto& list = MigrationRegistry()[schemaName];
+    for (auto& e : list) {
+        if (e.fromVersion == fromVersion && e.toVersion == toVersion) {
+            e.fn = std::move(fn);
+            return;
+        }
+    }
+    list.push_back({fromVersion, toVersion, std::move(fn)});
+}
+
+Result SaveSystem::LoadJsonMigrated(
+    const std::string& path,
+    const std::string& schemaName,
+    std::uint32_t targetVersion,
+    nlohmann::json& outData,
+    std::uint32_t* outSourceVersion
+) {
+    std::uint32_t ver = 0;
+    const Result r = LoadJson(path, ver, outData);
+    if (!r.ok) return r;
+    if (outSourceVersion) *outSourceVersion = ver;
+    if (ver == targetVersion) return Result::Ok();
+    if (ver > targetVersion) return Result::Fail("存档版本高于当前支持目标版本");
+
+    std::lock_guard<std::mutex> lock(MigrationMutex());
+    const auto& reg = MigrationRegistry();
+    auto it = reg.find(schemaName);
+    if (it == reg.end()) return Result::Fail("未注册 Schema 迁移规则: " + schemaName);
+
+    std::uint32_t curVer = ver;
+    while (curVer < targetVersion) {
+        const MigrationEntry* best = nullptr;
+        for (const auto& m : it->second) {
+            if (m.fromVersion == curVer && m.toVersion <= targetVersion) {
+                if (!best || m.toVersion > best->toVersion) best = &m;
+            }
+        }
+        if (!best || !best->fn || !best->fn(outData)) {
+            return Result::Fail("Schema 迁移失败: " + schemaName);
+        }
+        curVer = best->toVersion;
+    }
+    return Result::Ok();
 }
 
 Result SaveSystem::SaveVoxelRegion(const VoxelWorld& voxels, const std::vector<IVec2>& chunkCoords, const std::string& path) {

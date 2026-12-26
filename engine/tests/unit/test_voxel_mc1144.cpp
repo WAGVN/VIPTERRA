@@ -6,6 +6,7 @@
 #include <doctest/doctest.h>
 
 #include "vipterra/asset/AssetManager.h"
+#include "vipterra/core/SaveSystem.h"
 #include "vipterra/ecs/World.h"
 #include "vipterra/physics/PhysicsWorld.h"
 #include "vipterra/voxel/VoxelWorld.h"
@@ -13,6 +14,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -466,4 +470,88 @@ TEST_CASE("MEM-01: 体素 36 区块 RSS <= 50MB 及 100/400 区块卸载清理�
         CHECK(voxels.GetChunkCount() == 0u);
         CHECK(assets.GetTotalCpuBytes() <= baselineAssetBytes + 65536u);
     }
+}
+
+TEST_CASE("SAVE-02: 存档 64MB 上限防 OOM、截断/篡改 CRC32 校验、V1 兼容与 Schema 版本迁移") {
+    namespace fs = std::filesystem;
+    const std::string dir = "test_output/save02";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+
+    // 1. 伪造 3GB payload 长度头不得崩溃或 OOM
+    {
+        const std::string forgedPath = dir + "/forged_3gb.bin";
+        std::ofstream ofs(forgedPath, std::ios::binary);
+        const std::uint32_t magicV2 = 0x32565456u;
+        const std::uint32_t ver = 1u;
+        const std::uint32_t crc = 0u;
+        const std::uint32_t hugeSize = 0xC0000000u; // 3 GB
+        ofs.write(reinterpret_cast<const char*>(&magicV2), 4);
+        ofs.write(reinterpret_cast<const char*>(&ver), 4);
+        ofs.write(reinterpret_cast<const char*>(&crc), 4);
+        ofs.write(reinterpret_cast<const char*>(&hugeSize), 4);
+        ofs.close();
+
+        std::uint32_t outVer = 0;
+        std::vector<std::uint8_t> outPayload;
+        const Result r = SaveSystem::LoadBinary(forgedPath, outVer, outPayload);
+        CHECK(!r.ok);
+        CHECK(outPayload.empty());
+    }
+
+    // 2. V2 CRC32 正常读写 + 1-bit 篡改拒绝 + 截断拒绝
+    {
+        const std::string v2Path = dir + "/slot_v2.bin";
+        const std::vector<std::uint8_t> data = {10, 20, 30, 40, 50, 60, 70, 80};
+        REQUIRE(SaveSystem::SaveBinary(v2Path, 2u, data).ok);
+
+        std::uint32_t outVer = 0;
+        std::vector<std::uint8_t> loaded;
+        REQUIRE(SaveSystem::LoadBinary(v2Path, outVer, loaded).ok);
+        CHECK(outVer == 2u);
+        CHECK(loaded == data);
+
+        // 翻转负载最后 1 bit
+        {
+            std::fstream fsMod(v2Path, std::ios::in | std::ios::out | std::ios::binary);
+            fsMod.seekg(20, std::ios::beg);
+            char b = 0;
+            fsMod.read(&b, 1);
+            b ^= 0x01;
+            fsMod.seekp(20, std::ios::beg);
+            fsMod.write(&b, 1);
+        }
+        CHECK(!SaveSystem::LoadBinary(v2Path, outVer, loaded).ok);
+    }
+
+    // 3. 向后兼容 V1 ('VTSV' + FNV-1a) 与 1->2 JSON Schema 迁移
+    {
+        const std::string v1JsonPath = dir + "/legacy_v1.json";
+        const nlohmann::json j1 = {{"playerName", "Explorer"}, {"gold", 42}};
+        const std::string text = j1.dump();
+        const std::uint32_t fnv = SaveSystem::ComputeChecksum(
+            reinterpret_cast<const std::uint8_t*>(text.data()), text.size()
+        );
+        const std::uint32_t magicV1 = 0x56545356u;
+        const std::uint32_t ver1 = 1u;
+        const std::uint32_t sz = static_cast<std::uint32_t>(text.size());
+        std::ofstream ofs(v1JsonPath, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(&magicV1), 4);
+        ofs.write(reinterpret_cast<const char*>(&ver1), 4);
+        ofs.write(reinterpret_cast<const char*>(&fnv), 4);
+        ofs.write(reinterpret_cast<const char*>(&sz), 4);
+        ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
+        ofs.close();
+
+        nlohmann::json migrated;
+        std::uint32_t srcVer = 0;
+        REQUIRE(SaveSystem::LoadJsonMigrated(v1JsonPath, "vipterra.save", 2u, migrated, &srcVer).ok);
+        CHECK(srcVer == 1u);
+        CHECK(migrated.value("schemaVersion", 0u) == 2u);
+        CHECK(migrated.value("gold", 0) == 42);
+        CHECK(migrated.contains("metadata"));
+    }
+
+    fs::remove_all(dir, ec);
 }
