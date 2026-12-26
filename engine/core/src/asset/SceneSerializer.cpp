@@ -321,6 +321,14 @@ Json SceneSerializer::SerializeComponentJson(const World& world, Entity entity, 
                 {"localScale", Vec3ToJson(c->localScale)}
             };
         }
+    } else if (componentName == "SkeletonLink") {
+        if (const auto* c = world.GetComponent<SkeletonLinkComponent>(entity)) {
+            Uuid aUuid = c->animatorUuid;
+            if (!c->animatorEntity.IsNull() && world.IsAlive(c->animatorEntity)) {
+                if (const auto* tt = world.GetComponent<TagComponent>(c->animatorEntity)) aUuid = tt->uuid;
+            }
+            return { {"animatorUuid", aUuid.IsValid() ? aUuid.ToHexString() : std::string{}} };
+        }
     } else if (componentName == "LodGroup") {
         if (const auto* c = world.GetComponent<LodGroupComponent>(entity)) {
             Json arr = Json::array();
@@ -677,6 +685,12 @@ static Result ApplyComponentJsonNoBump(World& world, Entity entity, const std::s
         if (j.contains("localPosition")) c.localPosition = JsonToVec3(j["localPosition"], c.localPosition);
         if (j.contains("localEulerDeg")) c.localEulerDeg = JsonToVec3(j["localEulerDeg"], c.localEulerDeg);
         if (j.contains("localScale")) c.localScale = JsonToVec3(j["localScale"], c.localScale);
+    } else if (componentName == "SkeletonLink") {
+        auto& c = world.GetOrAddComponent<SkeletonLinkComponent>(entity);
+        if (j.contains("animatorUuid")) {
+            const std::string us = j["animatorUuid"].get<std::string>();
+            if (!us.empty()) c.animatorUuid = Uuid::FromHexString(us);
+        }
     } else if (componentName == "LodGroup") {
         auto& c = world.GetOrAddComponent<LodGroupComponent>(entity);
         if (j.contains("cullDistance")) c.cullDistance = j["cullDistance"].get<float>();
@@ -930,6 +944,7 @@ Json SceneSerializer::SerializeEntity(const World& world, Entity entity) {
         {"Script",              [](const World& w, Entity e) { return w.HasComponent<ScriptComponent>(e); }},
         {"Animator",            [](const World& w, Entity e) { return w.HasComponent<AnimatorComponent>(e); }},
         {"BoneAttachment",      [](const World& w, Entity e) { return w.HasComponent<BoneAttachmentComponent>(e); }},
+        {"SkeletonLink",        [](const World& w, Entity e) { return w.HasComponent<SkeletonLinkComponent>(e); }},
         {"LodGroup",            [](const World& w, Entity e) { return w.HasComponent<LodGroupComponent>(e); }},
         {"CharacterController", [](const World& w, Entity e) { return w.HasComponent<CharacterControllerComponent>(e); }},
         {"Vehicle",             [](const World& w, Entity e) { return w.HasComponent<VehicleComponent>(e); }},
@@ -1017,6 +1032,13 @@ Result SceneSerializer::DeserializeWorld(World& world, const Json& json) {
         if (ba && ba->targetUuid.IsValid()) {
             auto it = uuidToEntity.find(ba->targetUuid);
             if (it != uuidToEntity.end()) ba->targetEntity = it->second;
+        }
+    }
+    for (Entity e : world.View<SkeletonLinkComponent>()) {
+        auto* sl = world.GetComponent<SkeletonLinkComponent>(e);
+        if (sl && sl->animatorUuid.IsValid()) {
+            auto it = uuidToEntity.find(sl->animatorUuid);
+            if (it != uuidToEntity.end()) sl->animatorEntity = it->second;
         }
     }
     for (Entity e : world.View<CameraRigComponent>()) {

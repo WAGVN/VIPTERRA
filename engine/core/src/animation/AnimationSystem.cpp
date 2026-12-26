@@ -510,13 +510,14 @@ void AnimationSystem::Update(World& world, AssetManager& assets, float deltaTime
             if (!world.IsAlive(target)) {
                 target = world.GetParent(e);
             }
-            if (!world.IsAlive(target)) continue;
+            const Entity resolvedTarget = ResolveAnimatorEntity(world, target, true);
+            if (!world.IsAlive(resolvedTarget)) continue;
 
-            const auto* targetAnim = world.GetComponent<AnimatorComponent>(target);
+            const auto* targetAnim = world.GetComponent<AnimatorComponent>(resolvedTarget);
             if (!targetAnim || targetAnim->boneModelMatrices.empty()) continue;
 
             // 缓存查找骨骼下标
-            const std::uint64_t tPacked = target.Pack();
+            const std::uint64_t tPacked = resolvedTarget.Pack();
             if (att->cachedBoneIdx < 0 ||
                 att->cachedBoneName != att->boneName ||
                 att->cachedTargetPacked != tPacked ||
@@ -548,7 +549,7 @@ void AnimationSystem::Update(World& world, AssetManager& assets, float deltaTime
                 continue;
             }
 
-            const Mat4 targetWorld = TransformSystem::ComputeWorldMatrix(world, target);
+            const Mat4 targetWorld = TransformSystem::ComputeWorldMatrix(world, resolvedTarget);
             const Mat4 boneWorld = targetWorld * targetAnim->boneModelMatrices[static_cast<std::size_t>(att->cachedBoneIdx)];
 
             const Mat4 localOffset = glm::translate(Mat4(1.0f), att->localPosition)
@@ -589,11 +590,12 @@ bool AnimationSystem::GetBoneWorldMatrix(
     const std::string& boneName,
     Mat4& outWorldMatrix
 ) {
-    if (!world.IsAlive(animatorEntity)) return false;
-    const auto* anim = world.GetComponent<AnimatorComponent>(animatorEntity);
+    const Entity resolved = ResolveAnimatorEntity(world, animatorEntity, true);
+    if (!world.IsAlive(resolved)) return false;
+    const auto* anim = world.GetComponent<AnimatorComponent>(resolved);
     if (!anim || anim->boneModelMatrices.empty()) return false;
 
-    const Mat4 entityWorld = TransformSystem::ComputeWorldMatrix(world, animatorEntity);
+    const Mat4 entityWorld = TransformSystem::ComputeWorldMatrix(world, resolved);
     if (anim->runtimeCache.asset &&
         !anim->runtimeCache.asset->skeletons.empty() &&
         anim->runtimeCache.cachedSkeletonIndex >= 0 &&
@@ -631,6 +633,37 @@ Entity AnimationSystem::FindFirstAnimator(const World& world, Entity root) {
         }
     }
     return Entity::Null();
+}
+
+Entity AnimationSystem::ResolveAnimatorEntity(const World& world, Entity entity, bool allowDescendantSearch) {
+    if (!world.IsAlive(entity)) return Entity::Null();
+    if (world.HasComponent<AnimatorComponent>(entity)) return entity;
+
+    if (const auto* link = world.GetComponent<SkeletonLinkComponent>(entity)) {
+        if (world.IsAlive(link->animatorEntity) && world.HasComponent<AnimatorComponent>(link->animatorEntity)) {
+            return link->animatorEntity;
+        }
+        if (link->animatorUuid.IsValid()) {
+            const Entity byUuid = world.FindEntityByUuid(link->animatorUuid);
+            if (world.IsAlive(byUuid) && world.HasComponent<AnimatorComponent>(byUuid)) {
+                return byUuid;
+            }
+        }
+    }
+
+    Entity cur = world.GetParent(entity);
+    std::size_t guard = 0;
+    while (world.IsAlive(cur) && guard++ < 64u) {
+        if (world.HasComponent<AnimatorComponent>(cur)) return cur;
+        if (const auto* link = world.GetComponent<SkeletonLinkComponent>(cur)) {
+            if (world.IsAlive(link->animatorEntity) && world.HasComponent<AnimatorComponent>(link->animatorEntity)) {
+                return link->animatorEntity;
+            }
+        }
+        cur = world.GetParent(cur);
+    }
+
+    return allowDescendantSearch ? FindFirstAnimator(world, entity) : Entity::Null();
 }
 
 } // namespace vipterra

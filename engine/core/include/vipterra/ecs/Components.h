@@ -465,6 +465,12 @@ struct BoneAttachmentComponent {
     std::uint64_t cachedTargetPacked = 0;
 };
 
+/// 14b. 骨架链接组件（将多图元拆分后的子网格实体关联回父节点/目标实体的 AnimatorComponent）
+struct SkeletonLinkComponent {
+    Entity animatorEntity = Entity::Null();
+    Uuid animatorUuid{};
+};
+
 /// 15. 多级细节（LOD）组件（按相机距离自动切换模型并支持远距剔除）
 struct LodGroupComponent {
     struct LodLevel {

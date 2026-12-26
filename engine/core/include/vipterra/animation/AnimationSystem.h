@@ -29,6 +29,9 @@ public:
     /// 从根节点或其子孙中查找第一个带 AnimatorComponent 的实体
     static Entity FindFirstAnimator(const World& world, Entity root);
 
+    /// 统一解析网格/挂点实体对应的 AnimatorComponent 实体（支持自身、SkeletonLink、父链及可选子孙查找）
+    static Entity ResolveAnimatorEntity(const World& world, Entity entity, bool allowDescendantSearch = false);
+
 private:
     std::vector<PoseTrs> m_poseScratch;
     std::vector<PoseTrs> m_blendScratch;

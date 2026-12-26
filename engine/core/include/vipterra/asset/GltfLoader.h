@@ -25,6 +25,9 @@ public:
 
     /// 便捷接口：写出一个含 3 根骨骼、双关键帧动画剪辑与 Morph Target 的测试用 .glb 模型（Blender 规范）
     static bool WriteProceduralSkinnedGlb(const std::string& outputPath);
+
+    /// 便捷接口：写出一个单节点多图元（2 个不同材质 Primitive）、非单位缩放、3 根骨骼、Morph Target 与双剪辑的测试用 .glb 模型
+    static bool WriteProceduralMultiPrimSkinnedGlb(const std::string& outputPath);
 };
 
 } // namespace vipterra

@@ -479,7 +479,7 @@ bool GltfLoader::LoadFromFile(const std::string& path, GltfAsset& outAsset, std:
         std::unordered_map<int, int> localNodeToBone;
         for (std::size_t bi = 0; bi < srcSkin.joints.size(); ++bi) {
             localNodeToBone[srcSkin.joints[bi]] = static_cast<int>(bi);
-            if (si == 0) nodeToBoneIdx[srcSkin.joints[bi]] = static_cast<int>(bi);
+            nodeToBoneIdx[srcSkin.joints[bi]] = static_cast<int>(bi);
         }
 
         skel.bones.resize(srcSkin.joints.size());
@@ -609,6 +609,10 @@ Entity GltfLoader::InstantiateIntoWorld(World& world, const GltfAsset& asset, co
             mr.meshPath = prim.key;
             mr.material = prim.material;
         } else if (node.primitiveIndices.size() > 1) {
+            Uuid animUuid{};
+            if (const auto* eTag = world.GetComponent<TagComponent>(e)) {
+                animUuid = eTag->uuid;
+            }
             for (std::uint32_t pIdx : node.primitiveIndices) {
                 const auto& prim = asset.primitives[pIdx];
                 Entity sub = world.CreateEntity(node.name + "_Prim" + std::to_string(pIdx));
@@ -616,6 +620,11 @@ Entity GltfLoader::InstantiateIntoWorld(World& world, const GltfAsset& asset, co
                 auto& mr = world.AddComponent<MeshRendererComponent>(sub);
                 mr.meshPath = prim.key;
                 mr.material = prim.material;
+                if (node.skinIndex >= 0 && !asset.skeletons.empty()) {
+                    auto& link = world.AddComponent<SkeletonLinkComponent>(sub);
+                    link.animatorEntity = e;
+                    link.animatorUuid = animUuid;
+                }
             }
         }
     }
@@ -1007,6 +1016,176 @@ bool GltfLoader::WriteProceduralSkinnedGlb(const std::string& outputPath) {
 
     tinygltf::Scene scene;
     scene.name = "SkinnedScene";
+    scene.nodes = { 0, 1 };
+    model.scenes.push_back(scene);
+    model.defaultScene = 0;
+
+    FileSystem::EnsureDirectory(fs::u8path(outputPath).parent_path().u8string());
+    tinygltf::TinyGLTF writer;
+    return writer.WriteGltfSceneToFile(&model, outputPath, true, true, false, true);
+}
+
+bool GltfLoader::WriteProceduralMultiPrimSkinnedGlb(const std::string& outputPath) {
+    tinygltf::Model model;
+    model.asset.version = "2.0";
+    model.asset.generator = "VIPTERRA MultiPrimSkinnedGen";
+
+    // 下半段与上半段分别拆分为 2 个不同材质 Primitive，挂在同一蒙皮节点下
+    MeshData lowerMesh = ProceduralMesh::CreateCylinder(0.28f, 0.9f, 16);
+    for (auto& v : lowerMesh.vertices) v.position.y += 0.45f;
+    lowerMesh.RecomputeBounds();
+
+    MeshData upperMesh = ProceduralMesh::CreateCylinder(0.24f, 0.9f, 16);
+    for (auto& v : upperMesh.vertices) v.position.y += 1.35f;
+    upperMesh.RecomputeBounds();
+
+    tinygltf::Buffer bin;
+    auto append = [&](const void* data, std::size_t bytes, int target) -> int {
+        while (bin.data.size() % 4 != 0) bin.data.push_back(0);
+        const std::size_t off = bin.data.size();
+        const auto* ptr = static_cast<const std::uint8_t*>(data);
+        bin.data.insert(bin.data.end(), ptr, ptr + bytes);
+        tinygltf::BufferView bv;
+        bv.buffer = 0; bv.byteOffset = off; bv.byteLength = bytes; bv.target = target;
+        const int idx = static_cast<int>(model.bufferViews.size());
+        model.bufferViews.push_back(bv);
+        return idx;
+    };
+    auto makeAcc = [&](int bv, int compType, std::size_t count, int type) -> int {
+        tinygltf::Accessor acc;
+        acc.bufferView = bv; acc.componentType = compType; acc.count = count; acc.type = type;
+        const int idx = static_cast<int>(model.accessors.size());
+        model.accessors.push_back(acc);
+        return idx;
+    };
+
+    auto buildPrim = [&](const MeshData& md, int matIdx) -> tinygltf::Primitive {
+        std::vector<Vec3> pos, nrm, morphD;
+        std::vector<Vec2> uv;
+        std::vector<Vec4> tan, wgt;
+        std::vector<std::uint16_t> jnt;
+        pos.reserve(md.vertices.size());
+        nrm.reserve(md.vertices.size());
+        uv.reserve(md.vertices.size());
+        tan.reserve(md.vertices.size());
+        wgt.reserve(md.vertices.size());
+        morphD.reserve(md.vertices.size());
+        jnt.reserve(md.vertices.size() * 4);
+        for (const auto& v : md.vertices) {
+            pos.push_back(v.position);
+            nrm.push_back(v.normal);
+            uv.push_back(v.texCoord);
+            tan.push_back(v.tangent);
+            morphD.push_back(Vec3(0.0f, v.position.y * 0.2f, 0.0f));
+            const float h = v.position.y;
+            if (h < 0.6f) {
+                wgt.emplace_back(0.6f, 0.4f, 0.0f, 0.0f);
+            } else if (h < 1.2f) {
+                wgt.emplace_back(0.0f, 0.5f, 0.5f, 0.0f);
+            } else {
+                wgt.emplace_back(0.0f, 0.15f, 0.85f, 0.0f);
+            }
+            jnt.push_back(0); jnt.push_back(1); jnt.push_back(2); jnt.push_back(0);
+        }
+
+        const int bvP = append(pos.data(), pos.size() * sizeof(Vec3), TINYGLTF_TARGET_ARRAY_BUFFER);
+        const int bvN = append(nrm.data(), nrm.size() * sizeof(Vec3), TINYGLTF_TARGET_ARRAY_BUFFER);
+        const int bvU = append(uv.data(), uv.size() * sizeof(Vec2), TINYGLTF_TARGET_ARRAY_BUFFER);
+        const int bvT = append(tan.data(), tan.size() * sizeof(Vec4), TINYGLTF_TARGET_ARRAY_BUFFER);
+        const int bvJ = append(jnt.data(), jnt.size() * sizeof(std::uint16_t), TINYGLTF_TARGET_ARRAY_BUFFER);
+        const int bvW = append(wgt.data(), wgt.size() * sizeof(Vec4), TINYGLTF_TARGET_ARRAY_BUFFER);
+        const int bvM = append(morphD.data(), morphD.size() * sizeof(Vec3), TINYGLTF_TARGET_ARRAY_BUFFER);
+        const int bvI = append(md.indices.data(), md.indices.size() * sizeof(std::uint32_t), TINYGLTF_TARGET_ELEMENT_ARRAY_BUFFER);
+
+        const int aP = makeAcc(bvP, TINYGLTF_COMPONENT_TYPE_FLOAT, pos.size(), TINYGLTF_TYPE_VEC3);
+        model.accessors[aP].minValues = { md.bounds.min.x, md.bounds.min.y, md.bounds.min.z };
+        model.accessors[aP].maxValues = { md.bounds.max.x, md.bounds.max.y, md.bounds.max.z };
+        const int aN = makeAcc(bvN, TINYGLTF_COMPONENT_TYPE_FLOAT, nrm.size(), TINYGLTF_TYPE_VEC3);
+        const int aU = makeAcc(bvU, TINYGLTF_COMPONENT_TYPE_FLOAT, uv.size(), TINYGLTF_TYPE_VEC2);
+        const int aT = makeAcc(bvT, TINYGLTF_COMPONENT_TYPE_FLOAT, tan.size(), TINYGLTF_TYPE_VEC4);
+        const int aJ = makeAcc(bvJ, TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT, pos.size(), TINYGLTF_TYPE_VEC4);
+        const int aW = makeAcc(bvW, TINYGLTF_COMPONENT_TYPE_FLOAT, wgt.size(), TINYGLTF_TYPE_VEC4);
+        const int aM = makeAcc(bvM, TINYGLTF_COMPONENT_TYPE_FLOAT, morphD.size(), TINYGLTF_TYPE_VEC3);
+        const int aI = makeAcc(bvI, TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT, md.indices.size(), TINYGLTF_TYPE_SCALAR);
+
+        tinygltf::Primitive prim;
+        prim.attributes["POSITION"] = aP;
+        prim.attributes["NORMAL"] = aN;
+        prim.attributes["TEXCOORD_0"] = aU;
+        prim.attributes["TANGENT"] = aT;
+        prim.attributes["JOINTS_0"] = aJ;
+        prim.attributes["WEIGHTS_0"] = aW;
+        prim.targets.push_back({ {"POSITION", aM} });
+        prim.indices = aI;
+        prim.material = matIdx;
+        prim.mode = TINYGLTF_MODE_TRIANGLES;
+        return prim;
+    };
+
+    tinygltf::Material matLower, matUpper;
+    matLower.name = "LowerArmor";
+    matLower.pbrMetallicRoughness.baseColorFactor = { 0.85, 0.35, 0.25, 1.0 };
+    matLower.pbrMetallicRoughness.roughnessFactor = 0.45;
+    matUpper.name = "UpperArmor";
+    matUpper.pbrMetallicRoughness.baseColorFactor = { 0.25, 0.78, 0.92, 1.0 };
+    matUpper.pbrMetallicRoughness.roughnessFactor = 0.30;
+    model.materials = { matLower, matUpper };
+
+    tinygltf::Mesh gltfMesh;
+    gltfMesh.name = "MultiPrimSkinnedRig";
+    gltfMesh.primitives.push_back(buildPrim(lowerMesh, 0));
+    gltfMesh.primitives.push_back(buildPrim(upperMesh, 1));
+    model.meshes.push_back(std::move(gltfMesh));
+
+    const Mat4 ibm[3] = {
+        glm::translate(Mat4(1.0f), Vec3(0.0f,  0.0f, 0.0f)),
+        glm::translate(Mat4(1.0f), Vec3(0.0f, -0.6f, 0.0f)),
+        glm::translate(Mat4(1.0f), Vec3(0.0f, -1.2f, 0.0f))
+    };
+    const float times[3] = { 0.0f, 0.3f, 0.6f };
+    const Quat q0 = glm::quat(glm::radians(Vec3(0.0f, 0.0f, 0.0f)));
+    const Quat q1 = glm::quat(glm::radians(Vec3(0.0f, 0.0f, 70.0f)));
+    const float rots[12] = { q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w, q0.x, q0.y, q0.z, q0.w };
+
+    const int bvIbm = append(ibm, sizeof(ibm), 0);
+    const int bvT = append(times, sizeof(times), 0);
+    const int bvR = append(rots, sizeof(rots), 0);
+    const int aIbm = makeAcc(bvIbm, TINYGLTF_COMPONENT_TYPE_FLOAT, 3, TINYGLTF_TYPE_MAT4);
+    const int aT = makeAcc(bvT, TINYGLTF_COMPONENT_TYPE_FLOAT, 3, TINYGLTF_TYPE_SCALAR);
+    model.accessors[aT].minValues = { 0.0 };
+    model.accessors[aT].maxValues = { 0.6 };
+    const int aR = makeAcc(bvR, TINYGLTF_COMPONENT_TYPE_FLOAT, 3, TINYGLTF_TYPE_VEC4);
+    model.buffers.push_back(std::move(bin));
+
+    tinygltf::Node meshNode, nRoot, nTorso, nArm;
+    meshNode.name = "MultiPrimSkinnedRig";
+    meshNode.mesh = 0;
+    meshNode.skin = 0;
+    meshNode.scale = { 1.2, 1.2, 1.2 };
+    nRoot.name = "Root"; nRoot.translation = {0.0, 0.0, 0.0}; nRoot.children = {2};
+    nTorso.name = "Torso"; nTorso.translation = {0.0, 0.6, 0.0}; nTorso.children = {3};
+    nArm.name = "Arm"; nArm.translation = {0.0, 0.6, 0.0};
+    model.nodes = { meshNode, nRoot, nTorso, nArm };
+
+    tinygltf::Skin skin;
+    skin.name = "MultiPrimSkeleton";
+    skin.joints = { 1, 2, 3 };
+    skin.skeleton = 1;
+    skin.inverseBindMatrices = aIbm;
+    model.skins.push_back(skin);
+
+    tinygltf::Animation anim;
+    anim.name = "Action";
+    tinygltf::AnimationSampler smp;
+    smp.input = aT; smp.output = aR; smp.interpolation = "LINEAR";
+    anim.samplers.push_back(smp);
+    tinygltf::AnimationChannel ch;
+    ch.sampler = 0; ch.target_node = 3; ch.target_path = "rotation";
+    anim.channels.push_back(ch);
+    model.animations.push_back(anim);
+
+    tinygltf::Scene scene;
+    scene.name = "MultiPrimScene";
     scene.nodes = { 0, 1 };
     model.scenes.push_back(scene);
     model.defaultScene = 0;

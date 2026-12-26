@@ -11,6 +11,7 @@
  */
 
 #include "vipterra/renderer/SceneRenderer.h"
+#include "vipterra/animation/AnimationSystem.h"
 #include "vipterra/asset/HdriLoader.h"
 #include "vipterra/core/FileSystem.h"
 #include "vipterra/core/Log.h"
@@ -2075,6 +2076,7 @@ void SceneRenderer::RenderScene(
     // 7. 重置可复用帧收集容器（稳态零堆分配）
     m_frameObjects.clear();
     m_frameBones.clear();
+    m_frameAnimBoneBase.clear();
     m_frameAutoInstances.clear();
     m_opaqueDraws.clear();
     m_blendDraws.clear();
@@ -2144,7 +2146,8 @@ void SceneRenderer::RenderScene(
 
         const GpuMesh* gpuMesh = nullptr;
         bool isMorph = false;
-        const auto* anim = world.GetComponent<AnimatorComponent>(e);
+        const Entity animEnt = AnimationSystem::ResolveAnimatorEntity(world, e, false);
+        const auto* anim = world.GetComponent<AnimatorComponent>(animEnt);
         if (anim && !anim->morphWeights.empty()) {
             const std::string resolvedKey = (!meshKey.empty()) ? meshKey : AssetManager::PrimitiveKey(mr->primitive);
             const auto cpuMesh = m_assets->GetMesh(resolvedKey, mr->primitive);
@@ -2172,9 +2175,16 @@ void SceneRenderer::RenderScene(
 
         std::uint32_t boneBase = kNoSkinBoneBase;
         if (anim && !anim->boneMatrices.empty()) {
-            boneBase = static_cast<std::uint32_t>(m_frameBones.size());
-            const std::size_t count = std::min<std::size_t>(anim->boneMatrices.size(), 128u);
-            m_frameBones.insert(m_frameBones.end(), anim->boneMatrices.begin(), anim->boneMatrices.begin() + count);
+            const std::uint64_t animKey = animEnt.Pack();
+            auto bIt = m_frameAnimBoneBase.find(animKey);
+            if (bIt != m_frameAnimBoneBase.end()) {
+                boneBase = bIt->second;
+            } else {
+                boneBase = static_cast<std::uint32_t>(m_frameBones.size());
+                const std::size_t count = std::min<std::size_t>(anim->boneMatrices.size(), 128u);
+                m_frameBones.insert(m_frameBones.end(), anim->boneMatrices.begin(), anim->boneMatrices.begin() + count);
+                m_frameAnimBoneBase.emplace(animKey, boneBase);
+            }
             ++m_stats.skinnedMeshCount;
             if (inMainView) ++m_stats.skinnedVisibleCount;
         }

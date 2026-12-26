@@ -380,6 +380,7 @@ private:
     std::vector<GpuVertex> m_vertexPackScratch;
     std::vector<ObjectGpuData> m_frameObjects;
     std::vector<Mat4> m_frameBones;
+    std::unordered_map<std::uint64_t, std::uint32_t> m_frameAnimBoneBase;
     std::vector<InstanceGpuData> m_frameAutoInstances;
     std::vector<DrawItem> m_opaqueDraws;
     std::vector<DrawItem> m_blendDraws;
