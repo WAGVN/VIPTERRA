@@ -10,7 +10,9 @@
 
 #include "vipterra/core/Types.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -142,5 +144,157 @@ struct AnimationClip {
     std::vector<AnimChannel> channels;
     std::vector<AnimNotifyEvent> events;
 };
+
+/// 逐骨骼权重遮罩（[0..1]）
+struct AnimBoneMask {
+    std::vector<float> boneWeights;
+};
+
+/// 1D 混合空间（如 Idle/Walk/Run 按速度参数线性混合）
+struct AnimBlendSpace1D {
+    struct Sample {
+        float param = 0.0f;
+        std::string clipName;
+    };
+    std::vector<Sample> samples;
+};
+
+/// 2D 混合空间（如 Strafe/Forward 按二维反距离权重混合）
+struct AnimBlendSpace2D {
+    struct Sample {
+        Vec2 param{0.0f};
+        std::string clipName;
+    };
+    std::vector<Sample> samples;
+};
+
+/// 动画状态机转换条件
+struct AnimStateTransition {
+    enum class Op : std::uint8_t {
+        Greater = 0,
+        Less = 1,
+        EqualBool = 2
+    };
+    std::string fromState;
+    std::string toState;
+    std::string paramName;
+    Op op = Op::Greater;
+    float threshold = 0.0f;
+    bool boolExpected = true;
+    float blendDuration = 0.2f;
+};
+
+struct AnimStateNode {
+    std::string name;
+    std::string clipName;
+    bool loop = true;
+    bool useBlendSpace1D = false;
+    AnimBlendSpace1D blend1D;
+    std::string blendParamX;
+    bool useBlendSpace2D = false;
+    AnimBlendSpace2D blend2D;
+    std::string blendParamY;
+};
+
+struct AnimStateMachine {
+    std::string activeState;
+    std::vector<AnimStateNode> states;
+    std::vector<AnimStateTransition> transitions;
+    std::unordered_map<std::string, float> floatParams;
+    std::unordered_map<std::string, bool> boolParams;
+};
+
+/// 最小三元法 48-bit 压缩四元数（2-bit 最大分量索引 + 3 个 15-bit 有符号量化分量，6 字节 vs 16 字节）
+struct CompressedQuat48 {
+    std::uint8_t data[6]{};
+
+    static CompressedQuat48 Pack(Quat q) noexcept {
+        q = glm::normalize(q);
+        const float comp[4] = {q.x, q.y, q.z, q.w};
+        int maxIdx = 0;
+        float maxAbs = std::abs(comp[0]);
+        for (int i = 1; i < 4; ++i) {
+            if (std::abs(comp[i]) > maxAbs) {
+                maxAbs = std::abs(comp[i]);
+                maxIdx = i;
+            }
+        }
+        const float sign = (comp[maxIdx] < 0.0f) ? -1.0f : 1.0f;
+        constexpr float kInvMax = 1.41421356237f; // sqrt(2)
+        std::uint16_t q15[3]{};
+        int outI = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (i == maxIdx) continue;
+            const float norm = std::clamp(comp[i] * sign * kInvMax, -1.0f, 1.0f);
+            const int iv = static_cast<int>(std::lround((norm * 0.5f + 0.5f) * 32767.0f));
+            q15[outI++] = static_cast<std::uint16_t>(std::clamp(iv, 0, 32767));
+        }
+        const std::uint64_t packed =
+            (static_cast<std::uint64_t>(maxIdx) & 3ULL) |
+            (static_cast<std::uint64_t>(q15[0]) << 2) |
+            (static_cast<std::uint64_t>(q15[1]) << 17) |
+            (static_cast<std::uint64_t>(q15[2]) << 32);
+        CompressedQuat48 out;
+        for (int b = 0; b < 6; ++b) {
+            out.data[b] = static_cast<std::uint8_t>((packed >> (b * 8)) & 0xFFu);
+        }
+        return out;
+    }
+
+    Quat Unpack() const noexcept {
+        std::uint64_t packed = 0;
+        for (int b = 0; b < 6; ++b) {
+            packed |= (static_cast<std::uint64_t>(data[b]) << (b * 8));
+        }
+        const int maxIdx = static_cast<int>(packed & 3ULL);
+        const std::uint16_t q15[3] = {
+            static_cast<std::uint16_t>((packed >> 2) & 0x7FFFu),
+            static_cast<std::uint16_t>((packed >> 17) & 0x7FFFu),
+            static_cast<std::uint16_t>((packed >> 32) & 0x7FFFu)
+        };
+        constexpr float kMaxVal = 0.70710678118f; // 1/sqrt(2)
+        float comp[4]{};
+        float sumSq = 0.0f;
+        int inI = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (i == maxIdx) continue;
+            const float u01 = static_cast<float>(q15[inI++]) / 32767.0f;
+            const float v = (u01 * 2.0f - 1.0f) * kMaxVal;
+            comp[i] = v;
+            sumSq += v * v;
+        }
+        comp[maxIdx] = std::sqrt(std::max(0.0f, 1.0f - sumSq));
+        return glm::normalize(Quat(comp[3], comp[0], comp[1], comp[2]));
+    }
+};
+
+struct CompressedAnimChannel {
+    int boneIndex = -1;
+    AnimTargetProperty property = AnimTargetProperty::Translation;
+    Vec3 boundsMin{0.0f};
+    Vec3 boundsExtent{1.0f};
+    std::vector<std::uint16_t> timesU16; // 归一化 [0..duration]
+    std::vector<std::uint16_t> vec3U16;  // Translation/Scale 每帧 3 个 uint16
+    std::vector<CompressedQuat48> rots48;
+};
+
+struct CompressedAnimClip {
+    std::string name;
+    float duration = 0.0f;
+    std::vector<CompressedAnimChannel> channels;
+
+    std::size_t ApproxBytes() const noexcept {
+        std::size_t total = sizeof(*this);
+        for (const auto& c : channels) {
+            total += sizeof(c) + c.timesU16.size() * sizeof(std::uint16_t) +
+                     c.vec3U16.size() * sizeof(std::uint16_t) +
+                     c.rots48.size() * sizeof(CompressedQuat48);
+        }
+        return total;
+    }
+};
+
+CompressedAnimClip CompressAnimationClip(const AnimationClip& src);
+void SampleCompressedClip(const CompressedAnimClip& clip, float timeSec, std::vector<PoseTrs>& outPose);
 
 } // namespace vipterra

@@ -13,10 +13,31 @@
 
 namespace vipterra {
 
+class PhysicsWorld;
+
 class AnimationSystem {
 public:
-    /// 每帧评估全部实体的 AnimatorComponent，计算蒙皮矩阵并更新 BoneAttachmentComponent 挂点
-    void Update(World& world, AssetManager& assets, float deltaTime);
+    /// 每帧并行评估全部实体的 AnimatorComponent，计算蒙皮矩阵并更新 BoneAttachmentComponent 挂点
+    void Update(
+        World& world,
+        AssetManager& assets,
+        float deltaTime,
+        const PhysicsWorld* physics = nullptr,
+        const Vec3* cameraPosOverride = nullptr
+    );
+
+    /// 解析 2-Bone IK（余弦定理 + Pole 扭转对齐）并刷新子树模型矩阵
+    static void SolveTwoBoneIK(
+        std::vector<Mat4>& boneModelMatrices,
+        const Skeleton& skel,
+        const Mat4& entityWorld,
+        int rootIdx,
+        int midIdx,
+        int endIdx,
+        const Vec3& targetWorldPos,
+        const Vec3& poleWorldPos,
+        float weight = 1.0f
+    );
 
     /// 获取指定动画实体上某骨骼当前的世界空间变换矩阵（可供武器/头盔挂载与游戏查询）
     static bool GetBoneWorldMatrix(

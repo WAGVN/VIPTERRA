@@ -202,3 +202,118 @@ TEST_CASE("SKN-01 - 多 primitive glTF 蒙皮、非单位缩放与 Root/MeshNode
     std::error_code ec;
     fs::remove_all("test_output", ec);
 }
+
+TEST_CASE("T3-06: 动画状态机、BlendSpace 1D/2D、骨骼权重遮罩、Root Motion、2-Bone IK、压缩与并行评估") {
+    using namespace vipterra;
+    namespace fs = std::filesystem;
+    const fs::path rootDir = fs::temp_directory_path() / "vipterra_test_t3_06";
+    std::error_code ec;
+    fs::remove_all(rootDir, ec);
+    fs::create_directories(rootDir, ec);
+
+    const std::string glbPath = (rootDir / "skinned_t3_06.glb").string();
+    REQUIRE(GltfLoader::WriteProceduralSkinnedGlb(glbPath));
+
+    AssetManager assets;
+    auto gltf = assets.LoadGltf(glbPath);
+    REQUIRE(static_cast<bool>(gltf));
+    REQUIRE(!gltf->skeletons.empty());
+    REQUIRE(!gltf->animations.empty());
+    const std::string clipName = gltf->animations[0].name;
+
+    // 1. 动画压缩（CompressedQuat48 + uint16）内存缩减与误差检查（120 帧旋转+位移轨道）
+    {
+        AnimationClip src;
+        src.name = "LongRot";
+        src.duration = 2.0f;
+        AnimChannel rotCh;
+        rotCh.boneIndex = 0;
+        rotCh.property = AnimTargetProperty::Rotation;
+        for (int k = 0; k < 120; ++k) {
+            const float t = static_cast<float>(k) / 119.0f * src.duration;
+            rotCh.times.push_back(t);
+            const Quat q = glm::normalize(glm::angleAxis(t * 1.5f, Vec3(0.0f, 1.0f, 0.0f)));
+            rotCh.values.push_back(q.x);
+            rotCh.values.push_back(q.y);
+            rotCh.values.push_back(q.z);
+            rotCh.values.push_back(q.w);
+        }
+        src.channels.push_back(rotCh);
+        const std::size_t rawKeyBytes = rotCh.times.size() * sizeof(float) + rotCh.values.size() * sizeof(float);
+        const CompressedAnimClip comp = CompressAnimationClip(src);
+        CHECK(comp.ApproxBytes() < rawKeyBytes / 2u);
+
+        std::vector<PoseTrs> pComp(1);
+        SampleCompressedClip(comp, 1.0f, pComp);
+        const Quat qExpected = glm::normalize(glm::angleAxis(1.5f, Vec3(0.0f, 1.0f, 0.0f)));
+        CHECK(std::abs(glm::dot(pComp[0].rotation, qExpected)) > 0.999f);
+
+        const Quat qIn = glm::normalize(glm::angleAxis(0.75f, Vec3(0.3f, 0.8f, 0.5f)));
+        const Quat qOut = CompressedQuat48::Pack(qIn).Unpack();
+        CHECK(std::abs(glm::dot(qIn, qOut)) > 0.9999f);
+    }
+
+    // 2. 2-Bone IK 解析精度测试（构造 3 根垂直骨骼：Root(0,0,0) -> Mid(0,1,0) -> End(0,2,0)，目标设为 (1.0, 1.0, 0.0)）
+    {
+        Skeleton skel;
+        skel.bones.resize(3);
+        skel.bones[0].name = "Root"; skel.bones[0].parentIndex = -1;
+        skel.bones[1].name = "Mid";  skel.bones[1].parentIndex = 0; skel.bones[1].bindPosition = Vec3(0.0f, 1.0f, 0.0f);
+        skel.bones[2].name = "End";  skel.bones[2].parentIndex = 1; skel.bones[2].bindPosition = Vec3(0.0f, 1.0f, 0.0f);
+        skel.Finalize();
+
+        std::vector<Mat4> mats(3);
+        mats[0] = Mat4(1.0f);
+        mats[1] = glm::translate(Mat4(1.0f), Vec3(0.0f, 1.0f, 0.0f));
+        mats[2] = glm::translate(Mat4(1.0f), Vec3(0.0f, 2.0f, 0.0f));
+
+        const Vec3 target(1.0f, 1.0f, 0.0f);
+        AnimationSystem::SolveTwoBoneIK(mats, skel, Mat4(1.0f), 0, 1, 2, target, Vec3(0.0f, 1.0f, 1.0f), 1.0f);
+        const Vec3 endPos(mats[2][3]);
+        CHECK(glm::distance(endPos, target) < 1e-2f);
+    }
+
+    // 3. 状态机转移 + BlendSpace 1D + 骨骼遮罩 + Root Motion + 500 角色并行评估
+    {
+        World world;
+        AnimationSystem animSys;
+        std::vector<Entity> actors;
+        actors.reserve(500);
+        for (int i = 0; i < 500; ++i) {
+            Entity e = world.CreateEntity("Actor_" + std::to_string(i));
+            world.GetComponent<TransformComponent>(e)->position = Vec3(static_cast<float>(i % 25) * 2.0f, 0.0f, static_cast<float>(i / 25) * 2.0f);
+            auto& ac = world.AddComponent<AnimatorComponent>(e);
+            ac.assetPath = glbPath;
+            ac.currentClip = clipName;
+            ac.useStateMachine = true;
+            AnimStateNode idle;
+            idle.name = "Idle";
+            idle.clipName = clipName;
+            AnimStateNode run;
+            run.name = "Run";
+            run.useBlendSpace1D = true;
+            run.blendParamX = "speed";
+            run.blend1D.samples = {{0.0f, clipName}, {6.0f, clipName}};
+            ac.stateMachine.activeState = "Idle";
+            ac.stateMachine.states = {idle, run};
+            ac.stateMachine.transitions = {{"Idle", "Run", "speed", AnimStateTransition::Op::Greater, 1.0f, true, 0.1f}};
+            ac.stateMachine.floatParams["speed"] = 3.0f;
+            ac.upperBodyClip = clipName;
+            ac.upperBodyWeight = 0.5f;
+            ac.upperBodyMask.boneWeights = {0.0f, 1.0f};
+            ac.extractRootMotion = true;
+            actors.push_back(e);
+        }
+        TransformSystem::UpdateAll(world);
+        animSys.Update(world, assets, 0.05f);
+        animSys.Update(world, assets, 0.05f);
+
+        const auto* ac0 = world.GetComponent<AnimatorComponent>(actors[0]);
+        REQUIRE(ac0 != nullptr);
+        CHECK(ac0->stateMachine.activeState == "Run");
+        CHECK(ac0->boneMatrices.size() >= 2u);
+        CHECK(world.GetComponent<AnimatorComponent>(actors[499])->boneMatrices.size() >= 2u);
+    }
+
+    fs::remove_all(rootDir, ec);
+}

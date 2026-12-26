@@ -590,6 +590,37 @@ int main(int argc, char** argv) {
         ));
     }
 
+    // 6e. 500 骨骼角色并行动画评估基准（状态机 + 混合 + 蒙皮矩阵）
+    if (wantsBench("Anim")) {
+        fs::create_directories("test_output/bench");
+        const std::string animGlb = "test_output/bench/bench_anim500.glb";
+        if (GltfLoader::WriteProceduralSkinnedGlb(animGlb)) {
+            AssetManager assets;
+            World aw;
+            AnimationSystem animSys;
+            for (int i = 0; i < 500; ++i) {
+                Entity e = aw.CreateEntity("Anim_" + std::to_string(i));
+                aw.GetComponent<TransformComponent>(e)->position = Vec3(static_cast<float>(i % 25) * 2.0f, 0.0f, static_cast<float>(i / 25) * 2.0f);
+                auto& ac = aw.AddComponent<AnimatorComponent>(e);
+                ac.assetPath = animGlb;
+            }
+            TransformSystem::UpdateAll(aw);
+            animSys.Update(aw, assets, 0.016f); // 预热加载资产
+            std::vector<double> animSamples;
+            for (int r = 0; r < repeats; ++r) {
+                animSamples.push_back(MeasureMs([&]() {
+                    animSys.Update(aw, assets, 0.016f);
+                }));
+            }
+            metrics.push_back(MakeMetricFromSamples(
+                "Anim.Eval500Actors",
+                animSamples,
+                FrameProfiler::GetProcessRssBytes(),
+                "500 skinned actors, JobSystem::ParallelFor"
+            ));
+        }
+    }
+
     // 7. 无头渲染压力基准（500 静态网格 + 60 真实骨骼蒙皮 + 16 光源 + 10k 静态收集）
     if (!cpuOnly && (wantsBench("Render") || wantsBench("Scale5k"))) {
         VulkanContext vk;

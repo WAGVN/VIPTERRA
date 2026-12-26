@@ -403,6 +403,40 @@ struct AnimatorComponent {
     float lookAtWeight = 0.85f;
     float lookAtMaxAngleDeg = 60.0f;
 
+    // 动画状态机、骨骼权重遮罩、叠加层、根运动提取与 2-Bone / Foot IK
+    bool useStateMachine = false;
+    AnimStateMachine stateMachine;
+    AnimBoneMask upperBodyMask;
+    std::string additiveClip;
+    float additiveTime = 0.0f;
+    float additiveWeight = 0.0f;
+    AnimBoneMask additiveMask;
+
+    bool extractRootMotion = false;
+    std::string rootMotionBoneName;
+    Vec3 rootMotionDeltaPos{0.0f};
+    Quat rootMotionDeltaRot{1.0f, 0.0f, 0.0f, 0.0f};
+    Vec3 prevRootBonePos{0.0f};
+    Quat prevRootBoneRot{1.0f, 0.0f, 0.0f, 0.0f};
+    bool hasPrevRootPose = false;
+
+    struct TwoBoneIkRequest {
+        bool enabled = false;
+        std::string rootBone;
+        std::string midBone;
+        std::string endBone;
+        Vec3 targetWorldPos{0.0f};
+        Vec3 poleWorldPos{0.0f, 0.0f, 1.0f};
+        float weight = 1.0f;
+    };
+    std::vector<TwoBoneIkRequest> ikChains;
+    bool enableFootIk = false;
+    std::string leftFootBone;
+    std::string rightFootBone;
+    float footRayHeight = 0.6f;
+    float footRayDepth = 0.6f;
+    std::uint32_t lodFrameSkip = 1u;
+
     // 运行期由 AnimationSystem 计算（供 GPU 蒙皮与 BoneAttachment 读取）
     std::vector<std::string> boneNames;
     std::vector<Mat4> boneMatrices;
