@@ -10,10 +10,124 @@
 #include "vipterra/core/FileSystem.h"
 #include "vipterra/core/JobSystem.h"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstring>
 #include <vector>
 
 namespace vipterra {
+
+namespace {
+const float* GetExactSrgbToLinearLut() noexcept {
+    static std::array<float, 256> s_lut{};
+    static bool s_inited = false;
+    if (!s_inited) {
+        for (int i = 0; i < 256; ++i) {
+            const double c = static_cast<double>(i) / 255.0;
+            const double lin = (c <= 0.04045) ? (c / 12.92) : std::pow((c + 0.055) / 1.055, 2.4);
+            s_lut[static_cast<std::size_t>(i)] = static_cast<float>(lin);
+        }
+        s_inited = true;
+    }
+    return s_lut.data();
+}
+
+const std::uint8_t* GetExactLinearToSrgbLut4096() noexcept {
+    static std::array<std::uint8_t, 4096> s_lut{};
+    static bool s_inited = false;
+    if (!s_inited) {
+        for (int i = 0; i < 4096; ++i) {
+            const double l = static_cast<double>(i) / 4095.0;
+            const double enc = (l <= 0.0031308) ? (12.92 * l) : (1.055 * std::pow(l, 1.0 / 2.4) - 0.055);
+            s_lut[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(std::lround(std::clamp(enc, 0.0, 1.0) * 255.0));
+        }
+        s_inited = true;
+    }
+    return s_lut.data();
+}
+} // namespace
+
+void ImageDataRGBA8::BuildMipLevel(
+    const std::uint8_t* src,
+    int srcW,
+    int srcH,
+    std::vector<std::uint8_t>& dst,
+    int dstW,
+    int dstH,
+    bool isSrgb,
+    bool isNormalMap
+) {
+    dst.resize(static_cast<std::size_t>(dstW) * dstH * 4u);
+    const float* srgbLut = isSrgb ? GetExactSrgbToLinearLut() : nullptr;
+    const std::uint8_t* encLut = isSrgb ? GetExactLinearToSrgbLut4096() : nullptr;
+
+    for (int y = 0; y < dstH; ++y) {
+        const int sy0 = std::min(srcH - 1, y * 2);
+        const int sy1 = std::min(srcH - 1, sy0 + 1);
+        for (int x = 0; x < dstW; ++x) {
+            const int sx0 = std::min(srcW - 1, x * 2);
+            const int sx1 = std::min(srcW - 1, sx0 + 1);
+
+            const std::uint8_t* p00 = src + (static_cast<std::size_t>(sy0) * srcW + sx0) * 4u;
+            const std::uint8_t* p10 = src + (static_cast<std::size_t>(sy0) * srcW + sx1) * 4u;
+            const std::uint8_t* p01 = src + (static_cast<std::size_t>(sy1) * srcW + sx0) * 4u;
+            const std::uint8_t* p11 = src + (static_cast<std::size_t>(sy1) * srcW + sx1) * 4u;
+            std::uint8_t* out = dst.data() + (static_cast<std::size_t>(y) * dstW + x) * 4u;
+
+            if (isNormalMap) {
+                Vec3 nSum(0.0f);
+                const std::uint8_t* pts[4] = {p00, p10, p01, p11};
+                for (int k = 0; k < 4; ++k) {
+                    nSum += Vec3(
+                        static_cast<float>(pts[k][0]) / 255.0f * 2.0f - 1.0f,
+                        static_cast<float>(pts[k][1]) / 255.0f * 2.0f - 1.0f,
+                        static_cast<float>(pts[k][2]) / 255.0f * 2.0f - 1.0f
+                    );
+                }
+                const float l2 = glm::dot(nSum, nSum);
+                const Vec3 n = (l2 > 1e-8f) ? (nSum * (1.0f / std::sqrt(l2))) : Vec3(0.0f, 0.0f, 1.0f);
+                out[0] = static_cast<std::uint8_t>(std::lround(std::clamp(n.x * 0.5f + 0.5f, 0.0f, 1.0f) * 255.0f));
+                out[1] = static_cast<std::uint8_t>(std::lround(std::clamp(n.y * 0.5f + 0.5f, 0.0f, 1.0f) * 255.0f));
+                out[2] = static_cast<std::uint8_t>(std::lround(std::clamp(n.z * 0.5f + 0.5f, 0.0f, 1.0f) * 255.0f));
+                out[3] = static_cast<std::uint8_t>((p00[3] + p10[3] + p01[3] + p11[3] + 2u) >> 2);
+            } else if (isSrgb) {
+                for (int c = 0; c < 3; ++c) {
+                    const float lin = 0.25f * (srgbLut[p00[c]] + srgbLut[p10[c]] + srgbLut[p01[c]] + srgbLut[p11[c]]);
+                    const int lutIdx = std::clamp(static_cast<int>(lin * 4095.0f + 0.5f), 0, 4095);
+                    out[c] = encLut[lutIdx];
+                }
+                out[3] = static_cast<std::uint8_t>((p00[3] + p10[3] + p01[3] + p11[3] + 2u) >> 2);
+            } else {
+                for (int c = 0; c < 4; ++c) {
+                    out[c] = static_cast<std::uint8_t>((p00[c] + p10[c] + p01[c] + p11[c] + 2u) >> 2);
+                }
+            }
+        }
+    }
+}
+
+void ImageDataRGBA8::GeneratePrebuiltMips(bool isNormalMap) {
+    prebuiltMips.clear();
+    if (!IsValid() || (width <= 1 && height <= 1)) return;
+    const std::uint32_t maxDim = static_cast<std::uint32_t>(std::max(width, height));
+    const std::uint32_t mipLevels = 1u + static_cast<std::uint32_t>(std::floor(std::log2(static_cast<double>(maxDim))));
+    if (mipLevels <= 1u) return;
+
+    prebuiltMips.resize(mipLevels - 1u);
+    const std::uint8_t* srcPtr = pixels.data();
+    int curW = width;
+    int curH = height;
+    for (std::uint32_t mip = 1u; mip < mipLevels; ++mip) {
+        MipLevelData& dst = prebuiltMips[mip - 1u];
+        dst.width = std::max(1, curW / 2);
+        dst.height = std::max(1, curH / 2);
+        BuildMipLevel(srcPtr, curW, curH, dst.pixels, dst.width, dst.height, srgb, isNormalMap);
+        srcPtr = dst.pixels.data();
+        curW = dst.width;
+        curH = dst.height;
+    }
+}
 
 namespace {
 bool IsBuiltinPrimitiveKey(const std::string& key) noexcept {
@@ -327,6 +441,9 @@ std::shared_ptr<const ImageDataRGBA8> AssetManager::GetTexture(const std::string
     try {
         ImageDataRGBA8 img;
         if (ImageIO::LoadImageRGBA8(lookupKey, img, srgb)) {
+            if (lookupKey.rfind("ui://", 0) != 0 && lookupKey.rfind("voxel://", 0) != 0) {
+                img.GeneratePrebuiltMips(false);
+            }
             auto ptr = std::make_shared<ImageDataRGBA8>(std::move(img));
             std::unique_lock<std::shared_mutex> wlock(m_mutex);
             m_lruTicks["tex:" + lookupKey] = m_accessClock.fetch_add(1, std::memory_order_relaxed);

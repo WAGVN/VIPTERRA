@@ -189,18 +189,6 @@ std::uint64_t HashMaterialUniformTail(const void* data, std::size_t sizeBytes) n
 }
 
 /// 生成供 CPU 线性化 sRGB 降采样 Mipmap 使用的 256 项查找表
-const float* GetSrgbToLinearLut() noexcept {
-    static float s_lut[256];
-    static bool s_inited = false;
-    if (!s_inited) {
-        for (int i = 0; i < 256; ++i) {
-            s_lut[i] = std::pow(static_cast<float>(i) / 255.0f, 2.2f);
-        }
-        s_inited = true;
-    }
-    return s_lut;
-}
-
 /// 将 80 字节 CPU 顶点压缩打包至 44 字节紧凑 GPU 顶点
 template <typename GpuVertT>
 void PackVerticesToGpu(const std::vector<Vertex>& src, std::vector<GpuVertT>& dst) {
@@ -239,64 +227,6 @@ void PackVerticesToGpu(const std::vector<Vertex>& src, std::vector<GpuVertT>& ds
         g.color[1] = static_cast<std::uint8_t>(std::lround(std::clamp(v.color.g, 0.0f, 1.0f) * 255.0f));
         g.color[2] = static_cast<std::uint8_t>(std::lround(std::clamp(v.color.b, 0.0f, 1.0f) * 255.0f));
         g.color[3] = static_cast<std::uint8_t>(std::lround(std::clamp(v.color.a, 0.0f, 1.0f) * 255.0f));
-    }
-}
-
-void BuildCpuMipLevel(
-    const std::uint8_t* src,
-    int srcW,
-    int srcH,
-    std::vector<std::uint8_t>& dst,
-    int dstW,
-    int dstH,
-    bool srgb,
-    bool isNormalMap
-) {
-    dst.resize(static_cast<std::size_t>(dstW) * dstH * 4u);
-    const float* srgbLut = srgb ? GetSrgbToLinearLut() : nullptr;
-
-    for (int y = 0; y < dstH; ++y) {
-        const int sy0 = std::min(srcH - 1, y * 2);
-        const int sy1 = std::min(srcH - 1, sy0 + 1);
-        for (int x = 0; x < dstW; ++x) {
-            const int sx0 = std::min(srcW - 1, x * 2);
-            const int sx1 = std::min(srcW - 1, sx0 + 1);
-
-            const std::uint8_t* p00 = src + (static_cast<std::size_t>(sy0) * srcW + sx0) * 4u;
-            const std::uint8_t* p10 = src + (static_cast<std::size_t>(sy0) * srcW + sx1) * 4u;
-            const std::uint8_t* p01 = src + (static_cast<std::size_t>(sy1) * srcW + sx0) * 4u;
-            const std::uint8_t* p11 = src + (static_cast<std::size_t>(sy1) * srcW + sx1) * 4u;
-            std::uint8_t* out = dst.data() + (static_cast<std::size_t>(y) * dstW + x) * 4u;
-
-            if (isNormalMap) {
-                Vec3 nSum(0.0f);
-                const std::uint8_t* pts[4] = {p00, p10, p01, p11};
-                for (int k = 0; k < 4; ++k) {
-                    nSum += Vec3(
-                        static_cast<float>(pts[k][0]) / 255.0f * 2.0f - 1.0f,
-                        static_cast<float>(pts[k][1]) / 255.0f * 2.0f - 1.0f,
-                        static_cast<float>(pts[k][2]) / 255.0f * 2.0f - 1.0f
-                    );
-                }
-                const float l2 = glm::dot(nSum, nSum);
-                const Vec3 n = (l2 > 1e-8f) ? (nSum * (1.0f / std::sqrt(l2))) : Vec3(0.0f, 0.0f, 1.0f);
-                out[0] = static_cast<std::uint8_t>(std::lround(std::clamp(n.x * 0.5f + 0.5f, 0.0f, 1.0f) * 255.0f));
-                out[1] = static_cast<std::uint8_t>(std::lround(std::clamp(n.y * 0.5f + 0.5f, 0.0f, 1.0f) * 255.0f));
-                out[2] = static_cast<std::uint8_t>(std::lround(std::clamp(n.z * 0.5f + 0.5f, 0.0f, 1.0f) * 255.0f));
-                out[3] = static_cast<std::uint8_t>((p00[3] + p10[3] + p01[3] + p11[3] + 2u) >> 2);
-            } else if (srgb) {
-                for (int c = 0; c < 3; ++c) {
-                    const float lin = 0.25f * (srgbLut[p00[c]] + srgbLut[p10[c]] + srgbLut[p01[c]] + srgbLut[p11[c]]);
-                    const float enc = std::pow(std::clamp(lin, 0.0f, 1.0f), 1.0f / 2.2f);
-                    out[c] = static_cast<std::uint8_t>(std::lround(enc * 255.0f));
-                }
-                out[3] = static_cast<std::uint8_t>((p00[3] + p10[3] + p01[3] + p11[3] + 2u) >> 2);
-            } else {
-                for (int c = 0; c < 4; ++c) {
-                    out[c] = static_cast<std::uint8_t>((p00[c] + p10[c] + p01[c] + p11[c] + 2u) >> 2);
-                }
-            }
-        }
     }
 }
 
@@ -1767,20 +1697,30 @@ nvrhi::TextureHandle SceneRenderer::GetOrUploadTextureEx(
 
     std::size_t totalBytes = static_cast<std::size_t>(img->width) * static_cast<std::size_t>(img->height) * 4u;
     if (mipLevels > 1u) {
-        std::vector<std::uint8_t> prevLevel = img->pixels;
-        std::vector<std::uint8_t> nextLevel;
-        int curW = img->width;
-        int curH = img->height;
-        for (std::uint32_t mip = 1; mip < mipLevels; ++mip) {
-            const int nextW = std::max(1, curW / 2);
-            const int nextH = std::max(1, curH / 2);
-            BuildCpuMipLevel(prevLevel.data(), curW, curH, nextLevel, nextW, nextH, hwSrgb, isNormalMap);
-            // 参数顺序：writeTexture(dest, arraySlice=0, mipLevel=mip, data, rowPitch)
-            m_uploadCmd->writeTexture(tex, 0, mip, nextLevel.data(), static_cast<std::size_t>(nextW) * 4u);
-            totalBytes += nextLevel.size();
-            prevLevel.swap(nextLevel);
-            curW = nextW;
-            curH = nextH;
+        if (!isNormalMap && img->srgb == hwSrgb && img->prebuiltMips.size() == static_cast<std::size_t>(mipLevels - 1u)) {
+            for (std::uint32_t mip = 1; mip < mipLevels; ++mip) {
+                const auto& m = img->prebuiltMips[mip - 1u];
+                m_uploadCmd->writeTexture(tex, 0, mip, m.pixels.data(), static_cast<std::size_t>(m.width) * 4u);
+                totalBytes += m.pixels.size();
+            }
+        } else {
+            // 零 Mip0 拷贝：第 1 级直接从 img->pixels.data() 下采样，后续级联复用 prevLevel
+            std::vector<std::uint8_t> prevLevel;
+            std::vector<std::uint8_t> nextLevel;
+            const std::uint8_t* srcPtr = img->pixels.data();
+            int curW = img->width;
+            int curH = img->height;
+            for (std::uint32_t mip = 1; mip < mipLevels; ++mip) {
+                const int nextW = std::max(1, curW / 2);
+                const int nextH = std::max(1, curH / 2);
+                ImageDataRGBA8::BuildMipLevel(srcPtr, curW, curH, nextLevel, nextW, nextH, hwSrgb, isNormalMap);
+                m_uploadCmd->writeTexture(tex, 0, mip, nextLevel.data(), static_cast<std::size_t>(nextW) * 4u);
+                totalBytes += nextLevel.size();
+                prevLevel.swap(nextLevel);
+                srcPtr = prevLevel.data();
+                curW = nextW;
+                curH = nextH;
+            }
         }
     }
     ++m_stats.gpuUploadsThisFrame;

@@ -646,6 +646,43 @@ int main(int argc, char** argv) {
                 s100kM.gpuMs = s100kStats.gpuTotalMs;
                 metrics.push_back(s100kM);
 
+                // 1K / 2K / 4K sRGB 纹理首次上传主线程耗时（验证 IEC LUT 与零 Mip0 拷贝）
+                for (int texDim : {1024, 2048, 4096}) {
+                    std::vector<double> texSamples;
+                    for (int r = 0; r < 5; ++r) {
+                        const std::string tkey = "bench://tex_" + std::to_string(texDim) + "_" + std::to_string(r);
+                        ImageDataRGBA8 img;
+                        img.width = texDim;
+                        img.height = texDim;
+                        img.srgb = true;
+                        img.pixels.assign(static_cast<std::size_t>(texDim) * texDim * 4u, 188u);
+                        assets.RegisterTexture(tkey, std::move(img));
+
+                        World tw;
+                        Entity tcam = tw.CreateEntity("TCam");
+                        tw.GetComponent<TransformComponent>(tcam)->position = {0.0f, 0.0f, 5.0f};
+                        tw.AddComponent<CameraComponent>(tcam).isPrimary = true;
+                        Entity tq = tw.CreateEntity("TQuad");
+                        auto& tmr = tw.AddComponent<MeshRendererComponent>(tq);
+                        tmr.primitive = PrimitiveMeshType::Cube;
+                        tmr.material.baseColorTexture = tkey;
+                        TransformSystem::UpdateAll(tw);
+
+                        texSamples.push_back(MeasureMs([&]() {
+                            renderer.RenderScene(tw);
+                            vk.EndFrame();
+                        }));
+                        renderer.InvalidateTexture(tkey);
+                        assets.UnregisterTexture(tkey);
+                    }
+                    metrics.push_back(MakeMetricFromSamples(
+                        "Render.TexUpload_" + std::to_string(texDim) + "_sRGB",
+                        texSamples,
+                        FrameProfiler::GetProcessRssBytes(),
+                        "CPU mip LUT + GPU upload, zero Mip0 copy"
+                    ));
+                }
+
                 renderer.Shutdown();
             }
             vk.Shutdown();

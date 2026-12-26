@@ -787,3 +787,62 @@ TEST_CASE("REN-02: 自动合批按 castShadows 分组，非投影实例不得被
     renderer.Shutdown();
     ctx.Shutdown();
 }
+
+TEST_CASE("REN-04: 精确 IEC sRGB LUT、零 Mip0 拷贝与 Worker 预生成 Mip 链") {
+    // 1. 验证精确 IEC sRGB LUT：纯色 0 / 188 / 255 下采样不漂移
+    ImageDataRGBA8 img;
+    img.width = 64;
+    img.height = 64;
+    img.srgb = true;
+    img.pixels.assign(64u * 64u * 4u, 188u);
+    img.GeneratePrebuiltMips(false);
+    REQUIRE(img.prebuiltMips.size() == 6u); // 32, 16, 8, 4, 2, 1
+    CHECK(img.prebuiltMips[0].width == 32);
+    CHECK(img.prebuiltMips[0].pixels[0] == 188);
+    CHECK(img.prebuiltMips.back().width == 1);
+    CHECK(img.prebuiltMips.back().pixels[0] == 188);
+
+    // 2. 验证带 prebuiltMips 纹理以及 ui:///voxel:// 无 Mip 规则在渲染器中正常上传
+    VulkanContextConfig cfg;
+    cfg.headless = true;
+    cfg.enableValidation = true;
+    VulkanContext ctx;
+    REQUIRE(ctx.Initialize(nullptr, cfg));
+    AssetManager assets;
+    SceneRenderer renderer;
+    REQUIRE(renderer.Initialize(&ctx, &assets, 256, 144));
+
+    assets.RegisterTexture("ren04://prebuilt_srgb", std::move(img));
+
+    ImageDataRGBA8 uiImg;
+    uiImg.width = 32;
+    uiImg.height = 32;
+    uiImg.srgb = true;
+    uiImg.pixels.assign(32u * 32u * 4u, 220u);
+    assets.RegisterTexture("ui://ren04_panel", std::move(uiImg));
+
+    World world;
+    Entity cam = world.CreateEntity("Cam");
+    world.GetComponent<TransformComponent>(cam)->position = {0.0f, 0.0f, 4.0f};
+    world.AddComponent<CameraComponent>(cam).isPrimary = true;
+
+    Entity e1 = world.CreateEntity("PrebuiltObj");
+    auto& mr1 = world.AddComponent<MeshRendererComponent>(e1);
+    mr1.primitive = PrimitiveMeshType::Cube;
+    mr1.material.baseColorTexture = "ren04://prebuilt_srgb";
+
+    Entity e2 = world.CreateEntity("UiObj");
+    world.GetComponent<TransformComponent>(e2)->position = {1.5f, 0.0f, 0.0f};
+    auto& mr2 = world.AddComponent<MeshRendererComponent>(e2);
+    mr2.primitive = PrimitiveMeshType::Cube;
+    mr2.material.baseColorTexture = "ui://ren04_panel";
+
+    TransformSystem::UpdateAll(world);
+    renderer.RenderScene(world);
+
+    CHECK(renderer.GetCachedTextureCount() >= 2u);
+    CHECK(ctx.GetValidationErrorCount() == 0);
+
+    renderer.Shutdown();
+    ctx.Shutdown();
+}

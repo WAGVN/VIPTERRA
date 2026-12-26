@@ -97,16 +97,36 @@ struct MeshData {
     }
 };
 
+/// 纹理预生成 Mip 层数据（供后台工作线程预先生成，主线程零拷贝直接上传 GPU）
+struct MipLevelData {
+    int width = 0;
+    int height = 0;
+    std::vector<std::uint8_t> pixels;
+};
+
 /// 8-bit RGBA 图像数据（用于纹理贴图与渲染截帧导出）
 struct ImageDataRGBA8 {
     int width = 0;
     int height = 0;
     std::vector<std::uint8_t> pixels; // width * height * 4
     bool srgb = true;
+    std::vector<MipLevelData> prebuiltMips;
 
     bool IsValid() const noexcept {
         return width > 0 && height > 0 && pixels.size() == static_cast<std::size_t>(width) * height * 4;
     }
+
+    static void BuildMipLevel(
+        const std::uint8_t* src,
+        int srcW,
+        int srcH,
+        std::vector<std::uint8_t>& dst,
+        int dstW,
+        int dstH,
+        bool srgb,
+        bool isNormalMap
+    );
+    void GeneratePrebuiltMips(bool isNormalMap = false);
 };
 
 /// 浮点 HDR 图像数据（用于 Poly Haven 等距柱状投影 .hdr 环境贴图）
