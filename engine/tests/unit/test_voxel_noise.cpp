@@ -145,5 +145,5 @@ TEST_CASE("VoxelWorld BFS dual-channel lighting, AO culling, DDA raycast, and RL
     const VoxelChunk* restCh = restored.GetChunk(0, 0);
     REQUIRE(origCh != nullptr);
     REQUIRE(restCh != nullptr);
-    CHECK(origCh->blocks == restCh->blocks);
+    CHECK(origCh->EqualsBlocks(*restCh));
 }

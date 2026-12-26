@@ -8,10 +8,12 @@
 #include "vipterra/core/Clock.h"
 #include "vipterra/core/EventBus.h"
 #include "vipterra/core/FileSystem.h"
+#include "vipterra/core/JobSystem.h"
 #include "vipterra/core/Log.h"
 #include "vipterra/core/Types.h"
 #include "vipterra/core/Uuid.h"
 
+#include <atomic>
 #include <unordered_set>
 
 using namespace vipterra;
@@ -100,6 +102,71 @@ TEST_CASE("Core - FileSystem 读写与哈希一致性") {
 
     std::error_code ec;
     fs::remove_all("test_output", ec);
+}
+
+TEST_CASE("Core - JobSystem ParallelFor 与嵌套 Submit 无死锁") {
+    JobSystem::Instance().Initialize(2);
+    std::vector<int> values(1000, 0);
+    JobSystem::Instance().ParallelFor(values.size(), 64, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i) {
+            values[i] = static_cast<int>(i * 2 + 1);
+        }
+    });
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        REQUIRE(values[i] == static_cast<int>(i * 2 + 1));
+    }
+
+    auto fut = JobSystem::Instance().Submit([]() { return 42; });
+    while (fut.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        JobSystem::Instance().HelpExecuteOne();
+    }
+    CHECK(fut.get() == 42);
+}
+
+TEST_CASE("Core - EventBus PublishBatch 与 Logger CopyHistoryDelta") {
+    EventBus bus;
+    int sum = 0;
+    EventSubscriptionId selfId = 0;
+    selfId = bus.Subscribe<SampleEvent>([&](const SampleEvent& e) {
+        sum += e.value;
+        if (e.value == 3) {
+            bus.Unsubscribe<SampleEvent>(selfId);
+        }
+    });
+
+    const std::vector<SampleEvent> batch = {{1}, {2}, {3}, {4}};
+    bus.PublishBatch(batch);
+    // 同批次快照明确保护四次触发，下一批才彻底移除
+    CHECK(sum == 10);
+    bus.Publish(SampleEvent{99});
+    CHECK(sum == 10);
+
+    Logger& logger = Logger::Instance();
+    logger.ClearHistory();
+    logger.SetMinLevel(LogLevel::Info);
+    int evalCount = 0;
+    auto makeStr = [&]() -> const char* {
+        ++evalCount;
+        return "trace";
+    };
+    VIPTERRA_LOG_TRACE("DeltaTest", makeStr());
+    CHECK(evalCount == 0); // 过滤日志绝不应求值参数表达式
+
+    std::vector<LogEntry> delta;
+    std::uint64_t seq = logger.CopyHistoryDelta(0, delta);
+    CHECK(delta.empty());
+
+    VIPTERRA_LOG_INFO("DeltaTest", "first");
+    VIPTERRA_LOG_WARN("DeltaTest", "second");
+    seq = logger.CopyHistoryDelta(seq, delta);
+    REQUIRE(delta.size() == 2);
+    CHECK(delta[0].message == "first");
+    CHECK(delta[1].message == "second");
+
+    const std::uint64_t prevSeq = seq;
+    seq = logger.CopyHistoryDelta(seq, delta);
+    CHECK(seq == prevSeq);
+    CHECK(delta.empty());
 }
 
 TEST_CASE("Core - AABB 包围盒计算") {

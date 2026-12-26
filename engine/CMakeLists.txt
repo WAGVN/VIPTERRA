@@ -31,6 +31,7 @@ target_include_directories(vipterra_core
         "${CMAKE_CURRENT_SOURCE_DIR}/core/include"
     PRIVATE
         "${glslang_SOURCE_DIR}"
+        "${joltphysics_SOURCE_DIR}/TestFramework/External"
 )
 
 # 记录工作区根目录、引擎根目录与二进制目录，支持独立游戏目录、着色器缓存与测试资源解析
@@ -39,6 +40,8 @@ target_compile_definitions(vipterra_core PUBLIC
     VIPTERRA_ENGINE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     VIPTERRA_BINARY_DIR="${CMAKE_BINARY_DIR}"
     VIPTERRA_VERSION_STRING="${PROJECT_VERSION}"
+    VIPTERRA_GIT_HASH="${VIPTERRA_GIT_HASH}"
+    VIPTERRA_BUILD_CONFIG="$<CONFIG>"
 )
 
 # 核心库依赖（严格不含 vipterra_imgui 与任何编辑器代码！）
@@ -162,5 +165,12 @@ if(VIPTERRA_BUILD_TESTS)
         add_test(NAME VIPTERRA.IntegrationTests COMMAND vipterra_integration_tests --no-color)
         set_tests_properties(VIPTERRA.IntegrationTests PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
         set_target_properties(vipterra_integration_tests PROPERTIES FOLDER "Tests")
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/bench_main.cpp")
+        add_executable(vipterra_benchmarks "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/bench_main.cpp")
+        vipterra_configure_target(vipterra_benchmarks)
+        target_link_libraries(vipterra_benchmarks PRIVATE vipterra_core)
+        set_target_properties(vipterra_benchmarks PROPERTIES FOLDER "Tests")
     endif()
 endif()

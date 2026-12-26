@@ -1,6 +1,6 @@
 /**
  * @file TransformSystem.cpp
- * @brief 层级世界变换矩阵计算与矩阵分解实现
+ * @brief 增量层级世界变换矩阵计算与矩阵分解实现
  */
 
 #include "vipterra/ecs/TransformSystem.h"
@@ -8,34 +8,98 @@
 namespace vipterra {
 
 namespace {
-void UpdateSubtree(World& world, Entity entity, const Mat4& parentWorld) {
-    auto* tf = world.GetComponent<TransformComponent>(entity);
+void UpdateSubtreeRecursive(
+    World& world,
+    ComponentPool<TransformComponent>* tfPool,
+    const ComponentPool<HierarchyComponent>* hierPool,
+    Entity entity,
+    const Mat4& parentWorld,
+    bool parentChanged
+) {
+    TransformComponent* tf = tfPool->Get(entity);
     if (!tf) return;
 
-    tf->worldMatrix = parentWorld * tf->GetLocalMatrix();
-    tf->dirty = false;
+    const bool localChanged = tf->RefreshLocalCache();
+    const bool needWrite = parentChanged || localChanged || tf->dirty;
+    if (needWrite) {
+        tf->worldMatrix = parentWorld * tf->cachedLocalMatrix;
+        tf->dirty = false;
+    }
 
-    if (const auto* hier = world.GetComponent<HierarchyComponent>(entity)) {
-        // 复制子节点列表避免极端情况下迭代器风险
-        const auto children = hier->children;
-        for (Entity child : children) {
-            if (world.IsAlive(child)) {
-                UpdateSubtree(world, child, tf->worldMatrix);
-            }
+    const HierarchyComponent* hier = hierPool ? hierPool->Get(entity) : nullptr;
+    if (!hier || hier->children.empty()) return;
+
+    for (Entity child : hier->children) {
+        if (world.IsAlive(child)) {
+            UpdateSubtreeRecursive(world, tfPool, hierPool, child, tf->worldMatrix, needWrite);
         }
     }
 }
 } // namespace
 
 void TransformSystem::UpdateAll(World& world) {
-    const auto entities = world.GetAliveEntities();
-    for (Entity e : entities) {
+    auto* tfPool = world.GetPool<TransformComponent>();
+    if (!tfPool || tfPool->Size() == 0) return;
+
+    const auto* hierPool = world.GetPool<HierarchyComponent>();
+    auto& entities = tfPool->Entities();
+    auto& transforms = tfPool->Data();
+    const std::size_t count = entities.size();
+
+    for (std::size_t i = 0; i < count; ++i) {
+        const Entity e = entities[i];
         if (!world.IsAlive(e)) continue;
-        // 仅从根节点向下递归更新，保证父节点矩阵先于子节点就绪
-        if (world.GetParent(e).IsNull()) {
-            UpdateSubtree(world, e, Mat4(1.0f));
+
+        const HierarchyComponent* hier = hierPool ? hierPool->Get(e) : nullptr;
+        if (!hier) {
+            // 孤立无层级根叶子：就地快路径，零父查找与函数递归
+            TransformComponent& tf = transforms[i];
+            if (tf.RefreshLocalCache() || tf.dirty) {
+                tf.worldMatrix = tf.cachedLocalMatrix;
+                tf.dirty = false;
+            }
+            continue;
+        }
+
+        // 若有存活父节点，将由其根祖先自顶向下统一递推
+        if (world.IsAlive(hier->parent)) {
+            continue;
+        }
+
+        if (hier->children.empty()) {
+            TransformComponent& tf = transforms[i];
+            if (tf.RefreshLocalCache() || tf.dirty) {
+                tf.worldMatrix = tf.cachedLocalMatrix;
+                tf.dirty = false;
+            }
+        } else {
+            TransformComponent& tf = transforms[i];
+            const bool changed = tf.RefreshLocalCache() || tf.dirty;
+            if (changed) {
+                tf.worldMatrix = tf.cachedLocalMatrix;
+                tf.dirty = false;
+            }
+            for (Entity child : hier->children) {
+                if (world.IsAlive(child)) {
+                    UpdateSubtreeRecursive(world, tfPool, hierPool, child, tf.worldMatrix, changed);
+                }
+            }
         }
     }
+}
+
+void TransformSystem::UpdateSubtree(World& world, Entity root) {
+    if (!world.IsAlive(root)) return;
+    auto* tfPool = world.GetPool<TransformComponent>();
+    if (!tfPool) return;
+    const auto* hierPool = world.GetPool<HierarchyComponent>();
+
+    Mat4 parentWorld(1.0f);
+    const Entity parent = world.GetParent(root);
+    if (world.IsAlive(parent)) {
+        parentWorld = ComputeWorldMatrix(world, parent);
+    }
+    UpdateSubtreeRecursive(world, tfPool, hierPool, root, parentWorld, true);
 }
 
 Mat4 TransformSystem::ComputeWorldMatrix(const World& world, Entity entity) {

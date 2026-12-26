@@ -51,6 +51,13 @@ function(vipterra_configure_target TARGET_NAME)
             /wd4201         # 允许 GLM/Vulkan 中的匿名结构体
             /wd4324         # 允许因对齐产生的填充提示
         )
+        if(VIPTERRA_RELEASE_PDB)
+            target_compile_options(${TARGET_NAME} PRIVATE $<$<CONFIG:Release>:/Zi>)
+            get_target_property(_target_type ${TARGET_NAME} TYPE)
+            if(_target_type STREQUAL "EXECUTABLE" OR _target_type STREQUAL "SHARED_LIBRARY")
+                target_link_options(${TARGET_NAME} PRIVATE $<$<CONFIG:Release>:/DEBUG /OPT:REF /OPT:ICF>)
+            endif()
+        endif()
     else()
         target_compile_options(${TARGET_NAME} PRIVATE
             -Wall
@@ -59,5 +66,13 @@ function(vipterra_configure_target TARGET_NAME)
             -Wno-unused-parameter
             -Wno-missing-field-initializers
         )
+    endif()
+
+    if(VIPTERRA_ENABLE_LTO)
+        include(CheckIPOSupported)
+        check_ipo_supported(RESULT _ipo_supported OUTPUT _ipo_error)
+        if(_ipo_supported)
+            set_property(TARGET ${TARGET_NAME} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+        endif()
     endif()
 endfunction()

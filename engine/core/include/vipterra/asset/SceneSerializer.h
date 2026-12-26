@@ -1,13 +1,17 @@
 #pragma once
 /**
  * @file SceneSerializer.h
- * @brief 场景（.vscene）与预制体（.vprefab）全量 JSON 序列化系统
- * @details 完整保存 12 类核心组件及 UUID 父子层级关系；预制体实例化时自动重映射全部新 ID
+ * @brief 场景（.vscene）与预制体（.vprefab）全量 JSON 序列化与内存级预制体原型缓存系统
+ * @details
+ *  - 使用静态哈希分派 ApplyComponentJson，O(1) 定位组件反序列化函数；
+ *  - InstantiatePrefab 基于文件 mtime 维护内存原型 World（PrefabTemplate），批量实例化通过 World::CopyEntityFrom 零 JSON 克隆；
+ *  - SavePrefab 自动失效对应路径的预制体原型缓存；DeserializeWorld 使用 Uuid 整型键索引父子关联。
  */
 
 #include "vipterra/ecs/World.h"
 
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 
 namespace vipterra {
@@ -31,16 +35,20 @@ public:
     /// 从 JSON 还原整个场景（会先清空当前世界）
     static Result DeserializeWorld(World& world, const Json& json);
 
-    /// 保存/加载 .vscene 文件
-    static Result SaveScene(const World& world, const std::string& path);
+    /// 保存/加载 .vscene 文件（prettyPrint = false 可输出紧凑单行 JSON 以加速导出与存档）
+    static Result SaveScene(const World& world, const std::string& path, bool prettyPrint = true);
     static Result LoadScene(World& world, const std::string& path);
 
-    /// 保存/实例化 .vprefab 预制体（支持可选世界位置覆盖）
+    /// 保存/实例化 .vprefab 预制体（命中 mtime 原型缓存时零 JSON 复制；updateTransforms=false 可由调用方合批刷新）
     static Result SavePrefab(const World& world, Entity rootEntity, const std::string& path);
     static Entity InstantiatePrefab(World& world, const std::string& path,
                                     std::optional<Vec3> positionOverride = std::nullopt,
                                     std::optional<Quat> rotationOverride = std::nullopt,
-                                    const std::string& nameOverride = {});
+                                    const std::string& nameOverride = {},
+                                    bool updateTransforms = true);
+
+    /// 清空全部内存预制体原型缓存
+    static void ClearPrefabCache();
 };
 
 } // namespace vipterra

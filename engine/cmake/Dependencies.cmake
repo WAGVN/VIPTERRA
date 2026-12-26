@@ -26,6 +26,7 @@ FetchContent_Declare(
 # 2. GLM 1.0.1：header-only 线性代数数学库
 # ------------------------------------------------------------------------------
 set(GLM_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(GLM_BUILD_LIBRARY OFF CACHE BOOL "" FORCE)
 set(GLM_ENABLE_CXX_17 ON CACHE BOOL "" FORCE)
 FetchContent_Declare(
     glm
@@ -64,7 +65,7 @@ FetchContent_Declare(
 )
 
 # ------------------------------------------------------------------------------
-# 4. glslang：内嵌 GLSL 450 -> SPIR-V 编译器（免装外部 Vulkan SDK）
+# 5. glslang：内嵌 GLSL 450 -> SPIR-V 编译器（免装外部 Vulkan SDK）
 # ------------------------------------------------------------------------------
 set(ENABLE_SPIRV ON CACHE BOOL "" FORCE)
 set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
@@ -84,7 +85,7 @@ FetchContent_Declare(
 )
 
 # ------------------------------------------------------------------------------
-# 5. miniaudio 0.11.22：跨平台单头文件 3D 音频库
+# 6. miniaudio 0.11.22：跨平台单头文件 3D 音频库
 # ------------------------------------------------------------------------------
 FetchContent_Declare(
     miniaudio
@@ -94,7 +95,7 @@ FetchContent_Declare(
 )
 
 # ------------------------------------------------------------------------------
-# 6. JoltPhysics v5.3.0：轻量高性能 3D 物理引擎
+# 7. JoltPhysics v5.3.0：轻量高性能 3D 物理引擎
 #    注意：关闭 OVERRIDE_CXX_FLAGS、IPO、静态CRT、FP异常，确保与引擎异常/RTTI统一
 # ------------------------------------------------------------------------------
 set(OVERRIDE_CXX_FLAGS OFF CACHE BOOL "" FORCE)
@@ -113,6 +114,10 @@ set(TARGET_PERFORMANCE_TEST OFF CACHE BOOL "" FORCE)
 set(TARGET_SAMPLES OFF CACHE BOOL "" FORCE)
 set(TARGET_VIEWER OFF CACHE BOOL "" FORCE)
 set(JPH_ENABLE_VULKAN OFF CACHE BOOL "" FORCE)
+if(DEFINED VIPTERRA_ENABLE_AVX2)
+    set(USE_AVX2 ${VIPTERRA_ENABLE_AVX2} CACHE BOOL "" FORCE)
+    set(USE_AVX  ${VIPTERRA_ENABLE_AVX2} CACHE BOOL "" FORCE)
+endif()
 FetchContent_Declare(
     JoltPhysics
     GIT_REPOSITORY https://github.com/jrouwe/JoltPhysics.git

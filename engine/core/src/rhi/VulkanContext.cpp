@@ -11,6 +11,7 @@ VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
 
 #include "vipterra/rhi/VulkanContext.h"
 #include "vipterra/asset/HdriLoader.h"
+#include "vipterra/core/FileSystem.h"
 #include "vipterra/core/Log.h"
 
 #include <nvrhi/validation.h>
@@ -98,7 +99,7 @@ bool VulkanContext::Initialize(Window* window, const VulkanContextConfig& config
     if (!s_loaderReady) {
         auto vkGetInstanceProcAddr = s_dynamicLoader.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr");
         if (!vkGetInstanceProcAddr) {
-            VIPTERRA_LOG_ERROR("Vulkan", "无法从系统驱动加载 vkGetInstanceProcAddr！");
+            VIPTERRA_LOG_ERROR("Vulkan", "Unable to load vkGetInstanceProcAddr from the system driver!");
             return false;
         }
         VULKAN_HPP_DEFAULT_DISPATCHER.init(vkGetInstanceProcAddr);
@@ -144,10 +145,14 @@ bool VulkanContext::Initialize(Window* window, const VulkanContextConfig& config
         desc.deviceExtensions = kDeviceExts;
         desc.numDeviceExtensions = 1;
     }
+    if (!m_enabledInstanceExtensions.empty()) {
+        desc.instanceExtensions = m_enabledInstanceExtensions.data();
+        desc.numInstanceExtensions = m_enabledInstanceExtensions.size();
+    }
 
     m_vkNvrhiDevice = nvrhi::vulkan::createDevice(desc);
     if (!m_vkNvrhiDevice) {
-        VIPTERRA_LOG_ERROR("Vulkan", "创建 NVRHI Vulkan 设备失败");
+        VIPTERRA_LOG_ERROR("Vulkan", "Failed to create NVRHI Vulkan device");
         Shutdown();
         return false;
     }
@@ -170,7 +175,7 @@ bool VulkanContext::Initialize(Window* window, const VulkanContextConfig& config
         semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
         for (std::uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
             if (DVK(vkCreateSemaphore)(m_device, &semInfo, nullptr, &m_acquireSemaphores[i]) != VK_SUCCESS) {
-                VIPTERRA_LOG_ERROR("Vulkan", "创建交换链 acquire 信号量失败");
+                VIPTERRA_LOG_ERROR("Vulkan", "Failed to create swapchain acquire semaphore");
                 Shutdown();
                 return false;
             }
@@ -181,8 +186,8 @@ bool VulkanContext::Initialize(Window* window, const VulkanContextConfig& config
     }
 
     m_initialized = true;
-    VIPTERRA_LOG_INFO("Vulkan", "NVRHI Vulkan 初始化成功 | GPU: ", m_gpuName,
-                      " | 模式: ", m_headless ? "Headless" : "Windowed");
+    VIPTERRA_LOG_INFO("Vulkan", "NVRHI Vulkan initialized | GPU: ", m_gpuName,
+                      " | Mode: ", m_headless ? "Headless" : "Windowed");
     return true;
 }
 
@@ -208,9 +213,10 @@ bool VulkanContext::CreateInstance(const VulkanContextConfig& config) {
         exts.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
     }
 #endif
-    if (config.enableValidation && HasExtension(availExts, VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
+    if (HasExtension(availExts, VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
         exts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     }
+    m_enabledInstanceExtensions = exts;
 
     std::vector<const char*> layers;
     // 若系统安装了 LunarG Validation Layer 则自动启用，未安装时依赖 NVRHI 内置验证层
@@ -241,7 +247,7 @@ bool VulkanContext::CreateInstance(const VulkanContextConfig& config) {
 
     const VkResult res = DVK(vkCreateInstance)(&ci, nullptr, &m_instance);
     if (res != VK_SUCCESS) {
-        VIPTERRA_LOG_ERROR("Vulkan", "vkCreateInstance 失败，VkResult=", static_cast<int>(res));
+        VIPTERRA_LOG_ERROR("Vulkan", "vkCreateInstance failed, VkResult=", static_cast<int>(res));
         return false;
     }
     return true;
@@ -251,7 +257,7 @@ bool VulkanContext::CreateSurface(Window* window) {
     if (!window || !window->GetNativeHandle()) return false;
     const VkResult res = glfwCreateWindowSurface(m_instance, window->GetNativeHandle(), nullptr, &m_surface);
     if (res != VK_SUCCESS) {
-        VIPTERRA_LOG_ERROR("Vulkan", "glfwCreateWindowSurface 失败，VkResult=", static_cast<int>(res));
+        VIPTERRA_LOG_ERROR("Vulkan", "glfwCreateWindowSurface failed, VkResult=", static_cast<int>(res));
         return false;
     }
     return true;
@@ -261,7 +267,7 @@ bool VulkanContext::PickPhysicalDevice() {
     std::uint32_t count = 0;
     DVK(vkEnumeratePhysicalDevices)(m_instance, &count, nullptr);
     if (count == 0) {
-        VIPTERRA_LOG_ERROR("Vulkan", "未检测到支持 Vulkan 的物理 GPU！");
+        VIPTERRA_LOG_ERROR("Vulkan", "No Vulkan-capable physical GPU detected!");
         return false;
     }
     std::vector<VkPhysicalDevice> gpus(count);
@@ -307,7 +313,7 @@ bool VulkanContext::PickPhysicalDevice() {
     }
 
     if (bestGpu == VK_NULL_HANDLE) {
-        VIPTERRA_LOG_ERROR("Vulkan", "未找到满足图形与呈现队列要求的 GPU");
+        VIPTERRA_LOG_ERROR("Vulkan", "No GPU supports both graphics and present queues");
         return false;
     }
 
@@ -325,7 +331,7 @@ bool VulkanContext::CreateLogicalDevice(const VulkanContextConfig& /*config*/) {
     std::vector<const char*> exts;
     if (!m_headless) {
         if (!HasExtension(availExts, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
-            VIPTERRA_LOG_ERROR("Vulkan", "物理设备不支持 VK_KHR_swapchain");
+            VIPTERRA_LOG_ERROR("Vulkan", "Physical device does not support VK_KHR_swapchain");
             return false;
         }
         exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
@@ -351,6 +357,7 @@ bool VulkanContext::CreateLogicalDevice(const VulkanContextConfig& /*config*/) {
     enabled.fillModeNonSolid  = supported.fillModeNonSolid;
     enabled.independentBlend  = supported.independentBlend;
     enabled.fragmentStoresAndAtomics = supported.fragmentStoresAndAtomics;
+    enabled.textureCompressionBC = supported.textureCompressionBC;
 
     // NVRHI Vulkan 后端核心依赖时间线信号量（Vulkan 1.2 核心特性）
     VkPhysicalDeviceVulkan12Features vk12{};
@@ -368,7 +375,7 @@ bool VulkanContext::CreateLogicalDevice(const VulkanContextConfig& /*config*/) {
 
     const VkResult res = DVK(vkCreateDevice)(m_physicalDevice, &dci, nullptr, &m_device);
     if (res != VK_SUCCESS) {
-        VIPTERRA_LOG_ERROR("Vulkan", "vkCreateDevice 失败，VkResult=", static_cast<int>(res));
+        VIPTERRA_LOG_ERROR("Vulkan", "vkCreateDevice failed, VkResult=", static_cast<int>(res));
         return false;
     }
 
@@ -440,7 +447,7 @@ bool VulkanContext::CreateSwapChain(std::uint32_t width, std::uint32_t height, b
 
     const VkResult res = DVK(vkCreateSwapchainKHR)(m_device, &sci, nullptr, &m_swapChain);
     if (res != VK_SUCCESS) {
-        VIPTERRA_LOG_ERROR("Vulkan", "vkCreateSwapchainKHR 失败，VkResult=", static_cast<int>(res));
+        VIPTERRA_LOG_ERROR("Vulkan", "vkCreateSwapchainKHR failed, VkResult=", static_cast<int>(res));
         return false;
     }
 
@@ -475,7 +482,7 @@ bool VulkanContext::CreateSwapChain(std::uint32_t width, std::uint32_t height, b
     semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
     for (std::uint32_t i = 0; i < actualCount; ++i) {
         if (DVK(vkCreateSemaphore)(m_device, &semInfo, nullptr, &m_presentSemaphores[i]) != VK_SUCCESS) {
-            VIPTERRA_LOG_ERROR("Vulkan", "创建交换链 present 信号量失败");
+            VIPTERRA_LOG_ERROR("Vulkan", "Failed to create swapchain present semaphore");
             return false;
         }
     }
@@ -534,7 +541,7 @@ bool VulkanContext::BeginFrame(std::uint32_t& outImageIndex) {
         return false;
     }
     if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR) {
-        VIPTERRA_LOG_ERROR("Vulkan", "vkAcquireNextImageKHR 失败: ", static_cast<int>(res));
+        VIPTERRA_LOG_ERROR("Vulkan", "vkAcquireNextImageKHR failed: ", static_cast<int>(res));
         return false;
     }
 
@@ -656,7 +663,7 @@ bool VulkanContext::ReadbackTextureRGBA8(nvrhi::ITexture* texture, ImageDataRGBA
 bool VulkanContext::SaveTextureToPng(nvrhi::ITexture* texture, const std::string& path) {
     ImageDataRGBA8 img;
     if (!ReadbackTextureRGBA8(texture, img)) return false;
-    return ImageIO::SavePngRGBA8(path, img.width, img.height, img.pixels.data());
+    return ImageIO::SavePngRGBA8(FileSystem::ResolveWritePath(path), img.width, img.height, img.pixels.data());
 }
 
 void VulkanContext::Shutdown() {

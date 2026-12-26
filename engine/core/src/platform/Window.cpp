@@ -15,11 +15,14 @@ namespace vipterra {
 
 namespace {
 int s_glfwRefCount = 0;
+bool s_joystick1Present = false;
+bool s_joystick1Checked = false;
+bool s_joystick1IsGamepad = false;
 
 void EnsureGlfwInit() {
     if (s_glfwRefCount == 0) {
         glfwSetErrorCallback([](int code, const char* desc) {
-            VIPTERRA_LOG_ERROR("GLFW", "错误 (", code, "): ", desc ? desc : "unknown");
+            VIPTERRA_LOG_ERROR("GLFW", "Error (", code, "): ", desc ? desc : "unknown");
         });
         glfwInit();
     }
@@ -46,13 +49,13 @@ bool Window::Initialize(const WindowConfig& config) {
     m_minimized = false;
 
     if (m_headless) {
-        VIPTERRA_LOG_INFO("Window", "以 Headless 无窗口模式初始化 (", m_width, "x", m_height, ")");
+        VIPTERRA_LOG_INFO("Window", "Initialized in Headless mode (", m_width, "x", m_height, ")");
         return true;
     }
 
     EnsureGlfwInit();
     if (!glfwVulkanSupported()) {
-        VIPTERRA_LOG_ERROR("Window", "当前系统/GLFW 环境不支持 Vulkan！");
+        VIPTERRA_LOG_ERROR("Window", "Vulkan is not supported on this system/GLFW environment!");
         return false;
     }
 
@@ -62,7 +65,7 @@ bool Window::Initialize(const WindowConfig& config) {
 
     m_window = glfwCreateWindow(m_width, m_height, config.title.c_str(), nullptr, nullptr);
     if (!m_window) {
-        VIPTERRA_LOG_ERROR("Window", "创建 GLFW 窗口失败");
+        VIPTERRA_LOG_ERROR("Window", "Failed to create GLFW window");
         return false;
     }
 
@@ -117,6 +120,23 @@ bool Window::Initialize(const WindowConfig& config) {
         if (self) self->m_input.AddScrollDelta(static_cast<float>(dx), static_cast<float>(dy));
     });
 
+    glfwSetCharCallback(m_window, [](GLFWwindow* w, unsigned int codepoint) {
+        auto* self = static_cast<Window*>(glfwGetWindowUserPointer(w));
+        if (self) self->m_input.PushCharCodepoint(static_cast<std::uint32_t>(codepoint));
+    });
+
+    // 事件驱动跟踪手柄插拔，无手柄连接时避免每帧轮询 glfwJoystickIsGamepad
+    s_joystick1Present = (glfwJoystickPresent(GLFW_JOYSTICK_1) == GLFW_TRUE);
+    s_joystick1Checked = false;
+    s_joystick1IsGamepad = false;
+    glfwSetJoystickCallback([](int jid, int event) {
+        if (jid == GLFW_JOYSTICK_1) {
+            s_joystick1Present = (event == GLFW_CONNECTED);
+            s_joystick1Checked = false;
+            if (!s_joystick1Present) s_joystick1IsGamepad = false;
+        }
+    });
+
     int winW = 0, winH = 0;
     glfwGetWindowSize(m_window, &winW, &winH);
     if (winW > 0 && winH > 0) {
@@ -135,7 +155,7 @@ bool Window::Initialize(const WindowConfig& config) {
     const float sy = static_cast<float>(m_height) / static_cast<float>(std::max(1, m_windowHeight));
     m_input.SetMousePosition(static_cast<float>(curX) * sx, static_cast<float>(curY) * sy);
 
-    VIPTERRA_LOG_INFO("Window", "已创建 GLFW 窗口: ", config.title, " (", m_width, "x", m_height, ")");
+    VIPTERRA_LOG_INFO("Window", "Created GLFW window: ", config.title, " (", m_width, "x", m_height, ")");
     return true;
 }
 
@@ -152,6 +172,28 @@ void Window::PollEvents() {
     m_input.BeginFrame();
     if (!m_headless && m_window) {
         glfwPollEvents();
+        if (s_joystick1Present) {
+            if (!s_joystick1Checked) {
+                s_joystick1IsGamepad = (glfwJoystickIsGamepad(GLFW_JOYSTICK_1) == GLFW_TRUE);
+                s_joystick1Checked = true;
+            }
+            GLFWgamepadstate gpState{};
+            if (s_joystick1IsGamepad && glfwGetGamepadState(GLFW_JOYSTICK_1, &gpState)) {
+                std::array<bool, GamepadState::kMaxButtons> btns{};
+                std::array<float, GamepadState::kMaxAxes> axes{};
+                for (int i = 0; i < GamepadState::kMaxButtons; ++i) {
+                    btns[static_cast<std::size_t>(i)] = (gpState.buttons[i] == GLFW_PRESS);
+                }
+                for (int i = 0; i < GamepadState::kMaxAxes; ++i) {
+                    axes[static_cast<std::size_t>(i)] = gpState.axes[i];
+                }
+                m_input.SetGamepadState(true, btns, axes);
+            } else {
+                m_input.SetGamepadState(false, {}, {});
+            }
+        } else if (m_input.IsGamepadConnected()) {
+            m_input.SetGamepadState(false, {}, {});
+        }
     }
 }
 
@@ -179,6 +221,7 @@ void Window::SetCursorLocked(bool locked) {
         if (glfwRawMouseMotionSupported()) {
             glfwSetInputMode(m_window, GLFW_RAW_MOUSE_MOTION, locked ? GLFW_TRUE : GLFW_FALSE);
         }
+        m_input.ResetMouseTracking();
     }
 }
 

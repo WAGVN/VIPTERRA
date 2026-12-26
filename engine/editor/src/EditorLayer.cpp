@@ -20,6 +20,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <fstream>
+#include <functional>
 #include <vector>
 
 namespace vipterra::editor {
@@ -71,15 +73,34 @@ std::string EditorLayer::FindChineseFontPath(const std::string& customFontPath) 
 bool EditorLayer::LoadChineseFont(ImGuiIO& io, float fontSizePx, const std::string& customFontPath) {
     const std::string fontPath = FindChineseFontPath(customFontPath);
     if (fontPath.empty()) {
-        VIPTERRA_LOG_WARN("EditorLayer", "未在系统或 assets/fonts/ 中找到中文字体，将回退至默认 ASCII 字体");
+        VIPTERRA_LOG_WARN("EditorLayer", "No CJK font found in system or assets/fonts/, falling back to default ASCII font");
         io.Fonts->AddFontDefault();
         io.Fonts->Build();
         return false;
     }
 
-    std::vector<std::uint8_t> bytes;
-    if (!FileSystem::ReadBinaryFile(fontPath, bytes) || bytes.empty()) {
-        VIPTERRA_LOG_WARN("EditorLayer", "读取中文字体文件失败: ", fontPath);
+    std::ifstream ifs(fs::u8path(fontPath), std::ios::in | std::ios::binary | std::ios::ate);
+    if (!ifs.is_open()) {
+        VIPTERRA_LOG_WARN("EditorLayer", "Failed to read CJK font file: ", fontPath);
+        io.Fonts->AddFontDefault();
+        io.Fonts->Build();
+        return false;
+    }
+    const auto fileSizePos = ifs.tellg();
+    if (fileSizePos <= 0) {
+        VIPTERRA_LOG_WARN("EditorLayer", "Empty CJK font file: ", fontPath);
+        io.Fonts->AddFontDefault();
+        io.Fonts->Build();
+        return false;
+    }
+    const std::size_t fileSize = static_cast<std::size_t>(fileSizePos);
+    ifs.seekg(0, std::ios::beg);
+
+    // 直接读入 IM_ALLOC 缓冲区交由 ImGui 接管，消除中间 vector 二次内存拷贝
+    void* ownedData = IM_ALLOC(fileSize);
+    if (!ownedData || !ifs.read(static_cast<char*>(ownedData), static_cast<std::streamsize>(fileSize))) {
+        if (ownedData) IM_FREE(ownedData);
+        VIPTERRA_LOG_WARN("EditorLayer", "Failed to stream CJK font file: ", fontPath);
         io.Fonts->AddFontDefault();
         io.Fonts->Build();
         return false;
@@ -93,10 +114,6 @@ bool EditorLayer::LoadChineseFont(ImGuiIO& io, float fontSizePx, const std::stri
     ImVector<ImWchar> ranges;
     builder.BuildRanges(&ranges);
 
-    // 交由 ImGui 接管字体内存（IM_ALLOC 分配，避免 Windows UTF-8 路径下 fopen 失败）
-    void* ownedData = IM_ALLOC(bytes.size());
-    std::memcpy(ownedData, bytes.data(), bytes.size());
-
     ImFontConfig cfg;
     cfg.FontDataOwnedByAtlas = true;
     cfg.OversampleH = 1; // 1x1 + PixelSnapH 对中文字体更锐利，同时大幅减小图集显存占用
@@ -104,9 +121,9 @@ bool EditorLayer::LoadChineseFont(ImGuiIO& io, float fontSizePx, const std::stri
     cfg.PixelSnapH = true;
     cfg.FontNo = 0;
 
-    ImFont* font = io.Fonts->AddFontFromMemoryTTF(ownedData, static_cast<int>(bytes.size()), fontSizePx, &cfg, ranges.Data);
+    ImFont* font = io.Fonts->AddFontFromMemoryTTF(ownedData, static_cast<int>(fileSize), fontSizePx, &cfg, ranges.Data);
     if (!font) {
-        VIPTERRA_LOG_ERROR("EditorLayer", "ImGui 解析中文字体失败: ", fontPath);
+        VIPTERRA_LOG_ERROR("EditorLayer", "ImGui failed to parse CJK font: ", fontPath);
         io.Fonts->AddFontDefault();
         io.Fonts->Build();
         return false;
@@ -115,12 +132,12 @@ bool EditorLayer::LoadChineseFont(ImGuiIO& io, float fontSizePx, const std::stri
     io.FontDefault = font;
     // 立即烘焙图集，确保局部 ranges 离开作用域前完成所有字形光栅化
     if (!io.Fonts->Build()) {
-        VIPTERRA_LOG_ERROR("EditorLayer", "构建中文字体图集失败");
+        VIPTERRA_LOG_ERROR("EditorLayer", "Failed to build CJK font atlas");
         return false;
     }
 
-    VIPTERRA_LOG_INFO("EditorLayer", "已加载编辑器中文字体: ", fontPath,
-                      " (字号=", fontSizePx, "px, 图集=", io.Fonts->TexWidth, "x", io.Fonts->TexHeight, ")");
+    VIPTERRA_LOG_INFO("EditorLayer", "Loaded editor CJK font: ", fontPath,
+                      " (size=", fontSizePx, "px, atlas=", io.Fonts->TexWidth, "x", io.Fonts->TexHeight, ")");
     return true;
 }
 
@@ -181,6 +198,10 @@ bool EditorLayer::OnAttach(EngineApp& app) {
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     if (m_app->GetVulkan().IsHeadless()) {
         io.IniFilename = nullptr;
+    } else {
+        const std::string exeDir = FileSystem::GetExecutableDirectory();
+        m_imguiIniPath = exeDir.empty() ? std::string("vipterra_imgui.ini") : (exeDir + "/vipterra_imgui.ini");
+        io.IniFilename = m_imguiIniPath.c_str();
     }
     io.DisplaySize = ImVec2(
         static_cast<float>(std::max(1, m_app->GetWindow().GetWidth())),
@@ -212,7 +233,7 @@ bool EditorLayer::OnAttach(EngineApp& app) {
         ImGui_ImplGlfw_InitForOther(m_app->GetWindow().GetNativeHandle(), true);
     }
     if (!m_imguiBackend.Initialize(m_app->GetVulkan().GetDevice(), m_app->GetVulkan().GetSwapChainFormat())) {
-        VIPTERRA_LOG_ERROR("EditorLayer", "ImGuiNvrhiBackend 初始化失败");
+        VIPTERRA_LOG_ERROR("EditorLayer", "ImGuiNvrhiBackend initialization failed");
         return false;
     }
 
@@ -298,10 +319,15 @@ void EditorLayer::OnBeforeSceneRender(CameraViewOverride& outCameraOverride, Deb
     // 延迟到场景渲染前统一应用视口尺寸变更，避免拖拽面板边界时出现单帧黑屏闪烁
     if (m_pendingViewportSize.x >= 64.0f && m_pendingViewportSize.y >= 64.0f) {
         m_viewportSize = m_pendingViewportSize;
+        nvrhi::ITexture* oldOutputTex = m_app->GetRenderer().GetOutputTexture().Get();
         m_app->GetRenderer().Resize(
             static_cast<std::uint32_t>(m_viewportSize.x),
             static_cast<std::uint32_t>(m_viewportSize.y)
         );
+        nvrhi::ITexture* newOutputTex = m_app->GetRenderer().GetOutputTexture().Get();
+        if (oldOutputTex && oldOutputTex != newOutputTex) {
+            m_imguiBackend.UnregisterTexture(oldOutputTex);
+        }
         m_pendingViewportSize = Vec2(0.0f);
     }
 
@@ -486,23 +512,77 @@ void EditorLayer::DrawHierarchyPanel() {
     if (!m_showHierarchy) return;
     ImGui::Begin("场景层级");
     auto& world = m_app->GetWorld();
-    for (Entity e : world.GetAliveEntities()) {
-        if (!world.GetParent(e).IsNull()) continue;
-        std::function<void(Entity)> drawNode = [&](Entity node) {
-            const auto* tag = world.GetComponent<TagComponent>(node);
-            const std::string label = (tag ? tag->name : "Entity") + "##" + std::to_string(node.Pack());
-            const auto children = world.GetChildren(node);
-            ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAvailWidth;
-            if (children.empty()) flags |= ImGuiTreeNodeFlags_Leaf;
-            if (node == m_selectedEntity) flags |= ImGuiTreeNodeFlags_Selected;
-            const bool opened = ImGui::TreeNodeEx(label.c_str(), flags);
-            if (ImGui::IsItemClicked()) m_selectedEntity = node;
-            if (opened) {
-                for (Entity c : children) drawNode(c);
-                ImGui::TreePop();
+
+    // 仅在场景结构版本变更或展开折叠状态变更时重建扁平显示表
+    if (m_hierarchyForceRebuild || m_hierarchyWorldVersion != world.GetVersion()) {
+        m_hierarchyRows.clear();
+        std::function<void(Entity, int)> appendNode = [&](Entity node, int depth) {
+            if (!world.IsAlive(node)) return;
+            const auto& children = world.GetChildrenRaw(node);
+            bool hasAliveChild = false;
+            for (Entity c : children) {
+                if (world.IsAlive(c)) {
+                    hasAliveChild = true;
+                    break;
+                }
+            }
+            const bool expanded = hasAliveChild && (m_expandedEntities.count(node.Pack()) > 0);
+            m_hierarchyRows.push_back(HierarchyRow{node, depth, hasAliveChild, expanded});
+            if (expanded) {
+                for (Entity c : children) {
+                    appendNode(c, depth + 1);
+                }
             }
         };
-        drawNode(e);
+
+        for (Entity e : world.GetAliveEntities()) {
+            if (world.GetParent(e).IsNull()) {
+                appendNode(e, 0);
+            }
+        }
+        m_hierarchyWorldVersion = world.GetVersion();
+        m_hierarchyForceRebuild = false;
+    }
+
+    ImGuiListClipper clipper;
+    clipper.Begin(static_cast<int>(m_hierarchyRows.size()));
+    while (clipper.Step()) {
+        for (int rowIdx = clipper.DisplayStart; rowIdx < clipper.DisplayEnd; ++rowIdx) {
+            const HierarchyRow& row = m_hierarchyRows[static_cast<std::size_t>(rowIdx)];
+            const auto* tag = world.GetComponent<TagComponent>(row.entity);
+            const char* name = tag ? tag->name.c_str() : "Entity";
+
+            ImGui::PushID(static_cast<int>(row.entity.index));
+            if (row.depth > 0) {
+                ImGui::Indent(static_cast<float>(row.depth) * 14.0f);
+            }
+
+            ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow |
+                                       ImGuiTreeNodeFlags_SpanAvailWidth |
+                                       ImGuiTreeNodeFlags_NoTreePushOnOpen;
+            if (!row.hasChildren) flags |= ImGuiTreeNodeFlags_Leaf;
+            if (row.entity == m_selectedEntity) flags |= ImGuiTreeNodeFlags_Selected;
+            ImGui::SetNextItemOpen(row.expanded, ImGuiCond_Always);
+            ImGui::TreeNodeEx("##node", flags, "%s", name);
+
+            if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) {
+                m_selectedEntity = row.entity;
+            }
+            if (row.hasChildren && ImGui::IsItemToggledOpen()) {
+                const std::uint64_t key = row.entity.Pack();
+                if (row.expanded) {
+                    m_expandedEntities.erase(key);
+                } else {
+                    m_expandedEntities.insert(key);
+                }
+                m_hierarchyForceRebuild = true;
+            }
+
+            if (row.depth > 0) {
+                ImGui::Unindent(static_cast<float>(row.depth) * 14.0f);
+            }
+            ImGui::PopID();
+        }
     }
     ImGui::End();
 }
@@ -776,6 +856,15 @@ void EditorLayer::DrawRenderSettingsPanel() {
     ImGui::Text("绘制调用: %u | 三角形数: %u", st.drawCalls, st.triangleCount);
     ImGui::TextDisabled("字体: %s", m_loadedFontPath.empty() ? "默认 ASCII" : m_loadedFontPath.c_str());
     ImGui::Separator();
+    int qIdx = static_cast<int>(s.qualityPreset);
+    const char* qNames[] = { "低 (Low)", "中 (Medium)", "高 (High)", "超高 (Ultra)", "自定义 (Custom)" };
+    if (ImGui::Combo("画质预设", &qIdx, qNames, 5)) {
+        ApplyQualityPreset(s, static_cast<RenderQualityPreset>(qIdx));
+    }
+    if (ImGui::SliderFloat("3D 渲染缩放", &s.renderScale, 0.5f, 1.0f, "%.2f")) {
+        s.qualityPreset = RenderQualityPreset::Custom;
+    }
+    ImGui::SliderFloat("CAS 锐化强度", &s.sharpenStrength, 0.0f, 1.0f, "%.2f");
     ImGui::Checkbox("软阴影贴图", &s.enableShadows);
     ImGui::Checkbox("SSAO 环境光遮蔽", &s.enableSSAO);
     ImGui::SliderFloat("SSAO 强度", &s.ssaoStrength, 0.0f, 1.5f);
@@ -824,12 +913,41 @@ void EditorLayer::DrawConsoleAndAiPanel() {
         ImGui::TextWrapped("%s", m_aiLastOutput.c_str());
     }
     ImGui::Separator();
+    // 增量同步新日志并按级别过滤，使用 ImGuiListClipper 虚拟滚动
+    std::vector<LogEntry> delta;
+    m_lastLogSeq = Logger::Instance().CopyHistoryDelta(m_lastLogSeq, delta);
+    for (auto& d : delta) {
+        if (m_consoleLogs.size() >= 2000) m_consoleLogs.pop_front();
+        m_consoleLogs.push_back(std::move(d));
+    }
+    if (ImGui::RadioButton("全部", m_consoleLevelFilter == 0)) m_consoleLevelFilter = 0;
+    ImGui::SameLine();
+    if (ImGui::RadioButton("警告+", m_consoleLevelFilter == 2)) m_consoleLevelFilter = 2;
+    ImGui::SameLine();
+    if (ImGui::RadioButton("错误", m_consoleLevelFilter == 3)) m_consoleLevelFilter = 3;
+    ImGui::SameLine();
+    if (ImGui::Button("清空视图")) {
+        m_consoleLogs.clear();
+    }
+
     ImGui::BeginChild("LogScroll");
-    for (const auto& entry : Logger::Instance().GetHistory()) {
-        ImVec4 col(0.82f, 0.84f, 0.88f, 1.0f);
-        if (entry.level == LogLevel::Warn) col = ImVec4(0.95f, 0.78f, 0.25f, 1.0f);
-        else if (entry.level == LogLevel::Error) col = ImVec4(0.95f, 0.35f, 0.35f, 1.0f);
-        ImGui::TextColored(col, "[%s][%s] %s", Logger::LevelToString(entry.level), entry.category.c_str(), entry.message.c_str());
+    std::vector<const LogEntry*> filtered;
+    filtered.reserve(m_consoleLogs.size());
+    for (const auto& entry : m_consoleLogs) {
+        if (static_cast<int>(entry.level) >= m_consoleLevelFilter) {
+            filtered.push_back(&entry);
+        }
+    }
+    ImGuiListClipper logClipper;
+    logClipper.Begin(static_cast<int>(filtered.size()));
+    while (logClipper.Step()) {
+        for (int i = logClipper.DisplayStart; i < logClipper.DisplayEnd; ++i) {
+            const auto& entry = *filtered[static_cast<std::size_t>(i)];
+            ImVec4 col(0.82f, 0.84f, 0.88f, 1.0f);
+            if (entry.level == LogLevel::Warn) col = ImVec4(0.95f, 0.78f, 0.25f, 1.0f);
+            else if (entry.level == LogLevel::Error) col = ImVec4(0.95f, 0.35f, 0.35f, 1.0f);
+            ImGui::TextColored(col, "[%s][%s] %s", Logger::LevelToString(entry.level), entry.category.c_str(), entry.message.c_str());
+        }
     }
     ImGui::EndChild();
     ImGui::End();

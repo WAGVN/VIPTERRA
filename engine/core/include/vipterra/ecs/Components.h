@@ -18,16 +18,20 @@
  *  12. ScriptComponent        （Lua 脚本路径、启用状态、运行期状态句柄）
  */
 
+#include "vipterra/animation/AnimationTypes.h"
 #include "vipterra/core/Types.h"
 #include "vipterra/core/Uuid.h"
 #include "vipterra/ecs/Entity.h"
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace vipterra {
+
+struct GltfAsset;
 
 // ============================================================================
 // 通用枚举定义
@@ -68,7 +72,25 @@ enum class ColliderShapeType : std::uint8_t {
 enum class CharacterStance : std::uint8_t {
     Standing  = 0,
     Crouching = 1,
-    Prone     = 2
+    Prone     = 2,
+    Swimming  = 3
+};
+
+/// 角色控制器移动模式（步行 / 攀爬 / 滑翔 / 游泳 / 自由飞行）
+enum class CharacterMovementMode : std::uint8_t {
+    Walking  = 0,
+    Climbing = 1,
+    Gliding  = 2,
+    Swimming = 3,
+    Flying   = 4
+};
+
+/// 材质着色模型（写实 PBR / 二次元卡通 Toon / 无光照 Unlit / 动态水面 Water）
+enum class ShadingModel : std::uint8_t {
+    PBR   = 0,
+    Toon  = 1,
+    Unlit = 2,
+    Water = 3
 };
 
 enum class AudioBus : std::uint8_t {
@@ -111,6 +133,7 @@ struct PbrMaterialData {
     AlphaMode alphaMode = AlphaMode::Opaque;
     bool doubleSided = false;
     bool nearestFilter = false; // 像素风体素/贴图图集启用最近邻采样
+    bool voxelDynamicLighting = false; // 开启 GPU 端体素动态天光与季节草叶着色
     Vec2 uvScale{1.0f, 1.0f};
     Vec2 uvOffset{0.0f, 0.0f};
 
@@ -120,6 +143,21 @@ struct PbrMaterialData {
     std::string metallicRoughnessTexture;
     std::string occlusionTexture;
     std::string emissiveTexture;
+
+    // 风格化卡通着色、描边、风吹摆动与动态水面参数
+    ShadingModel shadingModel = ShadingModel::PBR;
+    Vec3 toonShadowColor{0.58f, 0.52f, 0.66f};
+    float toonShadowThreshold = 0.45f;
+    float toonShadowSmoothness = 0.06f;
+    Vec3 rimColor{1.0f, 0.96f, 0.90f};
+    float rimPower = 3.5f;
+    float rimIntensity = 0.45f;
+    float outlineWidth = 0.0f; // > 0 时启用背面挤出描边
+    Vec4 outlineColor{0.12f, 0.09f, 0.14f, 1.0f};
+    float windStrength = 0.0f; // > 0 时顶点按世界高度随风摆动
+    float windFrequency = 1.8f;
+    float waterWaveScale = 1.0f;
+    float waterWaveSpeed = 1.0f;
 };
 
 // ============================================================================
@@ -130,7 +168,7 @@ struct PbrMaterialData {
 struct TagComponent {
     std::string name = "Entity";
     std::string tag = "Default";
-    Uuid uuid = Uuid::Generate();
+    Uuid uuid{}; // 由 World::CreateEntity 或反序列化显式赋值，避免无意义默认生成
     bool active = true;
 };
 
@@ -144,10 +182,43 @@ struct TransformComponent {
     Mat4 worldMatrix{1.0f};
     bool dirty = true;
 
+    // 增量变换本地缓存（非序列化运行期状态，兼容直接改写 position/rotation/scale 字段）
+    Vec3 cachedPosition{0.0f, 0.0f, 0.0f};
+    Quat cachedRotation{1.0f, 0.0f, 0.0f, 0.0f};
+    Vec3 cachedScale{1.0f, 1.0f, 1.0f};
+    Mat4 cachedLocalMatrix{1.0f};
+    bool cacheValid = false;
+
+    /// 直接按旋转矩阵三列乘以缩放+平移构造局部矩阵，消除多余矩阵乘法
     Mat4 GetLocalMatrix() const {
-        return glm::translate(Mat4(1.0f), position)
-             * glm::toMat4(glm::normalize(rotation))
-             * glm::scale(Mat4(1.0f), scale);
+        const Mat3 rot = glm::toMat3(glm::normalize(rotation));
+        Mat4 m(1.0f);
+        m[0] = Vec4(rot[0] * scale.x, 0.0f);
+        m[1] = Vec4(rot[1] * scale.y, 0.0f);
+        m[2] = Vec4(rot[2] * scale.z, 0.0f);
+        m[3] = Vec4(position, 1.0f);
+        return m;
+    }
+
+    /// 检查本地 TRS 或 dirty 是否发生变化；若变化则重算 cachedLocalMatrix 并返回 true
+    bool RefreshLocalCache() {
+        if (!cacheValid || dirty ||
+            position != cachedPosition ||
+            rotation != cachedRotation ||
+            scale != cachedScale) {
+            cachedPosition = position;
+            cachedRotation = rotation;
+            cachedScale = scale;
+            cachedLocalMatrix = GetLocalMatrix();
+            cacheValid = true;
+            return true;
+        }
+        return false;
+    }
+
+    void InvalidateLocalCache() noexcept {
+        dirty = true;
+        cacheValid = false;
     }
 
     Vec3 GetEulerDegrees() const {
@@ -321,10 +392,44 @@ struct AnimatorComponent {
 
     std::vector<float> morphWeights;
 
+    // 动画事件通知、顿帧（Hitstop）与头部/瞄准注视 IK
+    std::vector<AnimNotifyEvent> events;
+    std::vector<std::string> firedEvents; // 本帧跨过触发点的事件名称列表
+    float hitstopTimer = 0.0f;            // > 0 时暂停动画推进并倒计时
+
+    bool lookAtEnabled = false;
+    Vec3 lookAtWorldTarget{0.0f};
+    std::string lookAtBoneName = "Head";
+    float lookAtWeight = 0.85f;
+    float lookAtMaxAngleDeg = 60.0f;
+
     // 运行期由 AnimationSystem 计算（供 GPU 蒙皮与 BoneAttachment 读取）
     std::vector<std::string> boneNames;
     std::vector<Mat4> boneMatrices;
     std::vector<Mat4> boneModelMatrices;
+
+    // 非序列化运行期缓存（避免每帧查找资产/片段/骨骼字符串并支持距离分帧 LOD）
+    struct AnimRuntimeCache {
+        std::shared_ptr<const GltfAsset> asset;
+        const void* assetMgrPtr = nullptr;
+        std::uint64_t assetGen = 0;
+        std::string cachedAssetPath;
+        int cachedSkeletonIndex = -1;
+
+        std::string cachedCurrentClip;
+        int cachedCurrentClipIdx = -1;
+        std::string cachedNextClip;
+        int cachedNextClipIdx = -1;
+        std::string cachedUpperClip;
+        int cachedUpperClipIdx = -1;
+        std::string cachedUpperRootBone;
+        int cachedUpperRootBoneIdx = -1;
+        std::string cachedLookAtBone;
+        int cachedLookAtBoneIdx = -1;
+
+        std::uint32_t lodFrameCounter = 0;
+        bool evaluatedOnce = false;
+    } runtimeCache;
 
     void CrossFade(const std::string& clipName, float durationSec = 0.2f, bool loopNext = true) {
         if (clipName.empty() || clipName == currentClip) return;
@@ -353,6 +458,11 @@ struct BoneAttachmentComponent {
     Vec3 localPosition{0.0f};
     Vec3 localEulerDeg{0.0f};
     Vec3 localScale{1.0f};
+
+    // 非序列化运行期缓存（O(1) 骨骼下标复用）
+    int cachedBoneIdx = -1;
+    std::string cachedBoneName;
+    std::uint64_t cachedTargetPacked = 0;
 };
 
 /// 15. 多级细节（LOD）组件（按相机距离自动切换模型并支持远距剔除）
@@ -365,12 +475,13 @@ struct LodGroupComponent {
     float cullDistance = 600.0f;
 };
 
-/// 16. 虚拟角色控制器组件（基于 JPH::CharacterVirtual：爬台阶、斜坡滑动与站/蹲/趴姿态切换）
+/// 16. 虚拟角色控制器组件（基于 JPH::CharacterVirtual：步行/爬墙/滑翔/游泳/飞行与姿态切换）
 struct CharacterControllerComponent {
     float radius = 0.35f;
     float standingHeight = 1.80f;
     float crouchHeight = 1.15f;
     float proneHeight = 0.55f;
+    float swimHeight = 0.60f;
     float maxSlopeAngleDeg = 45.0f;
     float maxStepHeight = 0.38f;
     float mass = 75.0f;
@@ -379,13 +490,31 @@ struct CharacterControllerComponent {
     std::uint16_t collisionLayer = 0x0002;
     std::uint16_t collisionMask = 0xFFFF;
     CharacterStance stance = CharacterStance::Standing;
+    CharacterMovementMode movementMode = CharacterMovementMode::Walking;
+
+    // 开放世界与沙盒高级移动参数
+    float climbSpeed = 3.2f;
+    float glideGravityScale = 0.15f;
+    float glideMaxFallSpeed = 2.2f;
+    float swimSpeed = 4.0f;
+    float flySpeed = 8.0f;
+    bool sneakEdgeClamp = false; // 开启潜行防跌落（在方块/悬崖边缘自动制动）
 
     // 运行期输入与物理回写状态
     Vec3 desiredVelocity{0.0f};
+    float desiredVerticalVelocity = 0.0f; // 游泳/飞行模式下的垂直期望速度
     float verticalVelocity = 0.0f;
     bool jumpRequested = false;
     bool isGrounded = false;
     Vec3 groundNormal{0.0f, 1.0f, 0.0f};
+    Vec3 wallNormal{0.0f, 0.0f, 1.0f};
+    bool isInWater = false;
+    float waterSurfaceY = 0.0f;
+    float fallDistance = 0.0f;          // 离地后累计下落高度（落地清零前供脚本读取摔落伤害）
+    Vec3 knockbackVelocity{0.0f};
+    Vec3 windVelocity{0.0f};
+    float jumpBufferTimer = 0.0f;
+    float coyoteTimer = 0.0f;
 };
 
 /// 17. 四轮载具约束组件（基于 JPH::VehicleConstraint + WheeledVehicleController）
@@ -434,6 +563,12 @@ struct VehicleComponent {
 };
 
 /// 18. 高度图地形组件（支持 8/16-bit 高度图、RGBA 4 层 Splatmap 与 Jolt HeightField 物理）
+struct TerrainPatch {
+    AABB localBounds;
+    std::uint32_t indexOffset = 0;
+    std::uint32_t indexCount = 0;
+};
+
 struct TerrainComponent {
     std::string heightmapPath;
     std::string splatmapPath;
@@ -450,6 +585,7 @@ struct TerrainComponent {
     bool castShadows = true;
     bool receiveShadows = true;
     bool dirty = true;
+    std::vector<TerrainPatch> patches; // 按区块分块预计算的局部 AABB 与索引范围（供渲染裁剪使用）
 };
 
 /// 19. GPU 公告牌序列帧粒子发射器组件（枪口火焰、烟雾弹、受击火花与环境粒子）
@@ -475,6 +611,31 @@ struct ParticleEmitterComponent {
     float endSize = 0.08f;
     Vec4 startColor{1.0f, 0.78f, 0.32f, 1.0f};
     Vec4 endColor{0.35f, 0.35f, 0.38f, 0.0f};
+};
+
+/// 20. GPU 硬件实例化网格组件（单次 DrawCall 绘制成千上万花草/树木/道具/弹壳）
+struct InstancedMeshComponent {
+    std::string meshPath;
+    PrimitiveMeshType primitive = PrimitiveMeshType::None;
+    PbrMaterialData material;
+    std::vector<Mat4> transforms;
+    std::vector<Vec4> colors; // 可选每实例染色，留空或长度不足时默认白色
+    bool castShadows = false;
+    bool receiveShadows = true;
+    bool visible = true;
+    bool dirty = true;
+};
+
+/// 21. 武器刀光 / 运动轨迹拖尾组件（自动生成面向相机的 HDR 连续三角带）
+struct TrailRendererComponent {
+    float width = 0.35f;
+    float lifetime = 0.35f;
+    float minVertexDistance = 0.08f;
+    std::string texturePath;
+    bool additive = true;
+    bool emitting = true;
+    Vec4 startColor{0.4f, 0.85f, 1.0f, 0.95f};
+    Vec4 endColor{0.1f, 0.45f, 1.0f, 0.0f};
 };
 
 } // namespace vipterra

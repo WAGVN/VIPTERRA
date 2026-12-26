@@ -14,11 +14,15 @@
 #include "vipterra/core/Types.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace vipterra {
+
+class SceneRenderer;
+struct DynamicTtfFont;
 
 struct UiVertex {
     Vec2 posPx{0.0f};
@@ -29,8 +33,18 @@ struct UiVertex {
 struct UiDrawBatch {
     std::string textureKey; // 空字符串表示纯色几何图元
     bool nearestFilter = false;
+    bool alphaOnly = false;
     Vec4 clipRect{0.0f, 0.0f, 1e6f, 1e6f}; // x, y, w, h
     std::vector<UiVertex> vertices;
+};
+
+struct UiDrawRange {
+    std::string textureKey;
+    bool nearestFilter = false;
+    bool alphaOnly = false;
+    Vec4 clipRect{0.0f, 0.0f, 1e6f, 1e6f};
+    std::uint32_t firstVertex = 0;
+    std::uint32_t vertexCount = 0;
 };
 
 struct BitmapGlyph {
@@ -44,6 +58,7 @@ struct BitmapFont {
     int texHeight = 64;
     float lineHeight = 8.0f;
     bool nearestFilter = true;
+    bool alphaOnly = false;
     std::unordered_map<std::uint32_t, BitmapGlyph> glyphs;
 };
 
@@ -59,6 +74,24 @@ public:
 
     /// 加载 BMFont JSON 字体描述（含 texture、lineHeight、glyphs 表，支持 Unicode 中文 HUD）
     bool LoadBitmapFont(const std::string& fontId, const std::string& jsonPath, AssetManager& assets);
+
+    /// 加载 TrueType/OpenType (.ttf/.ttc) 动态字体（按需光栅化任意 Unicode / 中日韩字形图集）
+    bool LoadTrueTypeFont(
+        const std::string& fontId,
+        const std::string& fontPath,
+        float bakedPixelHeight = 28.0f,
+        int fontIndex = 0
+    );
+
+    /// 自动加载跨平台系统 CJK 字体（Windows 微软雅黑/黑体、macOS PingFang、Linux Noto/WenQuanYi）
+    bool LoadSystemCjkFont(const std::string& fontId, float bakedPixelHeight = 28.0f);
+
+    /// 设置/获取未指定 fontId 时的默认 UI 字体（未设置时回退内置 8x8 ASCII 点阵字体）
+    void SetDefaultFont(const std::string& fontId);
+    const std::string& GetDefaultFont() const noexcept { return m_defaultFontId; }
+
+    /// 将动态更新后的 TTF 字形图集同步到 AssetManager 与 SceneRenderer GPU 纹理缓存
+    void SyncDynamicFonts(AssetManager& assets, SceneRenderer* renderer = nullptr);
 
     void PushClipRect(const Vec4& xywh);
     void PopClipRect();
@@ -105,6 +138,35 @@ public:
         bool centerDot = true
     );
 
+    /// 环形扇区进度填充（用于原神体力条、技能冷却扫光与蓄力圆环）
+    void DrawRadialFill(
+        const Vec2& center,
+        float innerRadius,
+        float outerRadius,
+        float fillFraction01,
+        float startAngleRad,
+        const Vec4& color,
+        int segments = 32
+    );
+
+    /// 圆形轮廓线（用于雷达/小地图边框与技能外环）
+    void DrawCircleOutline(
+        const Vec2& center,
+        float radius,
+        float thickness,
+        const Vec4& color,
+        int segments = 32
+    );
+
+    /// 将 3D 世界坐标投影到屏幕像素坐标（返回是否在相机前方可见）
+    static bool WorldToScreen(
+        const Vec3& worldPos,
+        const Mat4& viewProj,
+        float screenWidth,
+        float screenHeight,
+        Vec2& outScreenPos
+    ) noexcept;
+
     void DrawString(
         const std::string& utf8Text,
         const Vec2& pos,
@@ -117,7 +179,11 @@ public:
 
     static bool HitTestRect(const Vec2& point, const Vec2& rectPos, const Vec2& rectSize) noexcept;
 
-    const std::vector<UiDrawBatch>& GetBatches() const noexcept { return m_batches; }
+    /// 兼容批次访问接口（首次调用时按扁平顶点惰性切分）
+    const std::vector<UiDrawBatch>& GetBatches() const;
+    /// 零分配扁平顶点与绘制范围访问接口（供 SceneRenderer 主路径直接消费）
+    const std::vector<UiVertex>& GetFlatVertices() const noexcept { return m_flatVertices; }
+    const std::vector<UiDrawRange>& GetDrawRanges() const noexcept { return m_ranges; }
     float GetScreenWidth() const noexcept { return m_screenWidth; }
     float GetScreenHeight() const noexcept { return m_screenHeight; }
 
@@ -126,16 +192,31 @@ private:
     void AppendQuad(
         const std::string& textureKey,
         bool nearest,
+        bool alphaOnly,
         const Vec2& p0, const Vec2& p1, const Vec2& p2, const Vec2& p3,
         const Vec2& uv0, const Vec2& uv1, const Vec2& uv2, const Vec2& uv3,
+        const Vec4& color
+    );
+    void AppendTriangle(
+        const std::string& textureKey,
+        bool nearest,
+        bool alphaOnly,
+        const Vec2& p0, const Vec2& p1, const Vec2& p2,
+        const Vec2& uv0, const Vec2& uv1, const Vec2& uv2,
         const Vec4& color
     );
 
     float m_screenWidth = 1280.0f;
     float m_screenHeight = 720.0f;
     std::vector<Vec4> m_clipStack;
-    std::vector<UiDrawBatch> m_batches;
+    std::vector<UiVertex> m_flatVertices;
+    std::vector<UiDrawRange> m_ranges;
+    mutable std::vector<UiDrawBatch> m_batches;
+    mutable bool m_batchesDirty = true;
+    mutable std::unordered_map<std::string, Vec2> m_measureCache;
     std::unordered_map<std::string, BitmapFont> m_fonts;
+    std::unordered_map<std::string, std::shared_ptr<DynamicTtfFont>> m_ttfFonts;
+    std::string m_defaultFontId;
     bool m_builtinTextureUploaded = false;
 };
 

@@ -102,3 +102,46 @@ TEST_CASE("ECS - 12 类组件挂载与 View 遍历") {
     CHECK(view.size() == 1);
     CHECK(view[0] == e);
 }
+
+TEST_CASE("ECS - 内存快照还原、增量 Transform 改写检测与 CopyEntityFrom") {
+    World world;
+    const Entity parent = world.CreateEntity("ParentSnap");
+    const Entity child = world.CreateEntity("ChildSnap");
+    REQUIRE(world.SetParent(child, parent));
+    world.GetComponent<TransformComponent>(parent)->position = Vec3(3.0f, 0.0f, 0.0f);
+    world.GetComponent<TransformComponent>(child)->position = Vec3(0.0f, 2.0f, 0.0f);
+    TransformSystem::UpdateAll(world);
+
+    // 不显式置 dirty，直接修改 position 也必须触发递增传播
+    world.GetComponent<TransformComponent>(parent)->position.x = 7.0f;
+    TransformSystem::UpdateAll(world);
+    CHECK(world.GetComponent<TransformComponent>(child)->GetWorldPosition().x == doctest::Approx(7.0f));
+
+    // 生成内存级快照，修改世界后还原，实体句柄必须保持存活且数据回滚
+    const auto snap = world.CreateSnapshot();
+    world.GetComponent<TransformComponent>(parent)->position.x = 99.0f;
+    const Entity temp = world.CreateEntity("Temporary");
+    world.DestroyEntity(child);
+    REQUIRE_FALSE(world.IsAlive(child));
+
+    world.RestoreSnapshot(snap);
+    CHECK_FALSE(world.IsAlive(temp));
+    REQUIRE(world.IsAlive(parent));
+    REQUIRE(world.IsAlive(child));
+    CHECK(world.GetComponent<TransformComponent>(parent)->position.x == doctest::Approx(7.0f));
+    CHECK(world.FindEntityByUuid(world.GetComponent<TagComponent>(child)->uuid) == child);
+
+    // 测试 CopyEntityFrom 与 ForEach
+    const Entity cloned = world.CreateEntity("Cloned");
+    world.AddComponent<LightComponent>(parent).intensity = 5.5f;
+    world.CopyEntityFrom(world, parent, cloned, true);
+    CHECK(world.GetComponent<TagComponent>(cloned)->name == "Cloned");
+    REQUIRE(world.HasComponent<LightComponent>(cloned));
+    CHECK(world.GetComponent<LightComponent>(cloned)->intensity == doctest::Approx(5.5f));
+
+    int lightCount = 0;
+    world.ForEach<TransformComponent, LightComponent>([&](Entity, TransformComponent&, LightComponent& l) {
+        if (l.intensity > 5.0f) ++lightCount;
+    });
+    CHECK(lightCount == 2);
+}

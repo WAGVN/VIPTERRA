@@ -14,8 +14,11 @@
 #define TINYGLTF_IMPLEMENTATION
 #define STB_IMAGE_IMPLEMENTATION
 #define STB_IMAGE_WRITE_IMPLEMENTATION
+#define STB_TRUETYPE_IMPLEMENTATION
+#define STBI_THREAD_LOCAL thread_local
 
 #include <tiny_gltf.h>
+#include <stb_truetype.h>
 
 #if defined(_MSC_VER)
 #pragma warning(pop)

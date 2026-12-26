@@ -101,7 +101,7 @@ bool IblBaker::CreatePipelines() {
     auto brdfFrag = ShaderCompiler::CreateShaderFromFile(m_device, "engine://shaders/brdf_lut.frag", ShaderStage::Fragment);
 
     if (!cubeVert || !equirectFrag || !irradianceFrag || !prefilterFrag || !fsVert || !brdfFrag) {
-        VIPTERRA_LOG_ERROR("IblBaker", "IBL 着色器编译失败");
+        VIPTERRA_LOG_ERROR("IblBaker", "IBL shader compilation failed");
         return false;
     }
 
@@ -299,6 +299,31 @@ bool IblBaker::BakeFromHdri(const ImageDataRGBA32F& hdriImage, const std::string
         renderCubeFaces(m_prefilterPipeline, envCube, preCube, mip, mipSize, roughness);
     }
 
+    // Pass 4：合并 BRDF LUT 到同一命令列表与 waitForIdle，避免多余提交与二次 GPU 同步等待
+    if (!m_brdfLut) {
+        constexpr std::uint32_t kLutSize = 256;
+        nvrhi::TextureDesc td;
+        td.width = kLutSize;
+        td.height = kLutSize;
+        td.format = nvrhi::Format::RG16_FLOAT;
+        td.isRenderTarget = true;
+        td.isShaderResource = true;
+        td.initialState = nvrhi::ResourceStates::ShaderResource;
+        td.keepInitialState = true;
+        td.debugName = "IBL_BRDF_LUT";
+        m_brdfLut = m_device->createTexture(td);
+
+        auto brdfFb = m_device->createFramebuffer(nvrhi::FramebufferDesc().addColorAttachment(m_brdfLut));
+        nvrhi::GraphicsState brdfState;
+        brdfState.pipeline = m_brdfLutPipeline;
+        brdfState.framebuffer = brdfFb;
+        brdfState.viewport.addViewportAndScissorRect(nvrhi::Viewport(static_cast<float>(kLutSize), static_cast<float>(kLutSize)));
+        cmd->setGraphicsState(brdfState);
+        nvrhi::DrawArguments brdfArgs;
+        brdfArgs.vertexCount = 3;
+        cmd->draw(brdfArgs);
+    }
+
     cmd->close();
     m_device->executeCommandList(cmd);
     m_device->waitForIdle();
@@ -306,12 +331,12 @@ bool IblBaker::BakeFromHdri(const ImageDataRGBA32F& hdriImage, const std::string
     outResources.envCubemap = envCube;
     outResources.irradianceMap = irrCube;
     outResources.prefilterMap = preCube;
-    outResources.brdfLut = GetOrCreateBrdfLut();
+    outResources.brdfLut = m_brdfLut;
     outResources.sourceHdriPath = sourcePath;
     outResources.valid = (outResources.envCubemap && outResources.irradianceMap && outResources.prefilterMap && outResources.brdfLut);
 
-    VIPTERRA_LOG_INFO("IblBaker", "IBL 预计算完成: ", sourcePath,
-                      " (Env=512², Irradiance=32², Prefilter=128²x5, BRDF_LUT=256²)");
+    VIPTERRA_LOG_INFO("IblBaker", "IBL precompute finished: ", sourcePath,
+                      " (Env=512x512, Irradiance=32x32, Prefilter=128x128x5, BRDF_LUT=256x256)");
     return outResources.valid;
 }
 

@@ -5,13 +5,21 @@
  * @details 通过 IEngineOverlay 钩子彻底解耦运行时与编辑器：发布构建不链接任何编辑器/ImGui 代码
  */
 
+#include "vipterra/ai/AiSystem.h"
+#include "vipterra/ai/NavigationSystem.h"
 #include "vipterra/animation/AnimationSystem.h"
 #include "vipterra/asset/AssetManager.h"
 #include "vipterra/audio/AudioEngine.h"
 #include "vipterra/core/Clock.h"
 #include "vipterra/core/EventBus.h"
+#include "vipterra/core/SaveSystem.h"
 #include "vipterra/ecs/World.h"
 #include "vipterra/gameplay/BallisticsSystem.h"
+#include "vipterra/gameplay/CameraSystem.h"
+#include "vipterra/gameplay/CombatSystem.h"
+#include "vipterra/gameplay/InventorySystem.h"
+#include "vipterra/gameplay/QuestSystem.h"
+#include "vipterra/localization/LocalizationSystem.h"
 #include "vipterra/net/NetworkManager.h"
 #include "vipterra/physics/PhysicsWorld.h"
 #include "vipterra/platform/Window.h"
@@ -24,7 +32,10 @@
 #include "vipterra/terrain/TerrainSystem.h"
 #include "vipterra/ui/UiCanvas.h"
 #include "vipterra/voxel/VoxelWorld.h"
+#include "vipterra/world/WorldStreamer.h"
 
+#include <atomic>
+#include <optional>
 #include <string>
 
 namespace vipterra {
@@ -45,15 +56,30 @@ public:
     virtual bool ShouldRenderDirectlyToBackBuffer() const { return false; }
 };
 
+struct VoxelStreamingConfig {
+    bool enabled = false;
+    int loadRadiusChunks = 4;
+    int unloadRadiusChunks = 6;
+    std::uint32_t seed = 1337u;
+    int maxNewChunksPerFrame = 2;
+    int maxSyncChunksPerFrame = 2;
+    bool strictCircle = false;
+};
+
 struct EngineConfig {
     ProjectConfig project;
     std::string projectPath;
     std::string sceneOverride;
     bool headless = false;
+#ifdef NDEBUG
+    bool enableValidation = false;
+#else
     bool enableValidation = true;
+#endif
     bool enableAudioNullFallback = false;
     bool startPlaying = true;
     int maxFrames = -1; // >0 时运行指定帧数后自动退出（用于自动化冒烟测试）
+    int maxFps = 0;     // >0 时覆盖项目帧率上限（仅非 headless 窗口主循环生效）
 };
 
 class EngineApp {
@@ -84,6 +110,9 @@ public:
     void CapturePlayModeSnapshot();
     void RestorePlayModeSnapshot();
 
+    /// 全局浮点原点偏移：同步平移 ECS、物理、体素、AI、导航、相机、弹道与粒子子系统
+    void ShiftWorldOrigin(const Vec3& shiftDelta);
+
     // ---------------- 子系统访问器 ----------------
     World& GetWorld() noexcept { return m_world; }
     const World& GetWorld() const noexcept { return m_world; }
@@ -101,6 +130,14 @@ public:
     NetworkManager& GetNetwork() noexcept { return m_network; }
     AudioEngine& GetAudio() noexcept { return m_audio; }
     ScriptEngine& GetScripts() noexcept { return m_scripts; }
+    NavigationSystem& GetNavigation() noexcept { return m_navigation; }
+    AiSystem& GetAi() noexcept { return m_ai; }
+    WorldStreamer& GetStreamer() noexcept { return m_streamer; }
+    CombatSystem& GetCombat() noexcept { return m_combat; }
+    InventoryRegistry& GetInventory() noexcept { return m_inventory; }
+    CameraSystem& GetCamera() noexcept { return m_camera; }
+    QuestSystem& GetQuests() noexcept { return m_quests; }
+    LocalizationSystem& GetLocalization() noexcept { return m_localization; }
     Clock& GetClock() noexcept { return m_clock; }
     EventBus& GetEventBus() noexcept { return m_eventBus; }
     const EngineConfig& GetConfig() const noexcept { return m_config; }
@@ -109,9 +146,12 @@ public:
     void RequestQuit() noexcept { m_quitRequested = true; }
     std::string GetActiveScenePath() const noexcept { return m_activeScenePath; }
     void SetActiveScenePath(const std::string& p) { m_activeScenePath = p; }
+    void SetVoxelStreamingConfig(const VoxelStreamingConfig& cfg) noexcept { m_voxelStreaming = cfg; }
+    const VoxelStreamingConfig& GetVoxelStreamingConfig() const noexcept { return m_voxelStreaming; }
 
 private:
     EngineConfig m_config;
+    VoxelStreamingConfig m_voxelStreaming;
     std::string m_activeScenePath;
 
     EventBus m_eventBus;
@@ -130,10 +170,18 @@ private:
     UiCanvas m_uiCanvas;
     NetworkManager m_network;
     AudioEngine m_audio;
+    NavigationSystem m_navigation;
+    AiSystem m_ai;
+    WorldStreamer m_streamer;
+    CombatSystem m_combat;
+    InventoryRegistry m_inventory;
+    CameraSystem m_camera;
+    QuestSystem m_quests;
+    LocalizationSystem m_localization;
     ScriptEngine m_scripts;
 
     IEngineOverlay* m_overlay = nullptr;
-    std::string m_playSnapshotJson;
+    std::optional<World::WorldSnapshot> m_playSnapshot;
 
     bool m_initialized = false;
     bool m_simulationRunning = true;

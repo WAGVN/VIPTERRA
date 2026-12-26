@@ -9,12 +9,53 @@
 #include "vipterra/runtime/ProjectConfig.h"
 
 #include <nlohmann/json.hpp>
+#include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <vector>
 
 namespace vipterra::editor {
 
 using Json = nlohmann::json;
+
+namespace {
+bool EndsWithCI(const std::string& str, const char* suffix) {
+    const std::size_t sLen = std::strlen(suffix);
+    if (str.size() < sLen) return false;
+    const std::size_t off = str.size() - sLen;
+    for (std::size_t i = 0; i < sLen; ++i) {
+        if (std::tolower(static_cast<unsigned char>(str[off + i])) !=
+            std::tolower(static_cast<unsigned char>(suffix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ShouldSkipExportFile(const std::string& relStr) {
+    if (relStr.find("shaders/cache/") != std::string::npos) return true;
+    if (EndsWithCI(relStr, ".tmp") || EndsWithCI(relStr, ".log") || EndsWithCI(relStr, ".pdb")) return true;
+    if (relStr == "imgui.ini" || EndsWithCI(relStr, "/imgui.ini") ||
+        relStr == "vipterra_imgui.ini" || EndsWithCI(relStr, "/vipterra_imgui.ini")) {
+        return true;
+    }
+    return false;
+}
+
+bool CopyFileIncremental(const fs::path& src, const fs::path& dst, std::error_code& ec) {
+    if (fs::exists(dst, ec) && fs::is_regular_file(dst, ec)) {
+        const auto sSize = fs::file_size(src, ec);
+        const auto dSize = fs::file_size(dst, ec);
+        const auto sTime = fs::last_write_time(src, ec);
+        const auto dTime = fs::last_write_time(dst, ec);
+        if (!ec && sSize == dSize && sTime == dTime) {
+            return true; // 增量跳过未修改资产，保持零冗余磁盘复制
+        }
+    }
+    fs::create_directories(dst.parent_path(), ec);
+    return fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+}
+} // namespace
 
 std::string GameExporter::LocateShippingRuntimeBinary() {
     const std::string exeDir = FileSystem::GetExecutableDirectory();
@@ -52,13 +93,13 @@ ExportReport GameExporter::Export(const ExportOptions& options) {
         : FileSystem::ResolveAssetPath(options.runtimeBinaryOverride);
 
     if (runtimeSrc.empty() || !FileSystem::Exists(runtimeSrc)) {
-        report.message = "未找到纯发布态运行时可执行文件 vipterra_runtime，请先构建目标 vipterra_runtime";
+        report.message = "Shipping runtime executable vipterra_runtime not found. Build target vipterra_runtime first.";
         VIPTERRA_LOG_ERROR("GameExporter", report.message);
         return report;
     }
 
     if (!FileSystem::EnsureDirectory(options.outputDir)) {
-        report.message = "无法创建导出目录: " + options.outputDir;
+        report.message = "Unable to create export directory: " + options.outputDir;
         return report;
     }
 
@@ -69,7 +110,7 @@ ExportReport GameExporter::Export(const ExportOptions& options) {
 #endif
     const std::string dstExe = FileSystem::NormalizePath((fs::u8path(options.outputDir) / dstExeName).u8string());
     if (!FileSystem::CopyFileOverwrite(runtimeSrc, dstExe)) {
-        report.message = "复制发布态运行时失败: " + runtimeSrc + " -> " + dstExe;
+        report.message = "Failed to copy shipping runtime: " + runtimeSrc + " -> " + dstExe;
         return report;
     }
     report.exportedExecutablePath = dstExe;
@@ -83,9 +124,10 @@ ExportReport GameExporter::Export(const ExportOptions& options) {
         for (const auto& entry : fs::recursive_directory_iterator(srcShadersRoot, ec)) {
             if (!entry.is_regular_file()) continue;
             const fs::path rel = fs::relative(entry.path(), srcShadersRoot, ec);
+            const std::string relStr = FileSystem::NormalizePath(rel.u8string());
+            if (ShouldSkipExportFile(relStr)) continue;
             const fs::path dstFile = dstShadersRoot / rel;
-            fs::create_directories(dstFile.parent_path(), ec);
-            if (fs::copy_file(entry.path(), dstFile, fs::copy_options::overwrite_existing, ec)) {
+            if (CopyFileIncremental(entry.path(), dstFile, ec)) {
                 ++report.copiedAssetFiles;
             }
         }
@@ -110,23 +152,31 @@ ExportReport GameExporter::Export(const ExportOptions& options) {
             if (!entry.is_regular_file()) continue;
             const fs::path rel = fs::relative(entry.path(), srcRoot, ec);
             const std::string relStr = FileSystem::NormalizePath(rel.u8string());
-            if (relStr.find("shaders/cache/") != std::string::npos) continue;
+            if (ShouldSkipExportFile(relStr)) continue;
 
             const fs::path dstFile = dstRoot / rel;
-            fs::create_directories(dstFile.parent_path(), ec);
-            if (fs::copy_file(entry.path(), dstFile, fs::copy_options::overwrite_existing, ec)) {
+            if (CopyFileIncremental(entry.path(), dstFile, ec)) {
                 ++report.copiedAssetFiles;
             }
         }
     }
 
-    // 写出游戏项目清单 game.vipproj
+    // 写出游戏项目清单 game.vipproj（继承源项目的分辨率、VSync 与渲染默认值）
     ProjectConfig proj;
+    if (!projRoot.empty()) {
+        const std::string srcProjManifest = FileSystem::NormalizePath((fs::u8path(projRoot) / "project.vipproj").u8string());
+        const std::string srcGameManifest = FileSystem::NormalizePath((fs::u8path(projRoot) / "game.vipproj").u8string());
+        if (FileSystem::Exists(srcProjManifest)) {
+            ProjectConfig::LoadFromFile(srcProjManifest, proj);
+        } else if (FileSystem::Exists(srcGameManifest)) {
+            ProjectConfig::LoadFromFile(srcGameManifest, proj);
+        }
+    }
     proj.name = options.gameName;
     proj.entryScene = FileSystem::NormalizePath(options.entryScene);
     const std::string projPath = FileSystem::NormalizePath((fs::u8path(options.outputDir) / "game.vipproj").u8string());
     if (!ProjectConfig::SaveToFile(projPath, proj).ok) {
-        report.message = "写入导出项目清单失败: " + projPath;
+        report.message = "Failed to write exported project manifest: " + projPath;
         return report;
     }
     report.projectManifestPath = projPath;
@@ -156,7 +206,7 @@ ExportReport GameExporter::Export(const ExportOptions& options) {
         const int exitCode = std::system(cmd.c_str());
         report.smokeTestPassed = (exitCode == 0);
         if (!report.smokeTestPassed) {
-            report.message = "导出完成但独立运行冒烟测试失败，退出码=" + std::to_string(exitCode);
+            report.message = "Export succeeded but the standalone smoke test failed, exit code=" + std::to_string(exitCode);
             return report;
         }
     } else {
@@ -164,7 +214,7 @@ ExportReport GameExporter::Export(const ExportOptions& options) {
     }
 
     report.ok = true;
-    report.message = "成功导出纯发布游戏至: " + options.outputDir + " (资源文件数=" + std::to_string(report.copiedAssetFiles) + ")";
+    report.message = "Shipping game exported to: " + options.outputDir + " (asset files=" + std::to_string(report.copiedAssetFiles) + ")";
     VIPTERRA_LOG_INFO("GameExporter", report.message);
     return report;
 }

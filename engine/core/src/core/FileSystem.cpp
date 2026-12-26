@@ -6,6 +6,8 @@
 #include "vipterra/core/FileSystem.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <fstream>
 #include <sstream>
 
@@ -27,6 +29,10 @@ std::string& EngineRootStorage() {
 std::string& ProjectRootStorage() {
     static std::string s_projRoot;
     return s_projRoot;
+}
+std::atomic<std::uint64_t>& RootVersionStorage() {
+    static std::atomic<std::uint64_t> s_ver{1};
+    return s_ver;
 }
 } // namespace
 
@@ -99,28 +105,32 @@ std::string FileSystem::NormalizePath(const std::string& path) {
 }
 
 std::string FileSystem::GetExecutableDirectory() {
+    static const std::string s_cachedExeDir = []() -> std::string {
 #if defined(_WIN32)
-    wchar_t buf[MAX_PATH * 4]{};
-    const DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])));
-    if (len == 0) return {};
-    return NormalizePath(fs::path(buf, buf + len).parent_path().u8string());
+        wchar_t buf[MAX_PATH * 4]{};
+        const DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])));
+        if (len == 0) return {};
+        return NormalizePath(fs::path(buf, buf + len).parent_path().u8string());
 #elif defined(__APPLE__)
-    std::uint32_t size = 0;
-    _NSGetExecutablePath(nullptr, &size);
-    std::string buf(size, '\0');
-    if (_NSGetExecutablePath(buf.data(), &size) != 0) return {};
-    return NormalizePath(fs::path(buf.c_str()).parent_path().u8string());
+        std::uint32_t size = 0;
+        _NSGetExecutablePath(nullptr, &size);
+        std::string buf(size, '\0');
+        if (_NSGetExecutablePath(buf.data(), &size) != 0) return {};
+        return NormalizePath(fs::path(buf.c_str()).parent_path().u8string());
 #else
-    char buf[4096]{};
-    const ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-    if (len <= 0) return {};
-    buf[len] = '\0';
-    return NormalizePath(fs::path(buf).parent_path().u8string());
+        char buf[4096]{};
+        const ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+        if (len <= 0) return {};
+        buf[len] = '\0';
+        return NormalizePath(fs::path(buf).parent_path().u8string());
 #endif
+    }();
+    return s_cachedExeDir;
 }
 
 void FileSystem::SetEngineRoot(const std::string& dirPath) {
     EngineRootStorage() = NormalizePath(dirPath);
+    RootVersionStorage().fetch_add(1, std::memory_order_relaxed);
 }
 
 std::string FileSystem::GetEngineRoot() {
@@ -142,6 +152,11 @@ std::string FileSystem::GetEngineRoot() {
 
 void FileSystem::SetProjectRoot(const std::string& dirPath) {
     ProjectRootStorage() = NormalizePath(dirPath);
+    RootVersionStorage().fetch_add(1, std::memory_order_relaxed);
+}
+
+std::uint64_t FileSystem::GetRootVersion() noexcept {
+    return RootVersionStorage().load(std::memory_order_relaxed);
 }
 
 std::string FileSystem::GetProjectRoot() {
@@ -190,15 +205,17 @@ std::string FileSystem::ResolveAssetPath(const std::string& relativeOrAbsPath, c
     if (cleanPath.rfind("engine://", 0) == 0) {
         return ResolveEnginePath(cleanPath);
     }
+    bool isProjectScoped = false;
     constexpr const char* kProjPrefix = "project://";
     if (cleanPath.rfind(kProjPrefix, 0) == 0) {
         cleanPath = cleanPath.substr(std::char_traits<char>::length(kProjPrefix));
+        isProjectScoped = true;
     }
 
     const fs::path input = fs::u8path(cleanPath);
     std::error_code ec;
 
-    // 1. 优先检查给定基准目录、当前活动游戏项目目录
+    // 1. 优先检查给定基准目录、当前活动游戏项目目录（避免被工作目录同名文件劫持）
     std::vector<fs::path> candidates;
     if (!baseDir.empty()) {
         candidates.push_back(fs::u8path(baseDir) / input);
@@ -206,15 +223,17 @@ std::string FileSystem::ResolveAssetPath(const std::string& relativeOrAbsPath, c
     if (!ProjectRootStorage().empty()) {
         candidates.push_back(fs::u8path(ProjectRootStorage()) / input);
     }
-    // 2. 当前工作目录
-    if (fs::exists(input, ec)) {
-        return NormalizePath(fs::absolute(input, ec).u8string());
+    if (!isProjectScoped) {
+        candidates.push_back(input);
     }
-    // 3. 可执行文件目录与源码根目录
+
     const std::string exeDir = GetExecutableDirectory();
     if (!exeDir.empty()) {
         candidates.push_back(fs::u8path(exeDir) / input);
         candidates.push_back(fs::u8path(exeDir).parent_path() / input);
+    }
+    if (isProjectScoped) {
+        candidates.push_back(input);
     }
 #ifdef VIPTERRA_ENGINE_DIR
     candidates.push_back(fs::u8path(VIPTERRA_ENGINE_DIR) / input);
@@ -234,6 +253,25 @@ std::string FileSystem::ResolveAssetPath(const std::string& relativeOrAbsPath, c
     return cleanPath;
 }
 
+std::string FileSystem::ResolveWritePath(const std::string& relativeOrAbsPath) {
+    if (relativeOrAbsPath.empty()) return {};
+    const std::string cleanPath = NormalizePath(relativeOrAbsPath);
+    constexpr const char* kProjPrefix = "project://";
+    if (cleanPath.rfind(kProjPrefix, 0) == 0) {
+        const std::string rel = cleanPath.substr(std::char_traits<char>::length(kProjPrefix));
+        if (!ProjectRootStorage().empty()) {
+            return NormalizePath((fs::u8path(ProjectRootStorage()) / fs::u8path(rel)).u8string());
+        }
+        return rel;
+    }
+    constexpr const char* kEngPrefix = "engine://";
+    if (cleanPath.rfind(kEngPrefix, 0) == 0) {
+        const std::string rel = cleanPath.substr(std::char_traits<char>::length(kEngPrefix));
+        return NormalizePath((fs::u8path(GetEngineRoot()) / fs::u8path(rel)).u8string());
+    }
+    return cleanPath;
+}
+
 std::uint64_t FileSystem::HashString64(const std::string& text) noexcept {
     // 标准 FNV-1a 64 位哈希算法：分布均匀且计算极快
     constexpr std::uint64_t kOffsetBasis = 14695981039346656037ULL;
@@ -244,6 +282,16 @@ std::uint64_t FileSystem::HashString64(const std::string& text) noexcept {
         hash *= kPrime;
     }
     return hash;
+}
+
+std::int64_t FileSystem::GetFileLastWriteTimeNs(const std::string& path) {
+    if (path.empty()) return 0;
+    std::error_code ec;
+    const auto ftime = fs::last_write_time(fs::u8path(path), ec);
+    if (ec) return 0;
+    return static_cast<std::int64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(ftime.time_since_epoch()).count()
+    );
 }
 
 bool FileSystem::CopyFileOverwrite(const std::string& src, const std::string& dst) {

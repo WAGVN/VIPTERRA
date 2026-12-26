@@ -52,6 +52,36 @@ TEST_CASE("Assets - glTF 2.0 (.glb) 写出、解析与材质纹理保留") {
     fs::remove_all("test_output", ec);
 }
 
+TEST_CASE("Assets - 按需图元、EvictUnused 淘汰与 glTF 零拷贝别名共享") {
+    const std::string glbPath = "test_output/unit_alias.glb";
+    REQUIRE(GltfLoader::WriteProceduralShowcaseGlb(glbPath, false));
+
+    AssetManager assets;
+    CHECK(assets.GetTotalCpuBytes() == 0); // 构造不再预生成 5 份内建几何体
+
+    const auto cube = assets.GetMesh({}, PrimitiveMeshType::Cube);
+    REQUIRE(cube != nullptr);
+    CHECK(assets.GetTotalCpuBytes() > 0);
+
+    {
+        const auto gltf = assets.LoadGltf(glbPath);
+        REQUIRE(gltf != nullptr);
+        const auto primMesh = assets.GetMesh(gltf->primitives[0].key);
+        REQUIRE(primMesh != nullptr);
+        // aliasing shared_ptr 直接指向 gltf->primitives[0].mesh，零深拷贝
+        CHECK(primMesh.get() == &gltf->primitives[0].mesh);
+    }
+
+    // 外部仅保留 cube，glTF 与嵌入式纹理可被 EvictUnused 回收
+    const std::size_t beforeBytes = assets.GetTotalCpuBytes();
+    const std::size_t freed = assets.EvictUnused(0);
+    CHECK(freed > 0);
+    CHECK(assets.GetTotalCpuBytes() < beforeBytes);
+
+    std::error_code ec;
+    fs::remove_all("test_output", ec);
+}
+
 TEST_CASE("Assets - 程序化 Radiance HDRI 环境贴图写出与加载校验") {
     const std::string hdrPath = "test_output/unit_env.hdr";
     std::string header = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 4 +X 8\n";
@@ -71,6 +101,36 @@ TEST_CASE("Assets - 程序化 Radiance HDRI 环境贴图写出与加载校验") 
     fs::remove_all("test_output", ec);
 }
 
+TEST_CASE("Assets - 按需图元、EvictUnused 淘汰与 glTF 零拷贝别名共享") {
+    const std::string glbPath = "test_output/unit_alias.glb";
+    REQUIRE(GltfLoader::WriteProceduralShowcaseGlb(glbPath, false));
+
+    AssetManager assets;
+    CHECK(assets.GetTotalCpuBytes() == 0); // 构造不再预生成 5 份内建几何体
+
+    const auto cube = assets.GetMesh({}, PrimitiveMeshType::Cube);
+    REQUIRE(cube != nullptr);
+    CHECK(assets.GetTotalCpuBytes() > 0);
+
+    {
+        const auto gltf = assets.LoadGltf(glbPath);
+        REQUIRE(gltf != nullptr);
+        const auto primMesh = assets.GetMesh(gltf->primitives[0].key);
+        REQUIRE(primMesh != nullptr);
+        // aliasing shared_ptr 直接指向 gltf->primitives[0].mesh，零深拷贝
+        CHECK(primMesh.get() == &gltf->primitives[0].mesh);
+    }
+
+    // 外部仅保留 cube，glTF 与嵌入式纹理可被 EvictUnused 回收
+    const std::size_t beforeBytes = assets.GetTotalCpuBytes();
+    const std::size_t freed = assets.EvictUnused(0);
+    CHECK(freed > 0);
+    CHECK(assets.GetTotalCpuBytes() < beforeBytes);
+
+    std::error_code ec;
+    fs::remove_all("test_output", ec);
+}
+
 TEST_CASE("Assets - 程序化 WAV 音频生成校验") {
     const std::string wavPath = "test_output/test_chime.wav";
     REQUIRE(ProceduralAudio::WriteChimeWav(wavPath, 0.2f));
@@ -81,6 +141,36 @@ TEST_CASE("Assets - 程序化 WAV 音频生成校验") {
     CHECK(bytes[1] == 'I');
     CHECK(bytes[2] == 'F');
     CHECK(bytes[3] == 'F');
+
+    std::error_code ec;
+    fs::remove_all("test_output", ec);
+}
+
+TEST_CASE("Assets - 按需图元、EvictUnused 淘汰与 glTF 零拷贝别名共享") {
+    const std::string glbPath = "test_output/unit_alias.glb";
+    REQUIRE(GltfLoader::WriteProceduralShowcaseGlb(glbPath, false));
+
+    AssetManager assets;
+    CHECK(assets.GetTotalCpuBytes() == 0); // 构造不再预生成 5 份内建几何体
+
+    const auto cube = assets.GetMesh({}, PrimitiveMeshType::Cube);
+    REQUIRE(cube != nullptr);
+    CHECK(assets.GetTotalCpuBytes() > 0);
+
+    {
+        const auto gltf = assets.LoadGltf(glbPath);
+        REQUIRE(gltf != nullptr);
+        const auto primMesh = assets.GetMesh(gltf->primitives[0].key);
+        REQUIRE(primMesh != nullptr);
+        // aliasing shared_ptr 直接指向 gltf->primitives[0].mesh，零深拷贝
+        CHECK(primMesh.get() == &gltf->primitives[0].mesh);
+    }
+
+    // 外部仅保留 cube，glTF 与嵌入式纹理可被 EvictUnused 回收
+    const std::size_t beforeBytes = assets.GetTotalCpuBytes();
+    const std::size_t freed = assets.EvictUnused(0);
+    CHECK(freed > 0);
+    CHECK(assets.GetTotalCpuBytes() < beforeBytes);
 
     std::error_code ec;
     fs::remove_all("test_output", ec);

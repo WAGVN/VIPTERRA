@@ -1,0 +1,67 @@
+{
+  "format": "vipterra.scene",
+  "version": 1,
+  "entities": [
+    {
+      "name": "GameDirector",
+      "uuid": "11111111111111111111111111111101",
+      "parentUuid": "",
+      "components": {
+        "Tag": { "name": "GameDirector", "tag": "Director", "active": true },
+        "Transform": { "position": [0, 0, 0], "rotation": [1, 0, 0, 0], "scale": [1, 1, 1] },
+        "Script": { "scriptPath": "project://assets/scripts/main.lua", "inlineSource": "", "enabled": true }
+      }
+    },
+    {
+      "name": "SunLight",
+      "uuid": "11111111111111111111111111111102",
+      "parentUuid": "",
+      "components": {
+        "Tag": { "name": "SunLight", "tag": "Light", "active": true },
+        "Transform": { "position": [0, 30, 0], "rotation": [1, 0, 0, 0], "scale": [1, 1, 1] },
+        "Light": {
+          "type": 0,
+          "color": [1.0, 0.96, 0.88],
+          "intensity": 3.4,
+          "range": 100.0,
+          "castShadows": true
+        }
+      }
+    },
+    {
+      "name": "WorldEnv",
+      "uuid": "11111111111111111111111111111103",
+      "parentUuid": "",
+      "components": {
+        "Tag": { "name": "WorldEnv", "tag": "Env", "active": true },
+        "Transform": { "position": [0, 0, 0], "rotation": [1, 0, 0, 0], "scale": [1, 1, 1] },
+        "Environment": {
+          "hdriPath": "",
+          "intensity": 0.95,
+          "skyboxExposure": 1.0,
+          "rotationYawDeg": 0.0,
+          "drawSkybox": true
+        }
+      }
+    },
+    {
+      "name": "MainCamera",
+      "uuid": "11111111111111111111111111111104",
+      "parentUuid": "",
+      "components": {
+        "Tag": { "name": "MainCamera", "tag": "MainCamera", "active": true },
+        "Transform": { "position": [0.5, 22.0, 12.5], "rotation": [1, 0, 0, 0], "scale": [1, 1, 1] },
+        "Camera": {
+          "projectionType": 0,
+          "fovDegrees": 72.0,
+          "orthoSize": 10.0,
+          "nearPlane": 0.08,
+          "farPlane": 320.0,
+          "isPrimary": true,
+          "clearColor": [0.45, 0.72, 0.95, 1.0]
+        },
+        "AudioListener": { "isPrimary": true, "masterGain": 1.0 }
+      }
+    }
+  ]
+}

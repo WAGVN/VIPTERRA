@@ -1,6 +1,6 @@
 /**
  * @file ParticleSystem.cpp
- * @brief GPU 公告牌序列帧粒子系统实现
+ * @brief GPU 公告牌序列帧粒子与刀光拖尾（TrailRenderer）系统实现
  */
 
 #include "vipterra/renderer/ParticleSystem.h"
@@ -41,6 +41,14 @@ void ParticleSystem::Update(World& world, float deltaTime) {
             ++it;
         }
     }
+    for (auto it = m_trails.begin(); it != m_trails.end();) {
+        const Entity e = Entity::Unpack(it->first);
+        if (!world.IsAlive(e) || !world.HasComponent<TrailRendererComponent>(e)) {
+            it = m_trails.erase(it);
+        } else {
+            ++it;
+        }
+    }
 
     if (deltaTime <= 0.0f) return;
     TransformSystem::UpdateAll(world);
@@ -51,7 +59,6 @@ void ParticleSystem::Update(World& world, float deltaTime) {
         auto& pool = m_emitters[e.Pack()];
         if (pool.rngState == 0) pool.rngState = static_cast<std::uint32_t>(e.Pack() | 1u);
 
-        // 1. 运动与寿命推进
         for (std::size_t i = 0; i < pool.particles.size();) {
             auto& p = pool.particles[i];
             p.age += deltaTime;
@@ -66,7 +73,6 @@ void ParticleSystem::Update(World& world, float deltaTime) {
             ++i;
         }
 
-        // 2. 新粒子生成（爆发 + 持续速率）
         std::uint32_t toSpawn = pe->pendingBurst;
         pe->pendingBurst = 0;
         if (pe->playing && pe->spawnRate > 0.0f) {
@@ -79,6 +85,9 @@ void ParticleSystem::Update(World& world, float deltaTime) {
 
         const Vec3 emitterOrigin = tf->GetWorldPosition();
         const std::size_t cap = std::max<std::uint32_t>(1u, pe->maxParticles);
+        if (pool.particles.capacity() < cap) {
+            pool.particles.reserve(cap);
+        }
         for (std::uint32_t s = 0; s < toSpawn && pool.particles.size() < cap; ++s) {
             ParticleInstance p;
             p.position = emitterOrigin + Vec3(
@@ -98,15 +107,42 @@ void ParticleSystem::Update(World& world, float deltaTime) {
             pool.particles.push_back(p);
         }
     }
+
+    // 推进所有刀光/轨迹拖尾节点
+    for (Entity e : world.View<TransformComponent, TrailRendererComponent>()) {
+        const auto* tf = world.GetComponent<TransformComponent>(e);
+        const auto* tr = world.GetComponent<TrailRendererComponent>(e);
+        auto& pool = m_trails[e.Pack()];
+
+        for (std::size_t i = 0; i < pool.count; ++i) {
+            pool.At(i).age += deltaTime;
+        }
+        const float maxLife = std::max(0.02f, tr->lifetime);
+        while (pool.count > 0 && pool.At(pool.count - 1).age >= maxLife) {
+            --pool.count;
+        }
+
+        if (tr->emitting) {
+            const Vec3 curPos = tf->GetWorldPosition();
+            const float minDistSq = tr->minVertexDistance * tr->minVertexDistance;
+            if (pool.count == 0 || glm::length2(curPos - pool.At(0).position) >= minDistSq) {
+                pool.PushFront({curPos, 0.0f});
+            }
+        }
+    }
 }
 
-void ParticleSystem::BuildRenderBatches(
+void ParticleSystem::BuildFlatRenderData(
     const World& world,
     const Vec3& camRight,
     const Vec3& camUp,
-    std::vector<ParticleDrawBatch>& outBatches
+    std::vector<ParticleVertex>& outVertices,
+    std::vector<ParticleDrawRange>& outRanges,
+    const Vec3& camPos
 ) const {
-    outBatches.clear();
+    outVertices.clear();
+    outRanges.clear();
+
     for (Entity e : world.View<TransformComponent, ParticleEmitterComponent>()) {
         const auto* tag = world.GetComponent<TagComponent>(e);
         if (tag && !tag->active) continue;
@@ -114,11 +150,7 @@ void ParticleSystem::BuildRenderBatches(
         auto it = m_emitters.find(e.Pack());
         if (it == m_emitters.end() || it->second.particles.empty()) continue;
 
-        ParticleDrawBatch batch;
-        batch.texturePath = pe->texturePath;
-        batch.additive = pe->additive;
-        batch.vertices.reserve(it->second.particles.size() * 6);
-
+        const std::uint32_t firstVertex = static_cast<std::uint32_t>(outVertices.size());
         const int cols = std::max(1, pe->atlasCols);
         const int rows = std::max(1, pe->atlasRows);
         const int totalFrames = cols * rows;
@@ -138,32 +170,128 @@ void ParticleSystem::BuildRenderBatches(
 
             const Vec3 r = camRight * halfSize;
             const Vec3 u = camUp * halfSize;
-
             const Vec3 pBL = p.position - r - u;
             const Vec3 pBR = p.position + r - u;
             const Vec3 pTR = p.position + r + u;
             const Vec3 pTL = p.position - r + u;
 
-            batch.vertices.push_back({pBL, {uv0.x, uv1.y}, color});
-            batch.vertices.push_back({pBR, {uv1.x, uv1.y}, color});
-            batch.vertices.push_back({pTR, {uv1.x, uv0.y}, color});
-
-            batch.vertices.push_back({pBL, {uv0.x, uv1.y}, color});
-            batch.vertices.push_back({pTR, {uv1.x, uv0.y}, color});
-            batch.vertices.push_back({pTL, {uv0.x, uv0.y}, color});
+            outVertices.push_back({pBL, {uv0.x, uv1.y}, color});
+            outVertices.push_back({pBR, {uv1.x, uv1.y}, color});
+            outVertices.push_back({pTR, {uv1.x, uv0.y}, color});
+            outVertices.push_back({pBL, {uv0.x, uv1.y}, color});
+            outVertices.push_back({pTR, {uv1.x, uv0.y}, color});
+            outVertices.push_back({pTL, {uv0.x, uv0.y}, color});
         }
-        outBatches.push_back(std::move(batch));
+        outRanges.push_back({pe->texturePath, pe->additive, firstVertex,
+                             static_cast<std::uint32_t>(outVertices.size()) - firstVertex});
+    }
+
+    for (Entity e : world.View<TransformComponent, TrailRendererComponent>()) {
+        const auto* tag = world.GetComponent<TagComponent>(e);
+        if (tag && !tag->active) continue;
+        const auto* tr = world.GetComponent<TrailRendererComponent>(e);
+        auto it = m_trails.find(e.Pack());
+        if (it == m_trails.end() || it->second.count < 2) continue;
+
+        const auto& pool = it->second;
+        const float maxLife = std::max(0.02f, tr->lifetime);
+        const std::uint32_t firstVertex = static_cast<std::uint32_t>(outVertices.size());
+
+        auto computeSide = [&](std::size_t idx) -> Vec3 {
+            Vec3 tangent(0.0f, 0.0f, -1.0f);
+            if (idx == 0) tangent = pool.At(0).position - pool.At(1).position;
+            else if (idx + 1 == pool.count) tangent = pool.At(idx - 1).position - pool.At(idx).position;
+            else tangent = pool.At(idx - 1).position - pool.At(idx + 1).position;
+            if (glm::length2(tangent) < 1e-8f) tangent = camUp;
+            Vec3 toCam = camPos - pool.At(idx).position;
+            if (glm::length2(toCam) < 1e-6f) toCam = glm::cross(camRight, camUp);
+            Vec3 side = glm::cross(tangent, toCam);
+            if (glm::length2(side) < 1e-8f) side = camRight;
+            return glm::normalize(side);
+        };
+
+        for (std::size_t i = 0; i + 1 < pool.count; ++i) {
+            const float t0 = std::clamp(pool.At(i).age / maxLife, 0.0f, 1.0f);
+            const float t1 = std::clamp(pool.At(i + 1).age / maxLife, 0.0f, 1.0f);
+            const float hw0 = tr->width * 0.5f * (1.0f - t0);
+            const float hw1 = tr->width * 0.5f * (1.0f - t1);
+            const Vec4 col0 = glm::mix(tr->startColor, tr->endColor, t0);
+            const Vec4 col1 = glm::mix(tr->startColor, tr->endColor, t1);
+            const Vec3 s0 = computeSide(i) * hw0;
+            const Vec3 s1 = computeSide(i + 1) * hw1;
+
+            const Vec3 a0 = pool.At(i).position - s0;
+            const Vec3 b0 = pool.At(i).position + s0;
+            const Vec3 a1 = pool.At(i + 1).position - s1;
+            const Vec3 b1 = pool.At(i + 1).position + s1;
+
+            outVertices.push_back({a0, {t0, 0.0f}, col0});
+            outVertices.push_back({b0, {t0, 1.0f}, col0});
+            outVertices.push_back({b1, {t1, 1.0f}, col1});
+            outVertices.push_back({a0, {t0, 0.0f}, col0});
+            outVertices.push_back({b1, {t1, 1.0f}, col1});
+            outVertices.push_back({a1, {t1, 0.0f}, col1});
+        }
+        outRanges.push_back({tr->texturePath, tr->additive, firstVertex,
+                             static_cast<std::uint32_t>(outVertices.size()) - firstVertex});
+    }
+}
+
+void ParticleSystem::BuildRenderBatches(
+    const World& world,
+    const Vec3& camRight,
+    const Vec3& camUp,
+    std::vector<ParticleDrawBatch>& outBatches,
+    const Vec3& camPos
+) const {
+    outBatches.clear();
+    std::vector<ParticleVertex> flatVerts;
+    std::vector<ParticleDrawRange> ranges;
+    BuildFlatRenderData(world, camRight, camUp, flatVerts, ranges, camPos);
+    outBatches.reserve(ranges.size());
+    for (const auto& r : ranges) {
+        ParticleDrawBatch b;
+        b.texturePath = r.texturePath;
+        b.additive = r.additive;
+        b.vertices.assign(
+            flatVerts.begin() + r.firstVertex,
+            flatVerts.begin() + r.firstVertex + r.vertexCount
+        );
+        outBatches.push_back(std::move(b));
     }
 }
 
 void ParticleSystem::Clear() {
     m_emitters.clear();
+    m_trails.clear();
+}
+
+void ParticleSystem::ShiftOrigin(const Vec3& shiftDelta) {
+    if (glm::length2(shiftDelta) < 1e-8f) return;
+    for (auto& kv : m_emitters) {
+        for (auto& p : kv.second.particles) {
+            p.position -= shiftDelta;
+        }
+    }
+    for (auto& kv : m_trails) {
+        for (std::size_t i = 0; i < kv.second.count; ++i) {
+            kv.second.At(i).position -= shiftDelta;
+        }
+    }
 }
 
 std::size_t ParticleSystem::GetActiveParticleCount() const {
     std::size_t total = 0;
     for (const auto& kv : m_emitters) {
         total += kv.second.particles.size();
+    }
+    return total;
+}
+
+std::size_t ParticleSystem::GetActiveTrailNodeCount() const {
+    std::size_t total = 0;
+    for (const auto& kv : m_trails) {
+        total += kv.second.count;
     }
     return total;
 }

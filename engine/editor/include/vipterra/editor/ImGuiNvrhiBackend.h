@@ -24,10 +24,28 @@ public:
     /// 清理交换链后备缓冲帧缓存（交换链重建或退出前调用）
     void ClearFramebufferCache();
 
+    /// 注销已销毁或重建的纹理绑定（防止视口 Resize 时旧纹理被 BindingSet 强引用泄漏显存）
+    void UnregisterTexture(nvrhi::ITexture* texture);
+
+    /// 清空全部非内置字体的纹理绑定缓存
+    void ClearTextureBindingCache();
+
+    /// 查询当前缓存的纹理绑定数（用于泄漏回归校验与内存统计）
+    std::size_t GetCachedTextureBindingCount() const noexcept { return m_textureBindingCache.size(); }
+
     /// 为任意 3D 视口或贴图生成可传递给 ImGui::Image 的句柄
     ImTextureID RegisterTexture(nvrhi::ITexture* texture);
 
 private:
+    struct CachedFbEntry {
+        nvrhi::FramebufferHandle fb;
+        std::uint64_t lastUsedFrame = 0;
+    };
+    struct CachedBindingEntry {
+        nvrhi::BindingSetHandle bindingSet;
+        std::uint64_t lastUsedFrame = 0;
+    };
+
     bool CreateFontTexture();
     bool CreatePipeline(nvrhi::Format format);
 
@@ -47,10 +65,13 @@ private:
     nvrhi::BufferHandle m_indexBuffer;
     std::size_t m_vbSize = 0;
     std::size_t m_ibSize = 0;
+    std::vector<ImDrawVert> m_vtxUpload;
+    std::vector<ImDrawIdx> m_idxUpload;
 
     nvrhi::CommandListHandle m_cmdList;
-    std::unordered_map<nvrhi::ITexture*, nvrhi::FramebufferHandle> m_targetFbs;
-    std::unordered_map<nvrhi::ITexture*, nvrhi::BindingSetHandle> m_textureBindingCache;
+    std::unordered_map<nvrhi::ITexture*, CachedFbEntry> m_targetFbs;
+    std::unordered_map<nvrhi::ITexture*, CachedBindingEntry> m_textureBindingCache;
+    std::uint64_t m_frameCounter = 0;
     bool m_initialized = false;
 };
 

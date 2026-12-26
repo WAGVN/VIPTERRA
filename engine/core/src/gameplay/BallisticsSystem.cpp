@@ -1,9 +1,10 @@
 /**
  * @file BallisticsSystem.cpp
- * @brief 物理弹道、手雷抛射爆炸与 PUBG 安全区缩圈系统实现
+ * @brief 自适应单弦检测物理弹道、投掷物反弹爆炸与安全区缩圈系统实现
  */
 
 #include "vipterra/gameplay/BallisticsSystem.h"
+#include "vipterra/ecs/TransformSystem.h"
 
 #include <algorithm>
 #include <cmath>
@@ -75,6 +76,17 @@ std::uint32_t BallisticsSystem::SpawnProjectile(const ProjectileDesc& desc) {
     return p.id;
 }
 
+void BallisticsSystem::PushHitEvent(ProjectileHitEvent ev, EventBus* eventBus) {
+    if (m_pendingHits.size() >= kMaxPendingHits) {
+        m_pendingHits.pop_front();
+        ++m_droppedHitCount;
+    }
+    m_pendingHits.push_back(ev);
+    if (eventBus) {
+        eventBus->Publish(m_pendingHits.back());
+    }
+}
+
 void BallisticsSystem::TriggerExplosion(
     const ActiveProjectile& proj,
     const Vec3& center,
@@ -83,12 +95,15 @@ void BallisticsSystem::TriggerExplosion(
     EventBus* eventBus
 ) {
     const float radius = std::max(0.1f, proj.desc.explosionRadius);
-    const std::vector<Entity> nearby = physics.OverlapSphere(center, radius);
+    const std::vector<Entity> nearby = physics.OverlapSphere(center, radius, proj.desc.collisionMask);
+    bool publishedAny = false;
     for (Entity target : nearby) {
         if (!world.IsAlive(target) || target == proj.desc.instigator) continue;
         const auto* tf = world.GetComponent<TransformComponent>(target);
         if (!tf) continue;
-        const Vec3 tPos = tf->GetWorldPosition();
+        const Vec3 tPos = tf->dirty
+            ? Vec3(TransformSystem::ComputeWorldMatrix(world, target)[3])
+            : tf->GetWorldPosition();
         const Vec3 delta = tPos - center;
         const float dist = glm::length(delta);
         if (dist > radius) continue;
@@ -111,99 +126,176 @@ void BallisticsSystem::TriggerExplosion(
         ev.finalDamage = proj.desc.baseDamage * falloff;
         ev.travelDistance = proj.travelDistance;
         ev.exploded = true;
-        m_pendingHits.push_back(ev);
-        if (eventBus) eventBus->Publish(ev);
+        PushHitEvent(std::move(ev), eventBus);
+        publishedAny = true;
     }
 
-    if (nearby.empty()) {
+    if (!publishedAny) {
         ProjectileHitEvent ev;
         ev.projectileId = proj.id;
         ev.instigator = proj.desc.instigator;
         ev.hitPoint = center;
         ev.exploded = true;
-        m_pendingHits.push_back(ev);
-        if (eventBus) eventBus->Publish(ev);
+        PushHitEvent(std::move(ev), eventBus);
     }
 }
 
 void BallisticsSystem::Update(World& world, PhysicsWorld& physics, EventBus* eventBus, float deltaTime) {
     m_traces.clear();
     m_playZone.Update(deltaTime);
-    if (deltaTime <= 0.0f) return;
+    if (deltaTime <= 0.0f || m_projectiles.empty()) return;
 
     const Vec3 gravity = physics.GetGravity();
     constexpr float kMaxSubStepDt = 1.0f / 240.0f;
+    constexpr float kMaxChordError = 0.01f;
+
+    auto resolveImpact = [&](ActiveProjectile& proj, const RaycastHit& hit) -> bool {
+        proj.travelDistance += hit.distance;
+        if (proj.bouncesRemaining > 0) {
+            --proj.bouncesRemaining;
+            const Vec3 n = glm::normalize(hit.normal);
+            proj.position = hit.point + n * 0.02f;
+            proj.velocity = glm::reflect(proj.velocity, n) * std::clamp(proj.desc.bounciness, 0.0f, 0.95f);
+            return false; // 反弹存活
+        }
+        if (proj.desc.isExplosive) {
+            TriggerExplosion(proj, hit.point, world, physics, eventBus);
+        } else {
+            const float mult = GetHitboxMultiplier(hit.hitboxTag);
+            ProjectileHitEvent ev;
+            ev.projectileId = proj.id;
+            ev.hitEntity = hit.entity;
+            ev.instigator = proj.desc.instigator;
+            ev.hitPoint = hit.point;
+            ev.hitNormal = hit.normal;
+            ev.velocity = proj.velocity;
+            ev.hitboxTag = hit.hitboxTag;
+            ev.rawDamage = proj.desc.baseDamage;
+            ev.finalDamage = proj.desc.baseDamage * mult;
+            ev.travelDistance = proj.travelDistance;
+            ev.wasHeadshot = (hit.hitboxTag == "Head");
+            ev.exploded = false;
+            PushHitEvent(std::move(ev), eventBus);
+
+            if (!hit.entity.IsNull()) {
+                physics.AddImpulse(hit.entity, proj.velocity * proj.desc.mass);
+            }
+        }
+        return true; // 命中销毁
+    };
 
     for (std::size_t idx = 0; idx < m_projectiles.size();) {
         ActiveProjectile& proj = m_projectiles[idx];
         const Vec3 frameStart = proj.position;
+        const Vec3 savedVel = proj.velocity;
+        const float savedAge = proj.age;
+        const float savedTravel = proj.travelDistance;
+
         const int subSteps = std::clamp(static_cast<int>(std::ceil(deltaTime / kMaxSubStepDt)), 1, 16);
         const float subDt = deltaTime / static_cast<float>(subSteps);
 
-        bool dead = false;
+        // 先用纯算术子步积分整帧曲线，计算弦偏离误差
+        bool expiredInFrame = false;
+        Vec3 simPos = proj.position;
+        Vec3 simVel = proj.velocity;
+        Vec3 midPos = simPos;
+        const int midIdx = subSteps / 2;
+        float simAge = proj.age;
+        float simPathDist = 0.0f;
         for (int s = 0; s < subSteps; ++s) {
-            proj.age += subDt;
-            if (proj.age >= proj.desc.maxLifetime) {
-                if (proj.desc.isExplosive && proj.desc.fuseExplodeOnTimeout) {
-                    TriggerExplosion(proj, proj.position, world, physics, eventBus);
-                }
-                dead = true;
+            if (simAge + subDt >= proj.desc.maxLifetime) {
+                expiredInFrame = true;
                 break;
             }
+            simAge += subDt;
+            const float speed = glm::length(simVel);
+            const Vec3 accel = gravity * proj.desc.gravityScale - simVel * (proj.desc.airDrag * speed);
+            simVel += accel * subDt;
+            const Vec3 stepVec = simVel * subDt;
+            simPos += stepVec;
+            simPathDist += glm::length(stepVec);
+            if (s + 1 == midIdx) {
+                midPos = simPos;
+            }
+        }
 
-            // 速度积分：重力下坠 + 二次空气阻力减速
-            const float speed = glm::length(proj.velocity);
-            const Vec3 accel = gravity * proj.desc.gravityScale - proj.velocity * (proj.desc.airDrag * speed);
-            proj.velocity += accel * subDt;
+        bool dead = false;
+        bool needSubStepRaycast = expiredInFrame;
+        if (!expiredInFrame) {
+            const Vec3 chord = simPos - frameStart;
+            const float chordDist = glm::length(chord);
+            const Vec3 chordMid = (frameStart + simPos) * 0.5f;
+            const float chordErr = (subSteps > 1) ? glm::length(midPos - chordMid) : 0.0f;
 
-            const Vec3 stepVec = proj.velocity * subDt;
-            const float stepDist = glm::length(stepVec);
-            if (stepDist > 1e-6f) {
-                const RaycastHit hit = physics.Raycast(
-                    proj.position, stepVec / stepDist, stepDist, true,
-                    proj.desc.collisionMask, proj.desc.instigator
-                );
-                if (hit.hit) {
-                    proj.travelDistance += hit.distance;
-                    if (proj.bouncesRemaining > 0) {
-                        --proj.bouncesRemaining;
-                        const Vec3 n = glm::normalize(hit.normal);
-                        proj.position = hit.point + n * 0.02f;
-                        proj.velocity = glm::reflect(proj.velocity, n) * std::clamp(proj.desc.bounciness, 0.0f, 0.95f);
-                        continue;
-                    }
-                    if (proj.desc.isExplosive) {
-                        TriggerExplosion(proj, hit.point, world, physics, eventBus);
+            if (chordErr <= kMaxChordError) {
+                if (chordDist > 1e-6f) {
+                    const RaycastHit chordHit = physics.Raycast(
+                        frameStart, chord / chordDist, chordDist, true,
+                        proj.desc.collisionMask, proj.desc.instigator
+                    );
+                    if (!chordHit.hit) {
+                        // 单弦未命中：直接接受算术积分终态，将最多 16 次射线降为 1 次
+                        proj.position = simPos;
+                        proj.velocity = simVel;
+                        proj.age = simAge;
+                        proj.travelDistance = savedTravel + simPathDist;
+                    } else if (proj.bouncesRemaining > 0 || chordErr > 0.002f) {
+                        // 命中且存在反弹或明显下坠时回退子步精确求解命中与反弹后半程
+                        needSubStepRaycast = true;
                     } else {
-                        const float mult = GetHitboxMultiplier(hit.hitboxTag);
-                        ProjectileHitEvent ev;
-                        ev.projectileId = proj.id;
-                        ev.hitEntity = hit.entity;
-                        ev.instigator = proj.desc.instigator;
-                        ev.hitPoint = hit.point;
-                        ev.hitNormal = hit.normal;
-                        ev.velocity = proj.velocity;
-                        ev.hitboxTag = hit.hitboxTag;
-                        ev.rawDamage = proj.desc.baseDamage;
-                        ev.finalDamage = proj.desc.baseDamage * mult;
-                        ev.travelDistance = proj.travelDistance;
-                        ev.wasHeadshot = (hit.hitboxTag == "Head");
-                        ev.exploded = false;
-                        m_pendingHits.push_back(ev);
-                        if (eventBus) eventBus->Publish(ev);
+                        proj.velocity = simVel;
+                        proj.age = simAge;
+                        dead = resolveImpact(proj, chordHit);
+                    }
+                } else {
+                    proj.position = simPos;
+                    proj.velocity = simVel;
+                    proj.age = simAge;
+                }
+            } else {
+                needSubStepRaycast = true;
+            }
+        }
 
-                        // 对受击动态目标施加微小动能冲量
-                        if (!hit.entity.IsNull()) {
-                            physics.AddImpulse(hit.entity, proj.velocity * proj.desc.mass);
-                        }
+        if (needSubStepRaycast) {
+            proj.position = frameStart;
+            proj.velocity = savedVel;
+            proj.age = savedAge;
+            proj.travelDistance = savedTravel;
+
+            for (int s = 0; s < subSteps; ++s) {
+                proj.age += subDt;
+                if (proj.age >= proj.desc.maxLifetime) {
+                    if (proj.desc.isExplosive && proj.desc.fuseExplodeOnTimeout) {
+                        TriggerExplosion(proj, proj.position, world, physics, eventBus);
                     }
                     dead = true;
                     break;
                 }
-            }
 
-            proj.position += stepVec;
-            proj.travelDistance += stepDist;
+                const float speed = glm::length(proj.velocity);
+                const Vec3 accel = gravity * proj.desc.gravityScale - proj.velocity * (proj.desc.airDrag * speed);
+                proj.velocity += accel * subDt;
+
+                const Vec3 stepVec = proj.velocity * subDt;
+                const float stepDist = glm::length(stepVec);
+                if (stepDist > 1e-6f) {
+                    const RaycastHit hit = physics.Raycast(
+                        proj.position, stepVec / stepDist, stepDist, true,
+                        proj.desc.collisionMask, proj.desc.instigator
+                    );
+                    if (hit.hit) {
+                        if (resolveImpact(proj, hit)) {
+                            dead = true;
+                            break;
+                        }
+                        continue;
+                    }
+                }
+
+                proj.position += stepVec;
+                proj.travelDistance += stepDist;
+            }
         }
 
         if (dead) {
@@ -222,9 +314,28 @@ void BallisticsSystem::Clear() {
     m_pendingHits.clear();
 }
 
+void BallisticsSystem::ShiftOrigin(const Vec3& shiftDelta) {
+    if (glm::length2(shiftDelta) < 1e-8f) return;
+    for (auto& p : m_projectiles) {
+        p.position -= shiftDelta;
+    }
+    for (auto& tr : m_traces) {
+        tr.prevPos -= shiftDelta;
+        tr.curPos -= shiftDelta;
+    }
+    if (m_playZone.active) {
+        const Vec2 d2(shiftDelta.x, shiftDelta.z);
+        m_playZone.currentCenter -= d2;
+        m_playZone.startCenter -= d2;
+        m_playZone.targetCenter -= d2;
+    }
+}
+
 std::vector<ProjectileHitEvent> BallisticsSystem::DrainHitEvents() {
     std::vector<ProjectileHitEvent> out;
-    out.swap(m_pendingHits);
+    out.reserve(m_pendingHits.size());
+    out.assign(m_pendingHits.begin(), m_pendingHits.end());
+    m_pendingHits.clear();
     return out;
 }
 

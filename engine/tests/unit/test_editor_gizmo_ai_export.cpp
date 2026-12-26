@@ -260,6 +260,23 @@ TEST_CASE("Editor - 中文字体加载与 NVRHI 离屏编辑器 UI 渲染验证"
             previewLayer.OnRenderUI(uiRt.Get());
         }
 
+        // 回归校验（A-10）：连续 10 次视口 Resize 不应泄漏旧纹理与 BindingSet
+        for (int r = 0; r < 10; ++r) {
+            nvrhi::ITexture* prevTex = app.GetRenderer().GetOutputTexture().Get();
+            const std::uint32_t rw = static_cast<std::uint32_t>(640 + r * 32);
+            const std::uint32_t rh = static_cast<std::uint32_t>(360 + r * 16);
+            REQUIRE(app.GetRenderer().Resize(rw, rh));
+            if (prevTex && prevTex != app.GetRenderer().GetOutputTexture().Get()) {
+                const_cast<editor::ImGuiNvrhiBackend&>(previewLayer.GetImGuiBackend()).UnregisterTexture(prevTex);
+            }
+            CameraViewOverride camOv;
+            DebugDraw dbg;
+            previewLayer.OnBeforeSceneRender(camOv, dbg);
+            app.GetRenderer().RenderScene(app.GetWorld(), &camOv, &dbg);
+            previewLayer.OnRenderUI(uiRt.Get());
+        }
+        CHECK(previewLayer.GetImGuiBackend().GetCachedTextureBindingCount() <= 2u);
+
         app.GetVulkan().WaitIdle();
         REQUIRE(app.GetVulkan().SaveTextureToPng(uiRt, "test_output/editor_chinese_ui.png"));
         CHECK(FileSystem::Exists("test_output/editor_chinese_ui.png"));

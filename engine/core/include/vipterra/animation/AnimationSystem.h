@@ -4,10 +4,12 @@
  * @brief 骨骼蒙皮动画评估、交叉淡入融合、上下半身分离叠加与骨骼挂点同步系统
  */
 
+#include "vipterra/animation/AnimationTypes.h"
 #include "vipterra/asset/AssetManager.h"
 #include "vipterra/ecs/World.h"
 
 #include <string>
+#include <vector>
 
 namespace vipterra {
 
@@ -23,6 +25,11 @@ public:
         const std::string& boneName,
         Mat4& outWorldMatrix
     );
+
+private:
+    std::vector<PoseTrs> m_poseScratch;
+    std::vector<PoseTrs> m_blendScratch;
+    std::vector<PoseTrs> m_upperScratch;
 };
 
 } // namespace vipterra

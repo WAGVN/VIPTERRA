@@ -48,14 +48,15 @@ _deps/
 
 # 着色器运行时 SPIR-V 缓存与临时测试输出
 /shader_cache/
-/test_output/
-imgui.ini
 /assets/shaders/cache/
 *.spv
 
-# 测试临时渲染截帧与导出目录
+# 测试临时渲染截帧、基准报告与导出目录
 /test_output/
 /screenshots_tmp/
+/bench_results/
+/logs/
+games/*/saves/
 *.tmp
 imgui.ini
 

@@ -249,8 +249,8 @@ float Ridged3D(float x, float y, float z, int octaves, float lacunarity, float g
 float Cellular2D(float x, float y, std::uint32_t seed, float* outSecondDist) noexcept {
     const int xi = FastFloor(x);
     const int yi = FastFloor(y);
-    float d1 = std::numeric_limits<float>::max();
-    float d2 = std::numeric_limits<float>::max();
+    float d1Sq = std::numeric_limits<float>::max();
+    float d2Sq = std::numeric_limits<float>::max();
 
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
@@ -262,17 +262,18 @@ float Cellular2D(float x, float y, std::uint32_t seed, float* outSecondDist) noe
             const float jy = static_cast<float>(cy) + static_cast<float>(h2 & 0xFFFFu) / 65535.0f;
             const float vx = jx - x;
             const float vy = jy - y;
-            const float d = std::sqrt(vx * vx + vy * vy);
-            if (d < d1) {
-                d2 = d1;
-                d1 = d;
-            } else if (d < d2) {
-                d2 = d;
+            // 用平方距离比较极值，仅在 3x3 循环外做一次 sqrt
+            const float dSq = vx * vx + vy * vy;
+            if (dSq < d1Sq) {
+                d2Sq = d1Sq;
+                d1Sq = dSq;
+            } else if (dSq < d2Sq) {
+                d2Sq = dSq;
             }
         }
     }
-    if (outSecondDist) *outSecondDist = d2;
-    return d1;
+    if (outSecondDist) *outSecondDist = std::sqrt(d2Sq);
+    return std::sqrt(d1Sq);
 }
 
 } // namespace vipterra::Noise

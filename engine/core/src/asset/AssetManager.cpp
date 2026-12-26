@@ -1,6 +1,6 @@
 /**
  * @file AssetManager.cpp
- * @brief 引擎资产注册与缓存中心实现
+ * @brief 引擎资产注册、零拷贝共享缓存与异步预取实现
  */
 
 #include "vipterra/asset/AssetManager.h"
@@ -8,12 +8,31 @@
 #include "vipterra/asset/HdriLoader.h"
 #include "vipterra/asset/ProceduralMesh.h"
 #include "vipterra/core/FileSystem.h"
+#include "vipterra/core/JobSystem.h"
+
+#include <cstring>
+#include <vector>
 
 namespace vipterra {
 
-AssetManager::AssetManager() {
-    RegisterBuiltinPrimitives();
+namespace {
+bool IsBuiltinPrimitiveKey(const std::string& key) noexcept {
+    return key.rfind("primitive://", 0) == 0;
 }
+
+PrimitiveMeshType PrimitiveTypeFromKey(const std::string& key) noexcept {
+    if (key == "primitive://cube") return PrimitiveMeshType::Cube;
+    if (key == "primitive://sphere") return PrimitiveMeshType::Sphere;
+    if (key == "primitive://plane") return PrimitiveMeshType::Plane;
+    if (key == "primitive://cylinder") return PrimitiveMeshType::Cylinder;
+    if (key == "primitive://capsule") return PrimitiveMeshType::Capsule;
+    return PrimitiveMeshType::None;
+}
+
+std::size_t EstimateMeshBytes(const MeshData& m) noexcept {
+    return m.vertices.capacity() * sizeof(Vertex) + m.indices.capacity() * sizeof(std::uint32_t);
+}
+} // namespace
 
 std::string AssetManager::PrimitiveKey(PrimitiveMeshType type) {
     switch (type) {
@@ -26,46 +45,107 @@ std::string AssetManager::PrimitiveKey(PrimitiveMeshType type) {
     }
 }
 
-void AssetManager::RegisterBuiltinPrimitives() {
-    RegisterMesh(PrimitiveKey(PrimitiveMeshType::Cube), ProceduralMesh::CreateCube(1.0f));
-    RegisterMesh(PrimitiveKey(PrimitiveMeshType::Sphere), ProceduralMesh::CreateSphere(0.5f, 36, 18));
-    RegisterMesh(PrimitiveKey(PrimitiveMeshType::Plane), ProceduralMesh::CreatePlane(10.0f, 10.0f, 4.0f));
-    RegisterMesh(PrimitiveKey(PrimitiveMeshType::Cylinder), ProceduralMesh::CreateCylinder(0.5f, 1.0f, 24));
-    RegisterMesh(PrimitiveKey(PrimitiveMeshType::Capsule), ProceduralMesh::CreateCapsule(0.35f, 0.5f, 24, 8));
+std::string AssetManager::ResolveCachedPath(const std::string& rawPath) {
+    if (rawPath.empty()) return {};
+    const std::uint64_t rootVer = FileSystem::GetRootVersion();
+    {
+        std::shared_lock<std::shared_mutex> rlock(m_mutex);
+        if (m_cachedRootVersion == rootVer) {
+            if (auto it = m_pathResolveCache.find(rawPath); it != m_pathResolveCache.end()) {
+                return it->second;
+            }
+        }
+    }
+    const std::string resolved = FileSystem::ResolveAssetPath(rawPath);
+    std::unique_lock<std::shared_mutex> wlock(m_mutex);
+    if (m_cachedRootVersion != rootVer) {
+        m_pathResolveCache.clear();
+        m_negativeCache.clear();
+        m_cachedRootVersion = rootVer;
+    }
+    m_pathResolveCache[rawPath] = resolved;
+    return resolved;
+}
+
+std::shared_ptr<const MeshData> AssetManager::GetOrCreateBuiltinMesh(PrimitiveMeshType primitive, const std::string& key) {
+    PrimitiveMeshType targetType = primitive;
+    if (targetType == PrimitiveMeshType::None && IsBuiltinPrimitiveKey(key)) {
+        targetType = PrimitiveTypeFromKey(key);
+    }
+    if (targetType == PrimitiveMeshType::None) return nullptr;
+
+    const std::string pKey = PrimitiveKey(targetType);
+    if (pKey.empty()) return nullptr;
+
+    {
+        std::shared_lock<std::shared_mutex> rlock(m_mutex);
+        if (auto it = m_meshes.find(pKey); it != m_meshes.end()) {
+            return it->second;
+        }
+    }
+
+    MeshData generated;
+    switch (targetType) {
+        case PrimitiveMeshType::Cube:     generated = ProceduralMesh::CreateCube(1.0f); break;
+        case PrimitiveMeshType::Sphere:   generated = ProceduralMesh::CreateSphere(0.5f, 36, 18); break;
+        case PrimitiveMeshType::Plane:    generated = ProceduralMesh::CreatePlane(10.0f, 10.0f, 4.0f); break;
+        case PrimitiveMeshType::Cylinder: generated = ProceduralMesh::CreateCylinder(0.5f, 1.0f, 24); break;
+        case PrimitiveMeshType::Capsule:  generated = ProceduralMesh::CreateCapsule(0.35f, 0.5f, 24, 8); break;
+        default: return nullptr;
+    }
+
+    auto ptr = std::make_shared<MeshData>(std::move(generated));
+    std::unique_lock<std::shared_mutex> wlock(m_mutex);
+    auto [it, inserted] = m_meshes.emplace(pKey, ptr);
+    return it->second;
 }
 
 void AssetManager::RegisterMesh(const std::string& key, MeshData mesh) {
     if (key.empty()) return;
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_meshes[key] = std::move(mesh);
+    std::unique_lock<std::shared_mutex> wlock(m_mutex);
+    m_negativeCache.erase(key);
+    std::uint64_t nextRev = mesh.revision > 0 ? mesh.revision : 1;
+    if (auto it = m_meshes.find(key); it != m_meshes.end() && it->second) {
+        nextRev = std::max(nextRev, it->second->revision + 1);
+    }
+    auto ptr = std::make_shared<MeshData>(std::move(mesh));
+    ptr->revision = nextRev;
+    m_meshes[key] = std::move(ptr);
 }
 
-const MeshData* AssetManager::GetMesh(const std::string& key, PrimitiveMeshType primitive) {
+std::shared_ptr<const MeshData> AssetManager::GetMesh(const std::string& key, PrimitiveMeshType primitive) {
     {
-        std::lock_guard<std::mutex> lock(m_mutex);
+        std::shared_lock<std::shared_mutex> rlock(m_mutex);
         if (!key.empty()) {
             if (auto it = m_meshes.find(key); it != m_meshes.end()) {
-                return &it->second;
+                return it->second;
             }
         }
         if (primitive != PrimitiveMeshType::None) {
             const std::string pKey = PrimitiveKey(primitive);
             if (auto it = m_meshes.find(pKey); it != m_meshes.end()) {
-                return &it->second;
+                return it->second;
             }
         }
     }
 
-    // 支持直接从 .vscene 中反序列化的 "gltf_mesh://<path>#..." 键按需懒加载对应 glTF 模型
+    // 懒按需创建内建基础几何体
+    if (primitive != PrimitiveMeshType::None || IsBuiltinPrimitiveKey(key)) {
+        if (auto builtin = GetOrCreateBuiltinMesh(primitive, key)) {
+            return builtin;
+        }
+    }
+
+    // 支持 "gltf_mesh://<path>#..." 键按需懒加载对应 glTF 模型
     constexpr const char* kMeshPrefix = "gltf_mesh://";
     if (key.rfind(kMeshPrefix, 0) == 0) {
         const std::size_t start = std::strlen(kMeshPrefix);
         const std::size_t hashPos = key.find('#', start);
         const std::string gltfPath = (hashPos != std::string::npos) ? key.substr(start, hashPos - start) : key.substr(start);
         if (!gltfPath.empty() && LoadGltf(gltfPath)) {
-            std::lock_guard<std::mutex> lock(m_mutex);
+            std::shared_lock<std::shared_mutex> rlock(m_mutex);
             if (auto it = m_meshes.find(key); it != m_meshes.end()) {
-                return &it->second;
+                return it->second;
             }
         }
     }
@@ -73,27 +153,63 @@ const MeshData* AssetManager::GetMesh(const std::string& key, PrimitiveMeshType 
 }
 
 std::shared_ptr<GltfAsset> AssetManager::LoadGltf(const std::string& path, std::string* outError) {
-    const std::string resolved = FileSystem::ResolveAssetPath(path);
+    if (path.empty()) return nullptr;
+    const std::string resolved = ResolveCachedPath(path);
+    const std::string negKey = "gltf:" + resolved;
     {
-        std::lock_guard<std::mutex> lock(m_mutex);
+        std::shared_lock<std::shared_mutex> rlock(m_mutex);
         if (auto it = m_gltfAssets.find(resolved); it != m_gltfAssets.end()) {
             return it->second;
         }
+        if (m_negativeCache.count(negKey) > 0) {
+            return nullptr;
+        }
+    }
+
+    // 并发去重：若同一路径已在加载，等待共用 future
+    std::shared_future<std::shared_ptr<GltfAsset>> waitFuture;
+    std::promise<std::shared_ptr<GltfAsset>> ownPromise;
+    bool isLoader = false;
+    {
+        std::lock_guard<std::mutex> ilock(m_inFlightMutex);
+        auto it = m_inFlightGltf.find(resolved);
+        if (it != m_inFlightGltf.end()) {
+            waitFuture = it->second;
+        } else {
+            waitFuture = ownPromise.get_future().share();
+            m_inFlightGltf.emplace(resolved, waitFuture);
+            isLoader = true;
+        }
+    }
+
+    if (!isLoader) {
+        return waitFuture.get();
     }
 
     auto asset = std::make_shared<GltfAsset>();
-    if (!GltfLoader::LoadFromFile(resolved, *asset, outError)) {
-        return nullptr;
+    const bool ok = GltfLoader::LoadFromFile(resolved, *asset, outError);
+
+    if (ok) {
+        std::unique_lock<std::shared_mutex> wlock(m_mutex);
+        m_negativeCache.erase(negKey);
+        for (const auto& prim : asset->primitives) {
+            m_meshes[prim.key] = std::shared_ptr<const MeshData>(asset, &prim.mesh);
+        }
+        for (const auto& kv : asset->embeddedTextures) {
+            m_textures[kv.first] = std::shared_ptr<const ImageDataRGBA8>(asset, &kv.second);
+        }
+        m_gltfAssets[resolved] = asset;
+    } else {
+        std::unique_lock<std::shared_mutex> wlock(m_mutex);
+        m_negativeCache.insert(negKey);
+        asset.reset();
     }
 
-    std::lock_guard<std::mutex> lock(m_mutex);
-    for (const auto& prim : asset->primitives) {
-        m_meshes[prim.key] = prim.mesh;
+    {
+        std::lock_guard<std::mutex> ilock(m_inFlightMutex);
+        m_inFlightGltf.erase(resolved);
     }
-    for (const auto& kv : asset->embeddedTextures) {
-        m_textures[kv.first] = kv.second;
-    }
-    m_gltfAssets[resolved] = asset;
+    ownPromise.set_value(asset);
     return asset;
 }
 
@@ -105,74 +221,287 @@ Entity AssetManager::ImportGltfIntoWorld(World& world, const std::string& path, 
 
 void AssetManager::RegisterTexture(const std::string& key, ImageDataRGBA8 image) {
     if (key.empty() || !image.IsValid()) return;
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_textures[key] = std::move(image);
+    auto ptr = std::make_shared<ImageDataRGBA8>(std::move(image));
+    std::unique_lock<std::shared_mutex> wlock(m_mutex);
+    m_negativeCache.erase("tex:" + key);
+    m_textures[key] = std::move(ptr);
 }
 
-const ImageDataRGBA8* AssetManager::GetTexture(const std::string& key, bool srgb) {
+std::shared_ptr<const ImageDataRGBA8> AssetManager::GetTexture(const std::string& key, bool srgb) {
     if (key.empty()) return nullptr;
     {
-        std::lock_guard<std::mutex> lock(m_mutex);
+        std::shared_lock<std::shared_mutex> rlock(m_mutex);
         if (auto it = m_textures.find(key); it != m_textures.end()) {
-            return &it->second;
+            return it->second;
+        }
+        if (m_negativeCache.count("tex:" + key) > 0) {
+            return nullptr;
         }
     }
 
-    // 支持直接从 .vscene 中反序列化的 "gltf_tex://<path>#<idx>" 键按需懒加载内嵌纹理
     constexpr const char* kTexPrefix = "gltf_tex://";
     if (key.rfind(kTexPrefix, 0) == 0) {
         const std::size_t start = std::strlen(kTexPrefix);
         const std::size_t hashPos = key.find('#', start);
         const std::string gltfPath = (hashPos != std::string::npos) ? key.substr(start, hashPos - start) : key.substr(start);
         if (!gltfPath.empty() && LoadGltf(gltfPath)) {
-            std::lock_guard<std::mutex> lock(m_mutex);
+            std::shared_lock<std::shared_mutex> rlock(m_mutex);
             if (auto it = m_textures.find(key); it != m_textures.end()) {
-                return &it->second;
+                return it->second;
             }
         }
         return nullptr;
     }
 
-    // 未命中内嵌纹理缓存时，按磁盘文件加载
-    ImageDataRGBA8 img;
-    if (!ImageIO::LoadImageRGBA8(key, img, srgb)) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(m_mutex);
-    auto [it, inserted] = m_textures.emplace(key, std::move(img));
-    return &it->second;
-}
-
-const ImageDataRGBA32F* AssetManager::GetHdri(const std::string& path) {
-    if (path.empty()) return nullptr;
-    const std::string resolved = FileSystem::ResolveAssetPath(path);
+    std::shared_future<std::shared_ptr<const ImageDataRGBA8>> waitFuture;
+    std::promise<std::shared_ptr<const ImageDataRGBA8>> ownPromise;
+    bool isLoader = false;
     {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        if (auto it = m_hdris.find(resolved); it != m_hdris.end()) {
-            return &it->second;
+        std::lock_guard<std::mutex> ilock(m_inFlightMutex);
+        auto it = m_inFlightTex.find(key);
+        if (it != m_inFlightTex.end()) {
+            waitFuture = it->second;
+        } else {
+            waitFuture = ownPromise.get_future().share();
+            m_inFlightTex.emplace(key, waitFuture);
+            isLoader = true;
         }
     }
-    ImageDataRGBA32F img;
-    if (!ImageIO::LoadHdriRGBA32F(resolved, img)) {
-        return nullptr;
+
+    if (!isLoader) {
+        return waitFuture.get();
     }
-    std::lock_guard<std::mutex> lock(m_mutex);
-    auto [it, inserted] = m_hdris.emplace(resolved, std::move(img));
-    return &it->second;
+
+    ImageDataRGBA8 img;
+    std::shared_ptr<const ImageDataRGBA8> result;
+    if (ImageIO::LoadImageRGBA8(key, img, srgb)) {
+        auto ptr = std::make_shared<ImageDataRGBA8>(std::move(img));
+        std::unique_lock<std::shared_mutex> wlock(m_mutex);
+        auto [it, inserted] = m_textures.emplace(key, ptr);
+        result = it->second;
+    } else {
+        std::unique_lock<std::shared_mutex> wlock(m_mutex);
+        m_negativeCache.insert("tex:" + key);
+    }
+
+    {
+        std::lock_guard<std::mutex> ilock(m_inFlightMutex);
+        m_inFlightTex.erase(key);
+    }
+    ownPromise.set_value(result);
+    return result;
+}
+
+std::shared_ptr<const ImageDataRGBA32F> AssetManager::GetHdri(const std::string& path) {
+    if (path.empty()) return nullptr;
+    const std::string resolved = ResolveCachedPath(path);
+    const std::string negKey = "hdri:" + resolved;
+    {
+        std::shared_lock<std::shared_mutex> rlock(m_mutex);
+        if (auto it = m_hdris.find(resolved); it != m_hdris.end()) {
+            return it->second;
+        }
+        if (m_negativeCache.count(negKey) > 0) {
+            return nullptr;
+        }
+    }
+
+    std::shared_future<std::shared_ptr<const ImageDataRGBA32F>> waitFuture;
+    std::promise<std::shared_ptr<const ImageDataRGBA32F>> ownPromise;
+    bool isLoader = false;
+    {
+        std::lock_guard<std::mutex> ilock(m_inFlightMutex);
+        auto it = m_inFlightHdri.find(resolved);
+        if (it != m_inFlightHdri.end()) {
+            waitFuture = it->second;
+        } else {
+            waitFuture = ownPromise.get_future().share();
+            m_inFlightHdri.emplace(resolved, waitFuture);
+            isLoader = true;
+        }
+    }
+
+    if (!isLoader) {
+        return waitFuture.get();
+    }
+
+    ImageDataRGBA32F img;
+    std::shared_ptr<const ImageDataRGBA32F> result;
+    if (ImageIO::LoadHdriRGBA32F(resolved, img)) {
+        auto ptr = std::make_shared<ImageDataRGBA32F>(std::move(img));
+        std::unique_lock<std::shared_mutex> wlock(m_mutex);
+        auto [it, inserted] = m_hdris.emplace(resolved, ptr);
+        result = it->second;
+    } else {
+        std::unique_lock<std::shared_mutex> wlock(m_mutex);
+        m_negativeCache.insert(negKey);
+    }
+
+    {
+        std::lock_guard<std::mutex> ilock(m_inFlightMutex);
+        m_inFlightHdri.erase(resolved);
+    }
+    ownPromise.set_value(result);
+    return result;
+}
+
+std::shared_future<std::shared_ptr<const ImageDataRGBA8>> AssetManager::PrefetchTextureAsync(const std::string& key, bool srgb) {
+    return JobSystem::Instance().Submit([this, key, srgb]() {
+        return GetTexture(key, srgb);
+    }).share();
+}
+
+std::shared_future<std::shared_ptr<GltfAsset>> AssetManager::PrefetchGltfAsync(const std::string& path) {
+    return JobSystem::Instance().Submit([this, path]() {
+        return LoadGltf(path, nullptr);
+    }).share();
+}
+
+std::shared_future<std::shared_ptr<const ImageDataRGBA32F>> AssetManager::PrefetchHdriAsync(const std::string& path) {
+    return JobSystem::Instance().Submit([this, path]() {
+        return GetHdri(path);
+    }).share();
+}
+
+void AssetManager::ReleaseHdri(const std::string& path) {
+    if (path.empty()) return;
+    const std::string resolved = ResolveCachedPath(path);
+    std::unique_lock<std::shared_mutex> wlock(m_mutex);
+    m_hdris.erase(resolved);
+}
+
+void AssetManager::InvalidatePath(const std::string& pathOrKey) {
+    if (pathOrKey.empty()) return;
+    const std::string resolved = ResolveCachedPath(pathOrKey);
+    std::unique_lock<std::shared_mutex> wlock(m_mutex);
+    m_pathResolveCache.erase(pathOrKey);
+    m_negativeCache.erase("tex:" + pathOrKey);
+    m_negativeCache.erase("gltf:" + resolved);
+    m_negativeCache.erase("hdri:" + resolved);
+    m_negativeCache.erase(pathOrKey);
+    m_textures.erase(pathOrKey);
+    m_meshes.erase(pathOrKey);
+    m_gltfAssets.erase(resolved);
+    m_hdris.erase(resolved);
+}
+
+std::size_t AssetManager::GetTotalCpuBytes() const {
+    std::shared_lock<std::shared_mutex> rlock(m_mutex);
+    std::size_t total = 0;
+    for (const auto& kv : m_meshes) {
+        if (kv.second) total += EstimateMeshBytes(*kv.second);
+    }
+    for (const auto& kv : m_textures) {
+        if (kv.second) total += kv.second->pixels.capacity();
+    }
+    for (const auto& kv : m_hdris) {
+        if (kv.second) total += kv.second->pixels.capacity() * sizeof(float);
+    }
+    return total;
+}
+
+std::size_t AssetManager::EvictUnused(std::size_t targetBudgetBytes) {
+    std::unique_lock<std::shared_mutex> wlock(m_mutex);
+    std::size_t currentBytes = 0;
+    for (const auto& kv : m_meshes) {
+        if (kv.second) currentBytes += EstimateMeshBytes(*kv.second);
+    }
+    for (const auto& kv : m_textures) {
+        if (kv.second) currentBytes += kv.second->pixels.capacity();
+    }
+    for (const auto& kv : m_hdris) {
+        if (kv.second) currentBytes += kv.second->pixels.capacity() * sizeof(float);
+    }
+    if (currentBytes <= targetBudgetBytes) return 0;
+
+    std::size_t freed = 0;
+    auto tryEraseHdri = [&]() {
+        for (auto it = m_hdris.begin(); it != m_hdris.end() && currentBytes > targetBudgetBytes; ) {
+            if (it->second && it->second.use_count() == 1) {
+                const std::size_t b = it->second->pixels.capacity() * sizeof(float);
+                currentBytes = (currentBytes > b) ? (currentBytes - b) : 0;
+                freed += b;
+                it = m_hdris.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+    auto tryEraseTextures = [&]() {
+        for (auto it = m_textures.begin(); it != m_textures.end() && currentBytes > targetBudgetBytes; ) {
+            if (it->second && it->second.use_count() == 1) {
+                const std::size_t b = it->second->pixels.capacity();
+                currentBytes = (currentBytes > b) ? (currentBytes - b) : 0;
+                freed += b;
+                it = m_textures.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+    auto tryEraseMeshes = [&]() {
+        for (auto it = m_meshes.begin(); it != m_meshes.end() && currentBytes > targetBudgetBytes; ) {
+            if (!IsBuiltinPrimitiveKey(it->first) && it->second && it->second.use_count() == 1) {
+                const std::size_t b = EstimateMeshBytes(*it->second);
+                currentBytes = (currentBytes > b) ? (currentBytes - b) : 0;
+                freed += b;
+                it = m_meshes.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+    auto tryEraseUnusedGltfs = [&]() {
+        for (auto it = m_gltfAssets.begin(); it != m_gltfAssets.end() && currentBytes > targetBudgetBytes; ) {
+            const auto& asset = it->second;
+            if (!asset) {
+                it = m_gltfAssets.erase(it);
+                continue;
+            }
+            long expectedRefs = 1;
+            for (const auto& prim : asset->primitives) {
+                auto mit = m_meshes.find(prim.key);
+                if (mit != m_meshes.end() && mit->second.get() == &prim.mesh) ++expectedRefs;
+            }
+            for (const auto& kv : asset->embeddedTextures) {
+                auto tit = m_textures.find(kv.first);
+                if (tit != m_textures.end() && tit->second.get() == &kv.second) ++expectedRefs;
+            }
+            if (asset.use_count() <= expectedRefs) {
+                std::size_t b = 0;
+                for (const auto& prim : asset->primitives) {
+                    b += EstimateMeshBytes(prim.mesh);
+                    m_meshes.erase(prim.key);
+                }
+                for (const auto& kv : asset->embeddedTextures) {
+                    b += kv.second.pixels.capacity();
+                    m_textures.erase(kv.first);
+                }
+                currentBytes = (currentBytes > b) ? (currentBytes - b) : 0;
+                freed += b;
+                it = m_gltfAssets.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+
+    tryEraseHdri();
+    if (currentBytes > targetBudgetBytes) tryEraseTextures();
+    if (currentBytes > targetBudgetBytes) tryEraseMeshes();
+    if (currentBytes > targetBudgetBytes) tryEraseUnusedGltfs();
+    return freed;
 }
 
 void AssetManager::Clear() {
-    std::lock_guard<std::mutex> lock(m_mutex);
+    std::unique_lock<std::shared_mutex> wlock(m_mutex);
     m_meshes.clear();
     m_gltfAssets.clear();
     m_textures.clear();
     m_hdris.clear();
-    // 保留基础几何体，避免清空后无法创建立方体/球体
-    m_meshes[PrimitiveKey(PrimitiveMeshType::Cube)] = ProceduralMesh::CreateCube(1.0f);
-    m_meshes[PrimitiveKey(PrimitiveMeshType::Sphere)] = ProceduralMesh::CreateSphere(0.5f, 36, 18);
-    m_meshes[PrimitiveKey(PrimitiveMeshType::Plane)] = ProceduralMesh::CreatePlane(10.0f, 10.0f, 4.0f);
-    m_meshes[PrimitiveKey(PrimitiveMeshType::Cylinder)] = ProceduralMesh::CreateCylinder(0.5f, 1.0f, 24);
-    m_meshes[PrimitiveKey(PrimitiveMeshType::Capsule)] = ProceduralMesh::CreateCapsule(0.35f, 0.5f, 24, 8);
+    m_pathResolveCache.clear();
+    m_negativeCache.clear();
+    m_generation.fetch_add(1, std::memory_order_release);
 }
 
 } // namespace vipterra

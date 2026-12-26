@@ -1,6 +1,6 @@
 /**
  * @file AnimationSystem.cpp
- * @brief 骨骼蒙皮动画评估、交叉淡入融合、上下半身分层叠加与骨骼挂点同步实现
+ * @brief 骨骼蒙皮动画评估、拓扑递推、子树掩码融合与骨骼挂点同步实现
  */
 
 #include "vipterra/animation/AnimationSystem.h"
@@ -8,17 +8,10 @@
 
 #include <algorithm>
 #include <cmath>
-#include <unordered_map>
 
 namespace vipterra {
 
 namespace {
-
-struct PoseTrs {
-    Vec3 position{0.0f};
-    Quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
-    Vec3 scale{1.0f};
-};
 
 float WrapOrClampTime(float time, float duration, bool loop) {
     if (duration <= 1e-5f) return 0.0f;
@@ -137,13 +130,14 @@ Quat SampleQuatChannel(const AnimChannel& ch, float t) {
     return glm::slerp(q0, q1, alpha);
 }
 
-const AnimationClip* FindClip(const GltfAsset& asset, const std::string& name) {
-    if (asset.animations.empty()) return nullptr;
-    if (name.empty()) return &asset.animations.front();
-    for (const auto& c : asset.animations) {
-        if (c.name == name) return &c;
-    }
-    return nullptr;
+inline Mat4 ComposeLocalMatrixFast(const PoseTrs& p) noexcept {
+    const Mat3 rot = glm::toMat3(glm::normalize(p.rotation));
+    Mat4 m(1.0f);
+    m[0] = Vec4(rot[0] * p.scale.x, 0.0f);
+    m[1] = Vec4(rot[1] * p.scale.y, 0.0f);
+    m[2] = Vec4(rot[2] * p.scale.z, 0.0f);
+    m[3] = Vec4(p.position, 1.0f);
+    return m;
 }
 
 void EvaluateClipPose(
@@ -185,73 +179,201 @@ void EvaluateClipPose(
     }
 }
 
-void BuildSubtreeMask(const Skeleton& skel, int rootBoneIdx, std::vector<bool>& outMask) {
-    outMask.assign(skel.bones.size(), false);
-    if (rootBoneIdx < 0 || rootBoneIdx >= static_cast<int>(skel.bones.size())) return;
-    outMask[rootBoneIdx] = true;
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (std::size_t i = 0; i < skel.bones.size(); ++i) {
-            const int p = skel.bones[i].parentIndex;
-            if (!outMask[i] && p >= 0 && p < static_cast<int>(skel.bones.size()) && outMask[p]) {
-                outMask[i] = true;
-                changed = true;
-            }
-        }
+void CopyBindPose(const Skeleton& skel, std::vector<PoseTrs>& dst) {
+    if (skel.bindPose.size() == skel.bones.size()) {
+        dst = skel.bindPose;
+        return;
     }
+    dst.resize(skel.bones.size());
+    for (std::size_t i = 0; i < skel.bones.size(); ++i) {
+        dst[i] = PoseTrs{skel.bones[i].bindPosition, skel.bones[i].bindRotation, skel.bones[i].bindScale};
+    }
+}
+
+const AnimationClip* ResolveCachedClip(
+    const GltfAsset& asset,
+    const std::string& clipName,
+    std::string& cachedName,
+    int& cachedIdx
+) {
+    if (asset.animations.empty()) return nullptr;
+    if (cachedName != clipName || cachedIdx < 0 || static_cast<std::size_t>(cachedIdx) >= asset.animations.size()) {
+        cachedIdx = asset.FindClipIndex(clipName);
+        cachedName = clipName;
+    }
+    return (cachedIdx >= 0 && static_cast<std::size_t>(cachedIdx) < asset.animations.size())
+        ? &asset.animations[static_cast<std::size_t>(cachedIdx)]
+        : nullptr;
 }
 
 } // namespace
 
 void AnimationSystem::Update(World& world, AssetManager& assets, float deltaTime) {
-    // 1. 评估每个挂载了 AnimatorComponent 的实体姿势并计算蒙皮矩阵
-    for (Entity e : world.View<AnimatorComponent>()) {
-        auto* anim = world.GetComponent<AnimatorComponent>(e);
-        if (!anim || anim->assetPath.empty()) continue;
+    auto* animPool = world.GetPool<AnimatorComponent>();
+    auto* attachPool = world.GetPool<BoneAttachmentComponent>();
+    const bool hasAnim = (animPool && animPool->Size() > 0);
+    const bool hasAttach = (attachPool && attachPool->Size() > 0);
+    if (!hasAnim && !hasAttach) return;
 
-        const auto gltf = assets.LoadGltf(anim->assetPath);
-        if (!gltf || gltf->skeletons.empty()) continue;
-        const int skelIdx = std::clamp(anim->skeletonIndex, 0, static_cast<int>(gltf->skeletons.size()) - 1);
-        const Skeleton& skel = gltf->skeletons[skelIdx];
-        if (skel.bones.empty()) continue;
-
-        const std::size_t boneCount = std::min<std::size_t>(skel.bones.size(), kMaxBones);
-        std::vector<PoseTrs> pose(skel.bones.size());
-        for (std::size_t i = 0; i < skel.bones.size(); ++i) {
-            pose[i] = { skel.bones[i].bindPosition, skel.bones[i].bindRotation, skel.bones[i].bindScale };
+    // 若场景存在主相机，启用远距离分帧矩阵 LOD（仍保证首帧及全部计时器/事件全速推进）
+    bool hasCamera = false;
+    Vec3 camPos(0.0f);
+    const Entity camEnt = world.GetPrimaryCamera();
+    if (world.IsAlive(camEnt)) {
+        if (const auto* camTf = world.GetComponent<TransformComponent>(camEnt)) {
+            camPos = camTf->GetWorldPosition();
+            hasCamera = true;
         }
+    }
 
-        const AnimationClip* baseClip = FindClip(*gltf, anim->currentClip);
-        if (baseClip && anim->playing) {
-            anim->currentTime = WrapOrClampTime(anim->currentTime + deltaTime * anim->playbackSpeed,
-                                                baseClip->duration, anim->loop);
-        }
-        if (baseClip) {
-            EvaluateClipPose(skel, *baseClip, anim->currentTime, pose, &anim->morphWeights);
-        }
+    const std::uint64_t curAssetGen = assets.GetGeneration();
 
-        // 交叉淡入混合目标剪辑
-        if (!anim->nextClip.empty()) {
-            const AnimationClip* nextClip = FindClip(*gltf, anim->nextClip);
+    // 1. 评估全部 AnimatorComponent 姿势与蒙皮矩阵
+    if (hasAnim) {
+        const auto& animEntities = animPool->Entities();
+        auto& animData = animPool->Data();
+
+        for (std::size_t ai = 0; ai < animEntities.size(); ++ai) {
+            const Entity e = animEntities[ai];
+            if (!world.IsAlive(e)) continue;
+            AnimatorComponent* anim = &animData[ai];
+            if (anim->assetPath.empty()) continue;
+
+            auto& rc = anim->runtimeCache;
+            if (!rc.asset ||
+                rc.assetMgrPtr != &assets ||
+                rc.assetGen != curAssetGen ||
+                rc.cachedAssetPath != anim->assetPath) {
+                rc.asset = assets.LoadGltf(anim->assetPath);
+                rc.assetMgrPtr = &assets;
+                rc.assetGen = curAssetGen;
+                rc.cachedAssetPath = anim->assetPath;
+                rc.cachedSkeletonIndex = -1;
+                rc.cachedCurrentClip.clear(); rc.cachedCurrentClipIdx = -1;
+                rc.cachedNextClip.clear();    rc.cachedNextClipIdx = -1;
+                rc.cachedUpperClip.clear();   rc.cachedUpperClipIdx = -1;
+                rc.cachedUpperRootBone.clear(); rc.cachedUpperRootBoneIdx = -1;
+                rc.cachedLookAtBone.clear();  rc.cachedLookAtBoneIdx = -1;
+                rc.evaluatedOnce = false;
+            }
+            const GltfAsset* gltf = rc.asset.get();
+            if (!gltf || gltf->skeletons.empty()) continue;
+
+            const int skelIdx = std::clamp(anim->skeletonIndex, 0, static_cast<int>(gltf->skeletons.size()) - 1);
+            const Skeleton& skel = gltf->skeletons[static_cast<std::size_t>(skelIdx)];
+            if (skel.bones.empty()) continue;
+            if (rc.cachedSkeletonIndex != skelIdx) {
+                rc.cachedSkeletonIndex = skelIdx;
+                rc.cachedUpperRootBone.clear(); rc.cachedUpperRootBoneIdx = -1;
+                rc.cachedLookAtBone.clear();    rc.cachedLookAtBoneIdx = -1;
+                rc.evaluatedOnce = false;
+            }
+
+            // 顿帧（Hitstop）倒计时与时间步推进（始终每帧精确推进计时器与事件）
+            anim->firedEvents.clear();
+            float effectiveDt = deltaTime;
+            if (anim->hitstopTimer > 0.0f) {
+                anim->hitstopTimer = std::max(0.0f, anim->hitstopTimer - deltaTime);
+                effectiveDt = 0.0f;
+            }
+
+            const AnimationClip* baseClip = ResolveCachedClip(
+                *gltf, anim->currentClip, rc.cachedCurrentClip, rc.cachedCurrentClipIdx
+            );
+            const float prevTime = anim->currentTime;
+            if (baseClip && anim->playing && effectiveDt > 0.0f) {
+                anim->currentTime = WrapOrClampTime(
+                    anim->currentTime + effectiveDt * anim->playbackSpeed,
+                    baseClip->duration,
+                    anim->loop
+                );
+            }
+            if (baseClip && effectiveDt > 0.0f && anim->playing) {
+                auto checkEvents = [&](const std::vector<AnimNotifyEvent>& evList) {
+                    for (const auto& ev : evList) {
+                        const bool crossedForward = (anim->currentTime >= prevTime)
+                            ? (ev.timeSec > prevTime && ev.timeSec <= anim->currentTime)
+                            : (ev.timeSec > prevTime || ev.timeSec <= anim->currentTime);
+                        if (crossedForward) {
+                            anim->firedEvents.push_back(ev.name);
+                        }
+                    }
+                };
+                checkEvents(baseClip->events);
+                checkEvents(anim->events);
+            }
+
+            const AnimationClip* nextClip = nullptr;
+            bool finishCrossfade = false;
+            float blendWeight = 0.0f;
+            if (!anim->nextClip.empty()) {
+                nextClip = ResolveCachedClip(*gltf, anim->nextClip, rc.cachedNextClip, rc.cachedNextClipIdx);
+                if (nextClip) {
+                    anim->transitionElapsed += effectiveDt;
+                    anim->nextTime = WrapOrClampTime(
+                        anim->nextTime + effectiveDt * anim->playbackSpeed,
+                        nextClip->duration,
+                        anim->nextLoop
+                    );
+                    blendWeight = (anim->transitionDuration > 1e-5f)
+                        ? std::clamp(anim->transitionElapsed / anim->transitionDuration, 0.0f, 1.0f)
+                        : 1.0f;
+                    finishCrossfade = (blendWeight >= 1.0f);
+                } else {
+                    anim->nextClip.clear();
+                }
+            }
+
+            const AnimationClip* upperClip = nullptr;
+            if (!anim->upperBodyClip.empty() && anim->upperBodyWeight > 0.001f) {
+                upperClip = ResolveCachedClip(*gltf, anim->upperBodyClip, rc.cachedUpperClip, rc.cachedUpperClipIdx);
+                if (upperClip && anim->playing && effectiveDt > 0.0f) {
+                    anim->upperBodyTime = WrapOrClampTime(
+                        anim->upperBodyTime + effectiveDt * anim->playbackSpeed,
+                        upperClip->duration,
+                        anim->upperBodyLoop
+                    );
+                }
+            }
+
+            // 距离分帧 LOD 判定：近距离(<30m)每帧、中距(30..70m)隔帧、远距(>70m)每 4 帧评估矩阵
+            if (hasCamera && rc.evaluatedOnce) {
+                int lodInterval = 1;
+                if (const auto* tf = world.GetComponent<TransformComponent>(e)) {
+                    const float distSq = glm::length2(tf->GetWorldPosition() - camPos);
+                    if (distSq > 70.0f * 70.0f) lodInterval = 4;
+                    else if (distSq > 30.0f * 30.0f) lodInterval = 2;
+                }
+                const std::uint32_t tickIdx = rc.lodFrameCounter++;
+                if (lodInterval > 1 && ((tickIdx + static_cast<std::uint32_t>(e.index)) % static_cast<std::uint32_t>(lodInterval)) != 0) {
+                    if (finishCrossfade) {
+                        anim->currentClip = anim->nextClip;
+                        anim->currentTime = anim->nextTime;
+                        anim->loop = anim->nextLoop;
+                        anim->nextClip.clear();
+                        anim->transitionDuration = 0.0f;
+                        anim->transitionElapsed = 0.0f;
+                    }
+                    continue;
+                }
+            }
+
+            const std::size_t boneCount = std::min<std::size_t>(skel.bones.size(), kMaxBones);
+            CopyBindPose(skel, m_poseScratch);
+
+            if (baseClip) {
+                EvaluateClipPose(skel, *baseClip, anim->currentTime, m_poseScratch, &anim->morphWeights);
+            }
+
             if (nextClip) {
-                anim->transitionElapsed += deltaTime;
-                anim->nextTime = WrapOrClampTime(anim->nextTime + deltaTime * anim->playbackSpeed,
-                                                 nextClip->duration, anim->nextLoop);
-                const float blendW = (anim->transitionDuration > 1e-5f)
-                    ? std::clamp(anim->transitionElapsed / anim->transitionDuration, 0.0f, 1.0f)
-                    : 1.0f;
-                std::vector<PoseTrs> nextPose = pose;
-                for (std::size_t i = 0; i < skel.bones.size(); ++i) {
-                    nextPose[i] = { skel.bones[i].bindPosition, skel.bones[i].bindRotation, skel.bones[i].bindScale };
-                }
-                EvaluateClipPose(skel, *nextClip, anim->nextTime, nextPose, nullptr);
+                CopyBindPose(skel, m_blendScratch);
+                EvaluateClipPose(skel, *nextClip, anim->nextTime, m_blendScratch, nullptr);
                 for (std::size_t i = 0; i < boneCount; ++i) {
-                    pose[i].position = glm::mix(pose[i].position, nextPose[i].position, blendW);
-                    pose[i].rotation = glm::slerp(pose[i].rotation, nextPose[i].rotation, blendW);
-                    pose[i].scale    = glm::mix(pose[i].scale, nextPose[i].scale, blendW);
+                    m_poseScratch[i].position = glm::mix(m_poseScratch[i].position, m_blendScratch[i].position, blendWeight);
+                    m_poseScratch[i].rotation = glm::slerp(m_poseScratch[i].rotation, m_blendScratch[i].rotation, blendWeight);
+                    m_poseScratch[i].scale    = glm::mix(m_poseScratch[i].scale, m_blendScratch[i].scale, blendWeight);
                 }
-                if (blendW >= 1.0f) {
+                if (finishCrossfade) {
                     anim->currentClip = anim->nextClip;
                     anim->currentTime = anim->nextTime;
                     anim->loop = anim->nextLoop;
@@ -259,114 +381,206 @@ void AnimationSystem::Update(World& world, AssetManager& assets, float deltaTime
                     anim->transitionDuration = 0.0f;
                     anim->transitionElapsed = 0.0f;
                 }
-            } else {
-                anim->nextClip.clear();
             }
-        }
 
-        // 上半身独立混合层（如奔跑同时换弹/举枪）
-        if (!anim->upperBodyClip.empty() && anim->upperBodyWeight > 0.001f) {
-            const AnimationClip* upperClip = FindClip(*gltf, anim->upperBodyClip);
             if (upperClip) {
-                if (anim->playing) {
-                    anim->upperBodyTime = WrapOrClampTime(anim->upperBodyTime + deltaTime * anim->playbackSpeed,
-                                                          upperClip->duration, anim->upperBodyLoop);
+                if (rc.cachedUpperRootBone != anim->upperBodyRootBone || rc.cachedUpperRootBoneIdx < 0) {
+                    rc.cachedUpperRootBone = anim->upperBodyRootBone;
+                    rc.cachedUpperRootBoneIdx = anim->upperBodyRootBone.empty()
+                        ? 0
+                        : skel.FindBoneIndex(anim->upperBodyRootBone);
                 }
-                const int rootBone = anim->upperBodyRootBone.empty()
-                    ? 0
-                    : skel.FindBoneIndex(anim->upperBodyRootBone);
+                const int rootBone = rc.cachedUpperRootBoneIdx;
                 if (rootBone >= 0) {
-                    std::vector<bool> mask;
-                    BuildSubtreeMask(skel, rootBone, mask);
-                    std::vector<PoseTrs> upperPose(skel.bones.size());
-                    for (std::size_t i = 0; i < skel.bones.size(); ++i) {
-                        upperPose[i] = { skel.bones[i].bindPosition, skel.bones[i].bindRotation, skel.bones[i].bindScale };
-                    }
-                    EvaluateClipPose(skel, *upperClip, anim->upperBodyTime, upperPose, nullptr);
+                    CopyBindPose(skel, m_upperScratch);
+                    EvaluateClipPose(skel, *upperClip, anim->upperBodyTime, m_upperScratch, nullptr);
                     const float w = std::clamp(anim->upperBodyWeight, 0.0f, 1.0f);
                     for (std::size_t i = 0; i < boneCount; ++i) {
-                        if (!mask[i]) continue;
-                        pose[i].position = glm::mix(pose[i].position, upperPose[i].position, w);
-                        pose[i].rotation = glm::slerp(pose[i].rotation, upperPose[i].rotation, w);
-                        pose[i].scale    = glm::mix(pose[i].scale, upperPose[i].scale, w);
+                        if (!skel.IsBoneInSubtree(rootBone, static_cast<int>(i))) continue;
+                        m_poseScratch[i].position = glm::mix(m_poseScratch[i].position, m_upperScratch[i].position, w);
+                        m_poseScratch[i].rotation = glm::slerp(m_poseScratch[i].rotation, m_upperScratch[i].rotation, w);
+                        m_poseScratch[i].scale    = glm::mix(m_poseScratch[i].scale, m_upperScratch[i].scale, w);
                     }
                 }
             }
-        }
 
-        // 由局部 TRS 递推全部骨骼模型空间矩阵与 GPU 蒙皮矩阵
-        anim->boneNames.resize(skel.bones.size());
-        for (std::size_t i = 0; i < skel.bones.size(); ++i) {
-            anim->boneNames[i] = skel.bones[i].name;
-        }
-        anim->boneModelMatrices.assign(skel.bones.size(), Mat4(1.0f));
-        anim->boneMatrices.assign(boneCount, Mat4(1.0f));
-        std::vector<bool> computed(skel.bones.size(), false);
-        auto computeBone = [&](auto& self, std::size_t idx) -> const Mat4& {
-            if (computed[idx]) return anim->boneModelMatrices[idx];
-            const Mat4 localM = glm::translate(Mat4(1.0f), pose[idx].position)
-                              * glm::toMat4(glm::normalize(pose[idx].rotation))
-                              * glm::scale(Mat4(1.0f), pose[idx].scale);
-            const int p = skel.bones[idx].parentIndex;
-            anim->boneModelMatrices[idx] = (p >= 0 && p < static_cast<int>(skel.bones.size()))
-                ? (self(self, static_cast<std::size_t>(p)) * localM)
-                : localM;
-            computed[idx] = true;
-            return anim->boneModelMatrices[idx];
-        };
+            // 仅在骨架变更时更新 boneNames 字符串列表
+            if (anim->boneNames.size() != skel.bones.size() || !rc.evaluatedOnce) {
+                anim->boneNames.resize(skel.bones.size());
+                for (std::size_t i = 0; i < skel.bones.size(); ++i) {
+                    anim->boneNames[i] = skel.bones[i].name;
+                }
+            }
 
-        for (std::size_t i = 0; i < skel.bones.size(); ++i) {
-            computeBone(computeBone, i);
-        }
-        for (std::size_t i = 0; i < boneCount; ++i) {
-            anim->boneMatrices[i] = anim->boneModelMatrices[i] * skel.bones[i].inverseBindMatrix;
+            anim->boneModelMatrices.resize(skel.bones.size());
+            anim->boneMatrices.resize(boneCount);
+
+            // 按预先排好的父先于子拓扑序扁平递推（零递归与 computed 标志分配）
+            if (skel.topoOrder.size() == skel.bones.size()) {
+                for (int idx : skel.topoOrder) {
+                    const std::size_t bi = static_cast<std::size_t>(idx);
+                    const Mat4 localM = ComposeLocalMatrixFast(m_poseScratch[bi]);
+                    const int p = skel.bones[bi].parentIndex;
+                    anim->boneModelMatrices[bi] = (p >= 0 && p < static_cast<int>(skel.bones.size()))
+                        ? (anim->boneModelMatrices[static_cast<std::size_t>(p)] * localM)
+                        : localM;
+                }
+            } else {
+                for (std::size_t bi = 0; bi < skel.bones.size(); ++bi) {
+                    const Mat4 localM = ComposeLocalMatrixFast(m_poseScratch[bi]);
+                    const int p = skel.bones[bi].parentIndex;
+                    anim->boneModelMatrices[bi] = (p >= 0 && p < static_cast<int>(bi))
+                        ? (anim->boneModelMatrices[static_cast<std::size_t>(p)] * localM)
+                        : localM;
+                }
+            }
+
+            // 头部 / 瞄准注视 IK（Look-At：直接计算 deltaFromOld = T(p) * R * T(-p)，免去 inverse(oldModel)）
+            if (anim->lookAtEnabled && anim->lookAtWeight > 0.001f) {
+                if (rc.cachedLookAtBone != anim->lookAtBoneName) {
+                    rc.cachedLookAtBone = anim->lookAtBoneName;
+                    rc.cachedLookAtBoneIdx = skel.FindBoneIndex(anim->lookAtBoneName);
+                }
+                const int lookIdx = rc.cachedLookAtBoneIdx;
+                if (lookIdx >= 0 && static_cast<std::size_t>(lookIdx) < skel.bones.size()) {
+                    const Mat4 entityWorld = TransformSystem::ComputeWorldMatrix(world, e);
+                    const Mat4 boneWorld = entityWorld * anim->boneModelMatrices[static_cast<std::size_t>(lookIdx)];
+                    const Vec3 bonePos(boneWorld[3]);
+                    const Vec3 toTarget = anim->lookAtWorldTarget - bonePos;
+                    if (glm::length2(toTarget) > 1e-6f && std::fabs(glm::determinant(Mat3(entityWorld))) > 1e-6f) {
+                        const Vec3 rawFwd = Mat3(boneWorld) * Vec3(0.0f, 0.0f, 1.0f);
+                        if (glm::length2(rawFwd) > 1e-6f) {
+                            const Vec3 curFwd = glm::normalize(rawFwd);
+                            const Vec3 desFwd = glm::normalize(toTarget);
+                            const float cosA = std::clamp(glm::dot(curFwd, desFwd), -1.0f, 1.0f);
+                            const float angle = std::acos(cosA);
+                            const float maxRad = glm::radians(std::clamp(anim->lookAtMaxAngleDeg, 1.0f, 175.0f));
+                            if (angle > 1e-4f) {
+                                const float clampedAngle = std::min(angle, maxRad) * std::clamp(anim->lookAtWeight, 0.0f, 1.0f);
+                                const Vec3 worldAxis = glm::cross(curFwd, desFwd);
+                                if (glm::length2(worldAxis) > 1e-8f) {
+                                    const Mat3 invEntity = glm::inverse(Mat3(entityWorld));
+                                    const Vec3 rawModelAxis = invEntity * worldAxis;
+                                    const Mat4& oldModel = anim->boneModelMatrices[static_cast<std::size_t>(lookIdx)];
+                                    if (glm::length2(rawModelAxis) > 1e-8f) {
+                                        const Vec3 modelAxis = glm::normalize(rawModelAxis);
+                                        const Mat4 rotDelta = glm::toMat4(glm::angleAxis(clampedAngle, modelAxis));
+                                        const Vec3 modelPos(oldModel[3]);
+                                        const Mat4 deltaFromOld = glm::translate(Mat4(1.0f), modelPos)
+                                                                * rotDelta
+                                                                * glm::translate(Mat4(1.0f), -modelPos);
+                                        for (std::size_t bi = 0; bi < skel.bones.size(); ++bi) {
+                                            if (skel.IsBoneInSubtree(lookIdx, static_cast<int>(bi))) {
+                                                anim->boneModelMatrices[bi] = deltaFromOld * anim->boneModelMatrices[bi];
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (std::size_t i = 0; i < boneCount; ++i) {
+                anim->boneMatrices[i] = anim->boneModelMatrices[i] * skel.bones[i].inverseBindMatrix;
+            }
+            rc.evaluatedOnce = true;
         }
     }
 
-    TransformSystem::UpdateAll(world);
+    // 2. 更新全部骨骼挂点（利用 O(1) 缓存骨骼下标与即时世界矩阵计算）
+    if (hasAttach) {
+        const auto& attEntities = attachPool->Entities();
+        auto& attData = attachPool->Data();
 
-    // 2. 更新全部骨骼挂点（BoneAttachmentComponent -> 世界位姿对齐骨骼）
-    for (Entity e : world.View<TransformComponent, BoneAttachmentComponent>()) {
-        auto* tf = world.GetComponent<TransformComponent>(e);
-        auto* att = world.GetComponent<BoneAttachmentComponent>(e);
-        if (!tf || !att || att->boneName.empty()) continue;
+        for (std::size_t i = 0; i < attEntities.size(); ++i) {
+            const Entity e = attEntities[i];
+            if (!world.IsAlive(e)) continue;
+            auto* tf = world.GetComponent<TransformComponent>(e);
+            if (!tf) continue;
+            BoneAttachmentComponent* att = &attData[i];
+            if (att->boneName.empty()) continue;
 
-        Entity target = att->targetEntity;
-        if (!world.IsAlive(target) && att->targetUuid.IsValid()) {
-            target = world.FindEntityByUuid(att->targetUuid);
-            att->targetEntity = target;
-        }
-        if (!world.IsAlive(target)) {
-            target = world.GetParent(e);
-        }
-        if (!world.IsAlive(target)) continue;
+            Entity target = att->targetEntity;
+            if (!world.IsAlive(target) && att->targetUuid.IsValid()) {
+                target = world.FindEntityByUuid(att->targetUuid);
+                att->targetEntity = target;
+            }
+            if (!world.IsAlive(target)) {
+                target = world.GetParent(e);
+            }
+            if (!world.IsAlive(target)) continue;
 
-        Mat4 boneWorld{1.0f};
-        if (!GetBoneWorldMatrix(world, target, att->boneName, boneWorld)) continue;
+            const auto* targetAnim = world.GetComponent<AnimatorComponent>(target);
+            if (!targetAnim || targetAnim->boneModelMatrices.empty()) continue;
 
-        const Mat4 localOffset = glm::translate(Mat4(1.0f), att->localPosition)
-                               * glm::toMat4(glm::quat(glm::radians(att->localEulerDeg)))
-                               * glm::scale(Mat4(1.0f), att->localScale);
-        const Mat4 desiredWorld = boneWorld * localOffset;
+            // 缓存查找骨骼下标
+            const std::uint64_t tPacked = target.Pack();
+            if (att->cachedBoneIdx < 0 ||
+                att->cachedBoneName != att->boneName ||
+                att->cachedTargetPacked != tPacked ||
+                static_cast<std::size_t>(att->cachedBoneIdx) >= targetAnim->boneModelMatrices.size() ||
+                (static_cast<std::size_t>(att->cachedBoneIdx) < targetAnim->boneNames.size() &&
+                 targetAnim->boneNames[static_cast<std::size_t>(att->cachedBoneIdx)] != att->boneName)) {
+                att->cachedBoneName = att->boneName;
+                att->cachedTargetPacked = tPacked;
+                att->cachedBoneIdx = -1;
+                if (targetAnim->runtimeCache.asset &&
+                    !targetAnim->runtimeCache.asset->skeletons.empty() &&
+                    targetAnim->runtimeCache.cachedSkeletonIndex >= 0 &&
+                    static_cast<std::size_t>(targetAnim->runtimeCache.cachedSkeletonIndex) < targetAnim->runtimeCache.asset->skeletons.size()) {
+                    att->cachedBoneIdx = targetAnim->runtimeCache.asset->skeletons[
+                        static_cast<std::size_t>(targetAnim->runtimeCache.cachedSkeletonIndex)
+                    ].FindBoneIndex(att->boneName);
+                } else {
+                    for (std::size_t bi = 0; bi < targetAnim->boneNames.size(); ++bi) {
+                        if (targetAnim->boneNames[bi] == att->boneName) {
+                            att->cachedBoneIdx = static_cast<int>(bi);
+                            break;
+                        }
+                    }
+                }
+            }
 
-        Mat4 localToSet = desiredWorld;
-        const Entity parent = world.GetParent(e);
-        if (world.IsAlive(parent)) {
-            if (const auto* ptf = world.GetComponent<TransformComponent>(parent)) {
-                localToSet = glm::inverse(ptf->worldMatrix) * desiredWorld;
+            if (att->cachedBoneIdx < 0 ||
+                static_cast<std::size_t>(att->cachedBoneIdx) >= targetAnim->boneModelMatrices.size()) {
+                continue;
+            }
+
+            const Mat4 targetWorld = TransformSystem::ComputeWorldMatrix(world, target);
+            const Mat4 boneWorld = targetWorld * targetAnim->boneModelMatrices[static_cast<std::size_t>(att->cachedBoneIdx)];
+
+            const Mat4 localOffset = glm::translate(Mat4(1.0f), att->localPosition)
+                                   * glm::toMat4(glm::quat(glm::radians(att->localEulerDeg)))
+                                   * glm::scale(Mat4(1.0f), att->localScale);
+            const Mat4 desiredWorld = boneWorld * localOffset;
+
+            Mat4 localToSet = desiredWorld;
+            const Entity parent = world.GetParent(e);
+            if (world.IsAlive(parent)) {
+                const Mat4 parentWorld = TransformSystem::ComputeWorldMatrix(world, parent);
+                if (std::fabs(glm::determinant(Mat3(parentWorld))) > 1e-6f) {
+                    localToSet = glm::inverse(parentWorld) * desiredWorld;
+                }
+            }
+            Vec3 p, s;
+            Quat r;
+            if (TransformSystem::DecomposeMatrix(localToSet, p, r, s)) {
+                tf->position = p;
+                tf->rotation = r;
+                tf->scale = s;
+                tf->dirty = true;
+                if (world.GetChildrenRaw(e).empty()) {
+                    tf->RefreshLocalCache();
+                    tf->worldMatrix = desiredWorld;
+                    tf->dirty = false;
+                } else {
+                    TransformSystem::UpdateSubtree(world, e);
+                }
             }
         }
-        Vec3 p, s;
-        Quat r;
-        if (TransformSystem::DecomposeMatrix(localToSet, p, r, s)) {
-            tf->position = p;
-            tf->rotation = r;
-            tf->scale = s;
-            tf->dirty = true;
-        }
     }
-
-    TransformSystem::UpdateAll(world);
 }
 
 bool AnimationSystem::GetBoneWorldMatrix(
@@ -377,12 +591,25 @@ bool AnimationSystem::GetBoneWorldMatrix(
 ) {
     if (!world.IsAlive(animatorEntity)) return false;
     const auto* anim = world.GetComponent<AnimatorComponent>(animatorEntity);
-    const auto* tf = world.GetComponent<TransformComponent>(animatorEntity);
-    if (!anim || !tf || anim->boneModelMatrices.empty()) return false;
+    if (!anim || anim->boneModelMatrices.empty()) return false;
+
+    const Mat4 entityWorld = TransformSystem::ComputeWorldMatrix(world, animatorEntity);
+    if (anim->runtimeCache.asset &&
+        !anim->runtimeCache.asset->skeletons.empty() &&
+        anim->runtimeCache.cachedSkeletonIndex >= 0 &&
+        static_cast<std::size_t>(anim->runtimeCache.cachedSkeletonIndex) < anim->runtimeCache.asset->skeletons.size()) {
+        const int idx = anim->runtimeCache.asset->skeletons[
+            static_cast<std::size_t>(anim->runtimeCache.cachedSkeletonIndex)
+        ].FindBoneIndex(boneName);
+        if (idx >= 0 && static_cast<std::size_t>(idx) < anim->boneModelMatrices.size()) {
+            outWorldMatrix = entityWorld * anim->boneModelMatrices[static_cast<std::size_t>(idx)];
+            return true;
+        }
+    }
 
     for (std::size_t i = 0; i < anim->boneNames.size() && i < anim->boneModelMatrices.size(); ++i) {
         if (anim->boneNames[i] == boneName) {
-            outWorldMatrix = tf->worldMatrix * anim->boneModelMatrices[i];
+            outWorldMatrix = entityWorld * anim->boneModelMatrices[i];
             return true;
         }
     }

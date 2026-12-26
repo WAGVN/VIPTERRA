@@ -65,8 +65,8 @@ float SnapValue(float value, float step) {
 } // namespace
 
 Ray TransformGizmo::BuildPickingRay(const Vec2& viewportUv, const Mat4& view, const Mat4& proj) {
-    // 将 [0,1] 视口 UV 转换到 Vulkan NDC [-1, 1]（depth [0, 1]）
-    const Vec2 ndc = viewportUv * 2.0f - 1.0f;
+    // 将 [0,1] 视口 UV 转换到 NVRHI Vulkan NDC [-1, 1]（顶部 v=0 对应 ndc.y=+1，depth [0, 1]）
+    const Vec2 ndc(viewportUv.x * 2.0f - 1.0f, 1.0f - viewportUv.y * 2.0f);
     const Mat4 invVP = glm::inverse(proj * view);
 
     Vec4 nearP = invVP * Vec4(ndc.x, ndc.y, 0.0f, 1.0f);

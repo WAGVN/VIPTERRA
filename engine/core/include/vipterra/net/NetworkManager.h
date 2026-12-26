@@ -7,7 +7,7 @@
  *   - 跨平台非阻塞 UDP 套接字（Windows 使用 PImpl 内部 WinSock2，POSIX 使用 BSD socket，严禁头文件污染）；
  *   - 双传输通道：
  *       1. UnreliableSequenced（60Hz 状态快照：自动丢弃乱序旧包）；
- *       2. ReliableOrdered（32 位滑动 ACK 位图 + 超时重传 + 最大 64KB 自动分片重组，用于区块 RLE 与 RPC）；
+ *       2. ReliableOrdered（64 位滑动 SACK + 累计确认 + 自适应 RTO 重传 + 最大 64KB 自动分片重组）；
  *   - 提供 ByteWriter/ByteReader 二进制流工具；
  *   - 内置 SnapshotInterpolator 客户端实体平滑插值缓冲与 LagCompensator 服务端历史倒流命中回溯。
  */
@@ -122,6 +122,8 @@ public:
     std::uint32_t GetLocalClientId() const noexcept;
     std::size_t GetConnectedPeerCount() const noexcept;
     float GetPeerRttMs(std::uint32_t clientId = 0) const noexcept;
+    std::size_t GetUnackedCount(std::uint32_t clientId = 0) const noexcept;
+    void SetPeerTimeoutSeconds(float seconds) noexcept;
 
 private:
     struct Impl;

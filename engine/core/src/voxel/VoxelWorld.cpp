@@ -1,24 +1,27 @@
 /**
  * @file VoxelWorld.cpp
- * @brief 生产级体素世界系统实现（双通道 BFS 光照、隐藏面剔除+平滑 AO、DDA 拾取与 RLE 压缩）
+ * @brief 生产级体素世界系统实现（稀疏 16³ Section、4×4×4 洞穴插值、Section 网格切片缓存、双通道光照、多线程碰撞预构建、CRC32 V2 RLE）
  */
 
 #include "vipterra/voxel/VoxelWorld.h"
+#include "vipterra/core/JobSystem.h"
 #include "vipterra/math/Noise.h"
 #include "vipterra/physics/PhysicsWorld.h"
 #include "vipterra/renderer/SceneRenderer.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <queue>
+#include <unordered_set>
 
 namespace vipterra {
 namespace {
 
 constexpr std::uint32_t kChunkMagic = 0x4B484356u; // 'VCHK'
-constexpr std::uint16_t kChunkVersion = 1;
+constexpr std::uint16_t kChunkVersionV1 = 1;
+constexpr std::uint16_t kChunkVersionV2 = 2;
 
 constexpr int kFloorDiv(int a, int b) noexcept {
     return (a >= 0) ? (a / b) : ((a - b + 1) / b);
@@ -29,52 +32,137 @@ constexpr int kFloorMod(int a, int b) noexcept {
     return (r < 0) ? (r + b) : r;
 }
 
+inline std::uint32_t NextFastRand(std::uint32_t& s) noexcept {
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    return s;
+}
+
+/// 标准 IEEE 802.3 CRC32 校验（用于 RLE V2 区块数据完整性校验）
+inline std::uint32_t ComputeCrc32(const std::uint8_t* data, std::size_t len) noexcept {
+    static const std::array<std::uint32_t, 256> kTable = []() {
+        std::array<std::uint32_t, 256> t{};
+        for (std::uint32_t i = 0; i < 256; ++i) {
+            std::uint32_t c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+            t[i] = c;
+        }
+        return t;
+    }();
+    std::uint32_t crc = 0xFFFFFFFFu;
+    for (std::size_t i = 0; i < len; ++i) {
+        crc = kTable[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
 inline void AppendVertexAOQuad(
-    MeshData& mesh,
+    std::vector<Vertex>& outVerts,
+    std::vector<std::uint32_t>& outIndices,
     const Vec3& p0, const Vec3& p1, const Vec3& p2, const Vec3& p3,
     const Vec3& normal, const Vec3& tangentDir,
     const Vec2& uvMin, const Vec2& uvMax,
     const Vec4& c0, const Vec4& c1, const Vec4& c2, const Vec4& c3,
-    float lum0, float lum1, float lum2, float lum3
+    float lum0, float lum1, float lum2, float lum3,
+    const UVec4& lightMeta = UVec4(15u, 0u, 0u, 0u)
 ) {
-    const std::uint32_t base = static_cast<std::uint32_t>(mesh.vertices.size());
+    const std::uint32_t base = static_cast<std::uint32_t>(outVerts.size());
 
     Vertex v0;
     v0.position = p0; v0.normal = normal; v0.texCoord = Vec2(uvMin.x, uvMax.y);
-    v0.tangent = Vec4(tangentDir, 1.0f); v0.color = c0;
+    v0.tangent = Vec4(tangentDir, 1.0f); v0.color = c0; v0.joints = lightMeta;
 
     Vertex v1;
     v1.position = p1; v1.normal = normal; v1.texCoord = Vec2(uvMax.x, uvMax.y);
-    v1.tangent = Vec4(tangentDir, 1.0f); v1.color = c1;
+    v1.tangent = Vec4(tangentDir, 1.0f); v1.color = c1; v1.joints = lightMeta;
 
     Vertex v2;
     v2.position = p2; v2.normal = normal; v2.texCoord = Vec2(uvMax.x, uvMin.y);
-    v2.tangent = Vec4(tangentDir, 1.0f); v2.color = c2;
+    v2.tangent = Vec4(tangentDir, 1.0f); v2.color = c2; v2.joints = lightMeta;
 
     Vertex v3;
     v3.position = p3; v3.normal = normal; v3.texCoord = Vec2(uvMin.x, uvMin.y);
-    v3.tangent = Vec4(tangentDir, 1.0f); v3.color = c3;
+    v3.tangent = Vec4(tangentDir, 1.0f); v3.color = c3; v3.joints = lightMeta;
 
-    mesh.vertices.push_back(v0);
-    mesh.vertices.push_back(v1);
-    mesh.vertices.push_back(v2);
-    mesh.vertices.push_back(v3);
+    outVerts.push_back(v0);
+    outVerts.push_back(v1);
+    outVerts.push_back(v2);
+    outVerts.push_back(v3);
 
     // 根据 AO/亮度对角线和选择最优剖分方向，消除四边体素面明暗各向异性折痕
     if (lum0 + lum2 >= lum1 + lum3) {
-        mesh.indices.push_back(base + 0);
-        mesh.indices.push_back(base + 1);
-        mesh.indices.push_back(base + 2);
-        mesh.indices.push_back(base + 0);
-        mesh.indices.push_back(base + 2);
-        mesh.indices.push_back(base + 3);
+        outIndices.push_back(base + 0);
+        outIndices.push_back(base + 1);
+        outIndices.push_back(base + 2);
+        outIndices.push_back(base + 0);
+        outIndices.push_back(base + 2);
+        outIndices.push_back(base + 3);
     } else {
-        mesh.indices.push_back(base + 1);
-        mesh.indices.push_back(base + 2);
-        mesh.indices.push_back(base + 3);
-        mesh.indices.push_back(base + 1);
-        mesh.indices.push_back(base + 3);
-        mesh.indices.push_back(base + 0);
+        outIndices.push_back(base + 1);
+        outIndices.push_back(base + 2);
+        outIndices.push_back(base + 3);
+        outIndices.push_back(base + 1);
+        outIndices.push_back(base + 3);
+        outIndices.push_back(base + 0);
+    }
+}
+
+inline void AppendBoxSubmesh(
+    std::vector<Vertex>& outVerts,
+    std::vector<std::uint32_t>& outIndices,
+    const Vec3& boxMin,
+    const Vec3& boxMax,
+    const std::array<std::uint16_t, 6>& faceTiles,
+    int atlasCols,
+    int atlasRows,
+    const Vec4& color,
+    const UVec4& lightMeta = UVec4(15u, 0u, 0u, 0u)
+) {
+    const float invCols = 1.0f / static_cast<float>(std::max(1, atlasCols));
+    const float invRows = 1.0f / static_cast<float>(std::max(1, atlasRows));
+    const float padU = invCols * 0.002f;
+    const float padV = invRows * 0.002f;
+
+    const Vec3 c = (boxMin + boxMax) * 0.5f;
+    const Vec3 h = (boxMax - boxMin) * 0.5f;
+
+    struct BoxFace {
+        Vec3 n, r, u;
+        float shade;
+    };
+    static constexpr BoxFace bf[6] = {
+        { { 1, 0, 0}, { 0, 0,-1}, {0, 1, 0}, 0.86f }, // +X
+        { {-1, 0, 0}, { 0, 0, 1}, {0, 1, 0}, 0.86f }, // -X
+        { { 0, 1, 0}, { 1, 0, 0}, {0, 0,-1}, 1.00f }, // +Y
+        { { 0,-1, 0}, { 1, 0, 0}, {0, 0, 1}, 0.62f }, // -Y
+        { { 0, 0, 1}, { 1, 0, 0}, {0, 1, 0}, 0.92f }, // +Z
+        { { 0, 0,-1}, {-1, 0, 0}, {0, 1, 0}, 0.92f }, // -Z
+    };
+
+    for (int fi = 0; fi < 6; ++fi) {
+        const auto& f = bf[fi];
+        const Vec3 fc = c + f.n * h;
+        const Vec3 hr = f.r * h;
+        const Vec3 hu = f.u * h;
+
+        const std::uint16_t tile = faceTiles[static_cast<std::size_t>(fi)];
+        const int col = static_cast<int>(tile) % atlasCols;
+        const int row = static_cast<int>(tile) / atlasCols;
+        const Vec2 uvMin(col * invCols + padU, row * invRows + padV);
+        const Vec2 uvMax((col + 1) * invCols - padU, (row + 1) * invRows - padV);
+
+        const Vec4 fcCol(color.r * f.shade, color.g * f.shade, color.b * f.shade, color.a);
+        AppendVertexAOQuad(
+            outVerts, outIndices,
+            fc - hr - hu, fc + hr - hu, fc + hr + hu, fc - hr + hu,
+            f.n, f.r, uvMin, uvMax,
+            fcCol, fcCol, fcCol, fcCol,
+            1.0f, 1.0f, 1.0f, 1.0f,
+            lightMeta
+        );
     }
 }
 
@@ -91,6 +179,18 @@ struct LightRemoveNode {
     std::uint8_t val = 0;
 };
 
+struct ThreadLightScratch {
+    std::vector<LightNode> sunAddQ;
+    std::vector<LightRemoveNode> sunRmQ;
+    std::vector<LightNode> blkAddQ;
+    std::vector<LightRemoveNode> blkRmQ;
+};
+
+inline ThreadLightScratch& GetLightScratch() noexcept {
+    thread_local ThreadLightScratch scratch;
+    return scratch;
+}
+
 constexpr int kDirs[6][3] = {
     { 1,  0,  0},
     {-1,  0,  0},
@@ -100,36 +200,171 @@ constexpr int kDirs[6][3] = {
     { 0,  0, -1}
 };
 
+constexpr int kHorizDirs[4][2] = {
+    { 1,  0},
+    {-1,  0},
+    { 0,  1},
+    { 0, -1}
+};
+
+inline bool IsRedstoneTrackedBlock(const BlockDef* def) noexcept {
+    return def && (def->isRedstonePowerSource || def->isRedstoneWire || def->isRedstoneConductor || def->isRedstoneRepeater);
+}
+
+inline void UnpackChunkKey(std::uint64_t key, int& outCx, int& outCz) noexcept {
+    outCx = static_cast<int>(static_cast<std::int32_t>(static_cast<std::uint32_t>(key >> 32)));
+    outCz = static_cast<int>(static_cast<std::int32_t>(static_cast<std::uint32_t>(key & 0xFFFFFFFFu)));
+}
+
+inline std::uint64_t NextGlobalCacheEpoch() noexcept {
+    static std::atomic<std::uint64_t> gNextEpoch{1};
+    return gNextEpoch.fetch_add(1, std::memory_order_relaxed);
+}
+
+inline void AppendMeshSlice(
+    MeshData& dst,
+    const std::vector<Vertex>& srcVerts,
+    const std::vector<std::uint32_t>& srcIndices
+) {
+    if (srcIndices.empty()) return;
+    const std::uint32_t base = static_cast<std::uint32_t>(dst.vertices.size());
+    dst.vertices.insert(dst.vertices.end(), srcVerts.begin(), srcVerts.end());
+    for (std::uint32_t idx : srcIndices) {
+        dst.indices.push_back(base + idx);
+    }
+}
+
 } // namespace
 
 VoxelWorld::VoxelWorld() {
+    m_cacheEpoch = NextGlobalCacheEpoch();
+    m_activeDim = &m_dimensions[m_currentDimension];
     RegisterDefaultBlocks();
+}
+
+VoxelWorld::DimensionState& VoxelWorld::CurrentDim() noexcept {
+    if (!m_activeDim) {
+        m_activeDim = &m_dimensions[m_currentDimension];
+    }
+    return *m_activeDim;
+}
+
+const VoxelWorld::DimensionState& VoxelWorld::CurrentDim() const noexcept {
+    if (m_activeDim) return *m_activeDim;
+    static const DimensionState kEmptyDim;
+    auto it = m_dimensions.find(m_currentDimension);
+    return (it != m_dimensions.end()) ? it->second : kEmptyDim;
+}
+
+std::size_t VoxelWorld::GetChunkCount() const noexcept {
+    return m_activeDim ? m_activeDim->chunks.size() : 0u;
 }
 
 void VoxelWorld::RegisterDefaultBlocks() {
     m_registry.clear();
+    m_fastDefs.fill(nullptr);
     // 面序：+X, -X, +Y, -Y, +Z, -Z
-    RegisterBlock(0, BlockDef{"Air", false, false, false, false, 0, 0.0f, {0,0,0,0,0,0}});
+    BlockDef air{"Air", false, false, false, false, 0, 0.0f, {0,0,0,0,0,0}};
+    air.lightOpacity = 0;
+    RegisterBlock(0, std::move(air));
+
     RegisterBlock(1, BlockDef{"Grass", true, true, false, false, 0, 0.6f, {1, 1, 0, 2, 1, 1}});
     RegisterBlock(2, BlockDef{"Dirt", true, true, false, false, 0, 0.5f, {2, 2, 2, 2, 2, 2}});
     RegisterBlock(3, BlockDef{"Stone", true, true, false, false, 0, 1.5f, {3, 3, 3, 3, 3, 3}});
     RegisterBlock(4, BlockDef{"Cobblestone", true, true, false, false, 0, 2.0f, {4, 4, 4, 4, 4, 4}});
     RegisterBlock(5, BlockDef{"OakWood", true, true, false, false, 0, 2.0f, {6, 6, 5, 5, 6, 6}});
-    RegisterBlock(6, BlockDef{"OakLeaves", true, false, false, true, 0, 0.2f, {7, 7, 7, 7, 7, 7}});
+
+    BlockDef leaves{"OakLeaves", true, false, false, true, 0, 0.2f, {7, 7, 7, 7, 7, 7}};
+    leaves.lightOpacity = 1;
+    leaves.tintByBiome = true;
+    RegisterBlock(6, std::move(leaves));
+
     RegisterBlock(7, BlockDef{"Sand", true, true, false, false, 0, 0.5f, {8, 8, 8, 8, 8, 8}});
-    RegisterBlock(8, BlockDef{"Water", false, false, true, false, 0, 100.0f, {9, 9, 9, 9, 9, 9}, Vec4(0.32f, 0.64f, 0.96f, 0.72f)});
-    RegisterBlock(9, BlockDef{"Glass", true, false, false, true, 0, 0.3f, {10, 10, 10, 10, 10, 10}});
+
+    BlockDef water{"Water", false, false, true, false, 0, 100.0f, {9, 9, 9, 9, 9, 9}, Vec4(0.32f, 0.64f, 0.96f, 0.72f)};
+    water.lightOpacity = 2;
+    water.isFluid = true;
+    water.fluidViscosity = 1;
+    RegisterBlock(8, std::move(water));
+
+    BlockDef glass{"Glass", true, false, false, true, 0, 0.3f, {10, 10, 10, 10, 10, 10}};
+    glass.lightOpacity = 0;
+    RegisterBlock(9, std::move(glass));
+
     RegisterBlock(10, BlockDef{"CoalOre", true, true, false, false, 0, 3.0f, {11, 11, 11, 11, 11, 11}});
     RegisterBlock(11, BlockDef{"IronOre", true, true, false, false, 0, 3.0f, {12, 12, 12, 12, 12, 12}});
     RegisterBlock(12, BlockDef{"Glowstone", true, true, false, false, 15, 0.3f, {13, 13, 13, 13, 13, 13}});
+
+    // MC 1.14.4 常用扩展建筑/红石/植物/流体方块注册
+    BlockDef lava{"Lava", false, false, true, false, 15, 100.0f, {13, 13, 13, 13, 13, 13}, Vec4(1.0f, 0.42f, 0.10f, 0.92f)};
+    lava.lightOpacity = 1;
+    lava.isFluid = true;
+    lava.fluidViscosity = 2;
+    RegisterBlock(13, std::move(lava));
+
+    RegisterBlock(14, BlockDef{"Obsidian", true, true, false, false, 0, 50.0f, {11, 11, 11, 11, 11, 11}, Vec4(0.28f, 0.22f, 0.38f, 1.0f)});
+    RegisterBlock(15, BlockDef{"OakPlanks", true, true, false, false, 0, 2.0f, {5, 5, 5, 5, 5, 5}});
+
+    BlockDef slab{"OakSlab", true, false, false, false, 0, 2.0f, {5, 5, 5, 5, 5, 5}};
+    slab.shape = BlockShape::Slab;
+    slab.lightOpacity = 0;
+    RegisterBlock(16, std::move(slab));
+
+    BlockDef stair{"OakStairs", true, false, false, false, 0, 2.0f, {5, 5, 5, 5, 5, 5}};
+    stair.shape = BlockShape::Stair;
+    stair.lightOpacity = 0;
+    RegisterBlock(17, std::move(stair));
+
+    BlockDef torch{"Torch", false, false, false, true, 14, 0.0f, {13, 13, 13, 6, 13, 13}};
+    torch.shape = BlockShape::Torch;
+    torch.lightOpacity = 0;
+    RegisterBlock(18, std::move(torch));
+
+    BlockDef grassPlant{"TallGrass", false, false, false, true, 0, 0.0f, {7, 7, 7, 7, 7, 7}};
+    grassPlant.shape = BlockShape::CrossPlant;
+    grassPlant.lightOpacity = 0;
+    grassPlant.tintByBiome = true;
+    RegisterBlock(19, std::move(grassPlant));
+
+    BlockDef fence{"OakFence", true, false, false, false, 0, 2.0f, {5, 5, 5, 5, 5, 5}};
+    fence.shape = BlockShape::FencePost;
+    fence.lightOpacity = 0;
+    RegisterBlock(20, std::move(fence));
+
+    BlockDef rsWire{"RedstoneWire", false, false, false, true, 0, 0.0f, {14, 14, 14, 14, 14, 14}};
+    rsWire.shape = BlockShape::FlatLayer;
+    rsWire.lightOpacity = 0;
+    rsWire.isRedstoneWire = true;
+    RegisterBlock(21, std::move(rsWire));
+
+    BlockDef rsTorch{"RedstoneTorch", false, false, false, true, 7, 0.0f, {14, 14, 14, 6, 14, 14}};
+    rsTorch.shape = BlockShape::Torch;
+    rsTorch.lightOpacity = 0;
+    rsTorch.isRedstonePowerSource = true;
+    RegisterBlock(22, std::move(rsTorch));
+
+    BlockDef rsRep{"RedstoneRepeater", true, false, false, true, 0, 0.0f, {15, 15, 14, 3, 15, 15}};
+    rsRep.shape = BlockShape::FlatLayer;
+    rsRep.lightOpacity = 0;
+    rsRep.isRedstoneRepeater = true;
+    RegisterBlock(23, std::move(rsRep));
+
+    BlockDef snow{"SnowLayer", true, false, false, false, 0, 0.1f, {15, 15, 15, 15, 15, 15}, Vec4(0.96f, 0.98f, 1.0f, 1.0f)};
+    snow.shape = BlockShape::FlatLayer;
+    snow.lightOpacity = 0;
+    RegisterBlock(24, std::move(snow));
 }
 
 BlockId VoxelWorld::RegisterBlock(BlockId id, BlockDef def) {
     m_registry[id] = std::move(def);
+    if (id < m_fastDefs.size()) {
+        m_fastDefs[id] = &m_registry[id];
+    }
     return id;
 }
 
-const BlockDef* VoxelWorld::GetBlockDef(BlockId id) const {
+const BlockDef* VoxelWorld::GetBlockDef(BlockId id) const noexcept {
+    if (id < m_fastDefs.size()) return m_fastDefs[id];
     if (auto it = m_registry.find(id); it != m_registry.end()) {
         return &it->second;
     }
@@ -137,18 +372,47 @@ const BlockDef* VoxelWorld::GetBlockDef(BlockId id) const {
 }
 
 void VoxelWorld::ConfigureAtlas(const std::string& textureKey, int cols, int rows) {
+    if (m_atlasTextureKey != textureKey) {
+        m_defaultAtlasBuilt = false;
+    }
     m_atlasTextureKey = textureKey;
     m_atlasCols = std::max(1, cols);
     m_atlasRows = std::max(1, rows);
-    for (auto& kv : m_chunks) {
-        kv.second.meshDirty = true;
+    for (auto& kv : CurrentDim().chunks) {
+        kv.second->MarkAllSectionsDirty();
     }
+}
+
+void VoxelWorld::SetAtlasPbr(const std::string& normalTextureKey, float roughness, float normalScale) {
+    m_atlasNormalKey = normalTextureKey;
+    m_atlasRoughness = std::clamp(roughness, 0.05f, 1.0f);
+    m_atlasNormalScale = std::max(0.0f, normalScale);
+    for (auto& kv : CurrentDim().chunks) {
+        kv.second->meshDirty = true;
+    }
+}
+
+void VoxelWorld::SetRealisticWater(bool enabled) {
+    if (m_realisticWater == enabled) return;
+    m_realisticWater = enabled;
+    for (auto& kv : CurrentDim().chunks) {
+        kv.second->meshDirty = true;
+    }
+}
+
+void VoxelWorld::SetFoliageTints(const Vec3& grassTint, const Vec3& leavesTint) {
+    m_grassTint = grassTint;
+    m_leavesTint = leavesTint;
 }
 
 void VoxelWorld::BuildDefaultAtlas(AssetManager& assets, SceneRenderer* renderer) {
     constexpr int kTileSize = 16;
     constexpr int kCols = 4;
     constexpr int kRows = 4;
+    if (m_defaultAtlasBuilt && m_atlasTextureKey == "voxel://default_atlas" && assets.GetTexture(m_atlasTextureKey) != nullptr) {
+        return;
+    }
+
     ImageDataRGBA8 img;
     img.width = kTileSize * kCols;
     img.height = kTileSize * kRows;
@@ -174,68 +438,53 @@ void VoxelWorld::BuildDefaultAtlas(AssetManager& assets, SceneRenderer* renderer
         }
     };
 
-    // 0: 草方块顶面（绿色像素纹理）
     paintTile(0, [](int, int, float j) { return Vec4(92 + j, 158 + j, 62 + j * 0.6f, 255); });
-    // 1: 草方块侧面（顶部草边 + 下方泥土）
     paintTile(1, [](int, int y, float j) {
         if (y < 4) return Vec4(92 + j, 158 + j, 62 + j * 0.6f, 255);
         return Vec4(122 + j, 85 + j * 0.7f, 56 + j * 0.5f, 255);
     });
-    // 2: 泥土
     paintTile(2, [](int, int, float j) { return Vec4(122 + j, 85 + j * 0.7f, 56 + j * 0.5f, 255); });
-    // 3: 石头
     paintTile(3, [](int, int, float j) { return Vec4(132 + j, 134 + j, 136 + j, 255); });
-    // 4: 圆石（带砌缝线）
     paintTile(4, [](int x, int y, float j) {
         const bool seam = (y % 8 == 0) || ((x + (y / 8) * 4) % 8 == 0);
         const float mul = seam ? 0.68f : 1.0f;
         return Vec4((125 + j) * mul, (125 + j) * mul, (128 + j) * mul, 255);
     });
-    // 5: 木头顶/底年轮
     paintTile(5, [](int x, int y, float j) {
         const int r = std::max(std::abs(x - 7), std::abs(y - 7));
         return (r % 2 == 0) ? Vec4(180 + j * 0.5f, 144 + j * 0.5f, 92 + j * 0.4f, 255)
                             : Vec4(142 + j * 0.5f, 108 + j * 0.5f, 68 + j * 0.4f, 255);
     });
-    // 6: 木头树皮纹
     paintTile(6, [](int x, int, float j) {
         const float stripe = (x % 3 == 0) ? -14.0f : 6.0f;
         return Vec4(104 + j + stripe, 78 + j + stripe * 0.8f, 48 + j * 0.5f, 255);
     });
-    // 7: 树叶
     paintTile(7, [](int x, int y, float j) {
         const bool gap = ((x + y * 3) % 7 == 0);
         return gap ? Vec4(44, 88, 34, 255) : Vec4(68 + j, 132 + j, 52 + j * 0.6f, 255);
     });
-    // 8: 沙子
     paintTile(8, [](int, int, float j) { return Vec4(219 + j * 0.7f, 206 + j * 0.7f, 152 + j * 0.6f, 255); });
-    // 9: 水面
     paintTile(9, [](int x, int y, float j) {
         const float wave = ((x + y) % 5 == 0) ? 18.0f : 0.0f;
         return Vec4(58 + j * 0.4f + wave, 128 + j * 0.4f + wave, 224 + j * 0.4f, 192);
     });
-    // 10: 玻璃
     paintTile(10, [](int x, int y, float) {
         const bool edge = (x == 0 || y == 0 || x == 15 || y == 15 || (x + y == 10));
         return edge ? Vec4(220, 240, 248, 240) : Vec4(180, 220, 235, 110);
     });
-    // 11: 煤矿石
     paintTile(11, [](int x, int y, float j) {
         const bool ore = (x >= 4 && x <= 11 && y >= 4 && y <= 11 && ((x * 3 + y) % 4 == 0));
         return ore ? Vec4(36, 36, 40, 255) : Vec4(130 + j, 132 + j, 135 + j, 255);
     });
-    // 12: 铁矿石
     paintTile(12, [](int x, int y, float j) {
         const bool ore = (x >= 3 && x <= 12 && y >= 3 && y <= 12 && ((x * 5 + y * 2) % 5 == 0));
         return ore ? Vec4(208, 174, 144, 255) : Vec4(130 + j, 132 + j, 135 + j, 255);
     });
-    // 13: 荧光石/火把亮块
     paintTile(13, [](int x, int y, float j) {
         const int d = std::abs(x - 7) + std::abs(y - 7);
         const float glow = (d < 6) ? 250.0f : 210.0f;
         return Vec4(glow, std::min(255.0f, glow - 22.0f + j * 0.4f), 118 + j, 255);
     });
-    // 14..15: 备用砖/网格块
     paintTile(14, [](int, int, float j) { return Vec4(178 + j, 92 + j, 74 + j, 255); });
     paintTile(15, [](int x, int y, float) {
         return ((x == 0 || y == 0)) ? Vec4(80, 80, 80, 255) : Vec4(220, 220, 220, 255);
@@ -248,6 +497,7 @@ void VoxelWorld::BuildDefaultAtlas(AssetManager& assets, SceneRenderer* renderer
     if (renderer) {
         renderer->InvalidateTexture(m_atlasTextureKey);
     }
+    m_defaultAtlasBuilt = true;
 }
 
 IVec2 VoxelWorld::WorldToChunk(int wx, int wz) noexcept {
@@ -260,39 +510,138 @@ std::uint64_t VoxelWorld::PackChunkKey(int cx, int cz) noexcept {
     return (ux << 32) | uz;
 }
 
-void VoxelWorld::Clear(World* ecsWorld) {
-    if (ecsWorld) {
-        for (auto& kv : m_chunks) {
-            if (!kv.second.opaqueEntity.IsNull() && ecsWorld->IsAlive(kv.second.opaqueEntity)) {
-                ecsWorld->DestroyEntity(kv.second.opaqueEntity);
-            }
-            if (!kv.second.liquidEntity.IsNull() && ecsWorld->IsAlive(kv.second.liquidEntity)) {
-                ecsWorld->DestroyEntity(kv.second.liquidEntity);
+namespace {
+struct ThreadChunkSlot {
+    std::uint64_t epoch = 0;
+    int cx = 0;
+    int cz = 0;
+    VoxelChunk* ptr = nullptr;
+};
+inline std::array<ThreadChunkSlot, 64>& GetThreadChunkCache() noexcept {
+    thread_local std::array<ThreadChunkSlot, 64> cache{};
+    return cache;
+}
+inline std::size_t ThreadSlotIdx(int cx, int cz) noexcept {
+    return (static_cast<std::size_t>(cx) & 7u) | ((static_cast<std::size_t>(cz) & 7u) << 3);
+}
+} // namespace
+
+void VoxelWorld::DestroyChunkEntities(VoxelChunk& ch, World* ecsWorld) {
+    if (!ecsWorld) return;
+    if (!ch.opaqueEntity.IsNull() && ecsWorld->IsAlive(ch.opaqueEntity)) ecsWorld->DestroyEntity(ch.opaqueEntity);
+    if (!ch.cutoutEntity.IsNull() && ecsWorld->IsAlive(ch.cutoutEntity)) ecsWorld->DestroyEntity(ch.cutoutEntity);
+    if (!ch.liquidEntity.IsNull() && ecsWorld->IsAlive(ch.liquidEntity)) ecsWorld->DestroyEntity(ch.liquidEntity);
+    if (!ch.emissiveEntity.IsNull() && ecsWorld->IsAlive(ch.emissiveEntity)) ecsWorld->DestroyEntity(ch.emissiveEntity);
+    ch.opaqueEntity = Entity::Null();
+    ch.cutoutEntity = Entity::Null();
+    ch.liquidEntity = Entity::Null();
+    ch.emissiveEntity = Entity::Null();
+}
+
+void VoxelWorld::MarkChunkRingDirty(int cx, int cz) noexcept {
+    for (int dz = -1; dz <= 1; ++dz) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (VoxelChunk* nch = GetChunk(cx + dx, cz + dz)) {
+                nch->MarkAllSectionsDirty();
             }
         }
     }
-    m_chunks.clear();
+}
+
+void VoxelWorld::SetDimension(int dimensionId, World* ecsWorld) {
+    if (m_currentDimension == dimensionId) return;
+    if (ecsWorld && m_activeDim) {
+        for (auto& kv : m_activeDim->chunks) {
+            DestroyChunkEntities(*kv.second, ecsWorld);
+        }
+    }
+    m_currentDimension = dimensionId;
+    m_activeDim = &m_dimensions[m_currentDimension];
+    m_cacheEpoch = NextGlobalCacheEpoch();
+    m_hasSyncedPhysicsCollision = false;
+    for (auto& kv : m_activeDim->chunks) {
+        kv.second->MarkAllSectionsDirty();
+    }
+}
+
+void VoxelWorld::Clear(World* ecsWorld) {
+    auto& dim = CurrentDim();
+    if (ecsWorld) {
+        for (auto& kv : dim.chunks) {
+            DestroyChunkEntities(*kv.second, ecsWorld);
+        }
+    }
+    dim.chunks.clear();
+    dim.scheduledTicks.clear();
+    m_cacheEpoch = NextGlobalCacheEpoch();
+    m_bulkTouchedChunks.clear();
+    m_hasSyncedPhysicsCollision = false;
+}
+
+void VoxelWorld::ClearAllDimensions(World* ecsWorld) {
+    const int saved = m_currentDimension;
+    for (auto& kv : m_dimensions) {
+        m_currentDimension = kv.first;
+        m_activeDim = &kv.second;
+        Clear(ecsWorld);
+    }
+    m_dimensions.clear();
+    m_currentDimension = saved;
+    m_activeDim = &m_dimensions[m_currentDimension];
+    m_cacheEpoch = NextGlobalCacheEpoch();
+    m_currentTick = 0;
+    m_bulkEditDepth = 0;
+    m_hasSyncedPhysicsCollision = false;
 }
 
 VoxelChunk* VoxelWorld::GetChunk(int cx, int cz) {
-    auto it = m_chunks.find(PackChunkKey(cx, cz));
-    return (it != m_chunks.end()) ? &it->second : nullptr;
+    auto& dim = CurrentDim();
+    auto& slot = GetThreadChunkCache()[ThreadSlotIdx(cx, cz)];
+    if (slot.epoch == m_cacheEpoch && slot.cx == cx && slot.cz == cz) {
+        return slot.ptr;
+    }
+    auto it = dim.chunks.find(PackChunkKey(cx, cz));
+    VoxelChunk* res = (it != dim.chunks.end()) ? it->second.get() : nullptr;
+    if (res) {
+        slot = {m_cacheEpoch, cx, cz, res};
+    }
+    return res;
 }
 
 const VoxelChunk* VoxelWorld::GetChunk(int cx, int cz) const {
-    auto it = m_chunks.find(PackChunkKey(cx, cz));
-    return (it != m_chunks.end()) ? &it->second : nullptr;
+    const auto& dim = CurrentDim();
+    auto& slot = GetThreadChunkCache()[ThreadSlotIdx(cx, cz)];
+    if (slot.epoch == m_cacheEpoch && slot.cx == cx && slot.cz == cz) {
+        return slot.ptr;
+    }
+    auto it = dim.chunks.find(PackChunkKey(cx, cz));
+    VoxelChunk* res = (it != dim.chunks.end()) ? it->second.get() : nullptr;
+    if (res) {
+        slot = {m_cacheEpoch, cx, cz, res};
+    }
+    return res;
 }
 
 VoxelChunk& VoxelWorld::GetOrCreateChunk(int cx, int cz) {
+    auto& dim = CurrentDim();
     const std::uint64_t key = PackChunkKey(cx, cz);
-    auto [it, inserted] = m_chunks.try_emplace(key);
-    if (inserted) {
-        it->second.cx = cx;
-        it->second.cz = cz;
-        it->second.meshDirty = true;
+    auto& ptr = dim.chunks[key];
+    if (!ptr) {
+        ptr = std::make_unique<VoxelChunk>();
+        ptr->cx = cx;
+        ptr->cz = cz;
+        ptr->MarkAllSectionsDirty();
+        GetThreadChunkCache()[ThreadSlotIdx(cx, cz)] = {m_cacheEpoch, cx, cz, ptr.get()};
+        for (int dz = -1; dz <= 1; ++dz) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dz == 0) continue;
+                if (VoxelChunk* nbr = GetChunk(cx + dx, cz + dz)) {
+                    nbr->MarkAllSectionsDirty();
+                }
+            }
+        }
     }
-    return it->second;
+    return *ptr;
 }
 
 BlockId VoxelWorld::GetBlock(int wx, int wy, int wz) const {
@@ -301,6 +650,84 @@ BlockId VoxelWorld::GetBlock(int wx, int wy, int wz) const {
     const VoxelChunk* ch = GetChunk(cc.x, cc.y);
     if (!ch) return kBlockAir;
     return ch->GetBlock(kFloorMod(wx, VoxelChunk::kSizeX), wy, kFloorMod(wz, VoxelChunk::kSizeZ));
+}
+
+std::uint16_t VoxelWorld::GetBlockMeta(int wx, int wy, int wz) const {
+    if (wy < 0 || wy >= VoxelChunk::kSizeY) return 0;
+    const IVec2 cc = WorldToChunk(wx, wz);
+    const VoxelChunk* ch = GetChunk(cc.x, cc.y);
+    if (!ch) return 0;
+    return ch->GetMeta(kFloorMod(wx, VoxelChunk::kSizeX), wy, kFloorMod(wz, VoxelChunk::kSizeZ));
+}
+
+bool VoxelWorld::SetBlockMeta(int wx, int wy, int wz, std::uint16_t meta) {
+    if (wy < 0 || wy >= VoxelChunk::kSizeY) return false;
+    const IVec2 cc = WorldToChunk(wx, wz);
+    VoxelChunk* ch = GetChunk(cc.x, cc.y);
+    if (!ch) return false;
+    const int lx = kFloorMod(wx, VoxelChunk::kSizeX);
+    const int lz = kFloorMod(wz, VoxelChunk::kSizeZ);
+    if (ch->GetMeta(lx, wy, lz) == meta) return false;
+    ch->SetMeta(lx, wy, lz, meta);
+    ch->MarkSectionDirty(wy);
+    MarkChunkAndNeighborsDirty(wx, wz, true);
+    return true;
+}
+
+void VoxelWorld::SetBiome(int wx, int wz, std::uint8_t biomeId) {
+    const IVec2 cc = WorldToChunk(wx, wz);
+    VoxelChunk& ch = GetOrCreateChunk(cc.x, cc.y);
+    const int lx = kFloorMod(wx, VoxelChunk::kSizeX);
+    const int lz = kFloorMod(wz, VoxelChunk::kSizeZ);
+    ch.biomes[VoxelChunk::ColumnIndex(lx, lz)] = biomeId;
+    ch.meshDirty = true;
+}
+
+std::uint8_t VoxelWorld::GetBiome(int wx, int wz) const {
+    const IVec2 cc = WorldToChunk(wx, wz);
+    const VoxelChunk* ch = GetChunk(cc.x, cc.y);
+    if (!ch) return 0;
+    return ch->biomes[VoxelChunk::ColumnIndex(kFloorMod(wx, VoxelChunk::kSizeX), kFloorMod(wz, VoxelChunk::kSizeZ))];
+}
+
+void VoxelWorld::SetBlockEntityData(int wx, int wy, int wz, const std::string& json) {
+    if (wy < 0 || wy >= VoxelChunk::kSizeY) return;
+    const IVec2 cc = WorldToChunk(wx, wz);
+    VoxelChunk& ch = GetOrCreateChunk(cc.x, cc.y);
+    const std::uint32_t idx = static_cast<std::uint32_t>(
+        VoxelChunk::Index(kFloorMod(wx, VoxelChunk::kSizeX), wy, kFloorMod(wz, VoxelChunk::kSizeZ))
+    );
+    if (json.empty()) {
+        if (ch.blockEntities) ch.blockEntities->erase(idx);
+    } else {
+        if (!ch.blockEntities) {
+            ch.blockEntities = std::make_unique<std::unordered_map<std::uint32_t, std::string>>();
+        }
+        (*ch.blockEntities)[idx] = json;
+    }
+}
+
+std::string VoxelWorld::GetBlockEntityData(int wx, int wy, int wz) const {
+    if (wy < 0 || wy >= VoxelChunk::kSizeY) return {};
+    const IVec2 cc = WorldToChunk(wx, wz);
+    const VoxelChunk* ch = GetChunk(cc.x, cc.y);
+    if (!ch || !ch->blockEntities) return {};
+    const std::uint32_t idx = static_cast<std::uint32_t>(
+        VoxelChunk::Index(kFloorMod(wx, VoxelChunk::kSizeX), wy, kFloorMod(wz, VoxelChunk::kSizeZ))
+    );
+    return ch->FindBlockEntityData(idx);
+}
+
+void VoxelWorld::RemoveBlockEntityData(int wx, int wy, int wz) {
+    if (wy < 0 || wy >= VoxelChunk::kSizeY) return;
+    const IVec2 cc = WorldToChunk(wx, wz);
+    if (VoxelChunk* ch = GetChunk(cc.x, cc.y)) {
+        if (!ch->blockEntities) return;
+        const std::uint32_t idx = static_cast<std::uint32_t>(
+            VoxelChunk::Index(kFloorMod(wx, VoxelChunk::kSizeX), wy, kFloorMod(wz, VoxelChunk::kSizeZ))
+        );
+        ch->blockEntities->erase(idx);
+    }
 }
 
 std::uint8_t VoxelWorld::GetSunLight(int wx, int wy, int wz) const {
@@ -320,12 +747,17 @@ std::uint8_t VoxelWorld::GetBlockLight(int wx, int wy, int wz) const {
     return ch->GetBlockLight(kFloorMod(wx, VoxelChunk::kSizeX), wy, kFloorMod(wz, VoxelChunk::kSizeZ));
 }
 
+void VoxelWorld::SetSkyLightMultiplier(float mult01) {
+    m_skyLightMultiplier = std::clamp(mult01, 0.05f, 1.0f);
+}
+
 void VoxelWorld::SetSunLightRaw(int wx, int wy, int wz, std::uint8_t v) noexcept {
     if (wy < 0 || wy >= VoxelChunk::kSizeY) return;
     const IVec2 cc = WorldToChunk(wx, wz);
     if (VoxelChunk* ch = GetChunk(cc.x, cc.y)) {
         ch->SetSunLight(kFloorMod(wx, VoxelChunk::kSizeX), wy, kFloorMod(wz, VoxelChunk::kSizeZ), v);
-        ch->meshDirty = true;
+        ch->MarkSectionDirty(wy);
+        MarkChunkAndNeighborsDirty(wx, wz, false);
     }
 }
 
@@ -334,7 +766,8 @@ void VoxelWorld::SetBlockLightRaw(int wx, int wy, int wz, std::uint8_t v) noexce
     const IVec2 cc = WorldToChunk(wx, wz);
     if (VoxelChunk* ch = GetChunk(cc.x, cc.y)) {
         ch->SetBlockLight(kFloorMod(wx, VoxelChunk::kSizeX), wy, kFloorMod(wz, VoxelChunk::kSizeZ), v);
-        ch->meshDirty = true;
+        ch->MarkSectionDirty(wy);
+        MarkChunkAndNeighborsDirty(wx, wz, false);
     }
 }
 
@@ -348,63 +781,225 @@ bool VoxelWorld::IsOpaqueAt(int wx, int wy, int wz) const noexcept {
     return def && def->opaque;
 }
 
-void VoxelWorld::MarkChunkAndNeighborsDirty(int wx, int wz) noexcept {
+std::uint8_t VoxelWorld::GetLightOpacityAt(int wx, int wy, int wz) const noexcept {
+    const BlockDef* def = GetBlockDef(GetBlock(wx, wy, wz));
+    if (!def) return 0;
+    if (def->opaque) return 15;
+    return def->lightOpacity;
+}
+
+void VoxelWorld::MarkChunkAndNeighborsDirty(int wx, int wz, bool markCollision) noexcept {
     const IVec2 cc = WorldToChunk(wx, wz);
     const int lx = kFloorMod(wx, VoxelChunk::kSizeX);
     const int lz = kFloorMod(wz, VoxelChunk::kSizeZ);
-    if (VoxelChunk* ch = GetChunk(cc.x, cc.y)) ch->meshDirty = true;
+    auto mark = [&](int cx, int cz) {
+        if (VoxelChunk* ch = GetChunk(cx, cz)) {
+            ch->meshDirty = true;
+            if (markCollision) ch->collisionDirty = true;
+        }
+    };
+    mark(cc.x, cc.y);
     if (lx == 0) {
-        if (VoxelChunk* ch = GetChunk(cc.x - 1, cc.y)) ch->meshDirty = true;
+        if (VoxelChunk* n = GetChunk(cc.x - 1, cc.y)) { n->MarkAllSectionsDirty(); if (markCollision) n->collisionDirty = true; }
     } else if (lx == VoxelChunk::kSizeX - 1) {
-        if (VoxelChunk* ch = GetChunk(cc.x + 1, cc.y)) ch->meshDirty = true;
+        if (VoxelChunk* n = GetChunk(cc.x + 1, cc.y)) { n->MarkAllSectionsDirty(); if (markCollision) n->collisionDirty = true; }
     }
     if (lz == 0) {
-        if (VoxelChunk* ch = GetChunk(cc.x, cc.y - 1)) ch->meshDirty = true;
+        if (VoxelChunk* n = GetChunk(cc.x, cc.y - 1)) { n->MarkAllSectionsDirty(); if (markCollision) n->collisionDirty = true; }
     } else if (lz == VoxelChunk::kSizeZ - 1) {
-        if (VoxelChunk* ch = GetChunk(cc.x, cc.y + 1)) ch->meshDirty = true;
+        if (VoxelChunk* n = GetChunk(cc.x, cc.y + 1)) { n->MarkAllSectionsDirty(); if (markCollision) n->collisionDirty = true; }
     }
 }
 
+void VoxelWorld::UpdateRedstoneIndex(VoxelChunk& ch, std::uint32_t localIdx, BlockId oldId, BlockId newId) {
+    const bool wasRs = IsRedstoneTrackedBlock(GetBlockDef(oldId));
+    const bool isRs = IsRedstoneTrackedBlock(GetBlockDef(newId));
+    if (wasRs == isRs) return;
+    if (isRs) {
+        if (std::find(ch.redstoneCells.begin(), ch.redstoneCells.end(), localIdx) == ch.redstoneCells.end()) {
+            ch.redstoneCells.push_back(localIdx);
+        }
+    } else {
+        auto it = std::find(ch.redstoneCells.begin(), ch.redstoneCells.end(), localIdx);
+        if (it != ch.redstoneCells.end()) {
+            *it = ch.redstoneCells.back();
+            ch.redstoneCells.pop_back();
+        }
+    }
+}
+
+void VoxelWorld::BeginBulkEdit() {
+    ++m_bulkEditDepth;
+}
+
+void VoxelWorld::EndBulkEdit(bool relightAll) {
+    if (m_bulkEditDepth <= 0) return;
+    --m_bulkEditDepth;
+    if (m_bulkEditDepth > 0 || m_bulkTouchedChunks.empty()) return;
+
+    std::sort(m_bulkTouchedChunks.begin(), m_bulkTouchedChunks.end());
+    m_bulkTouchedChunks.erase(
+        std::unique(m_bulkTouchedChunks.begin(), m_bulkTouchedChunks.end()),
+        m_bulkTouchedChunks.end()
+    );
+
+    std::vector<IVec2> coords;
+    coords.reserve(m_bulkTouchedChunks.size());
+    for (std::uint64_t key : m_bulkTouchedChunks) {
+        int cx = 0, cz = 0;
+        UnpackChunkKey(key, cx, cz);
+        coords.emplace_back(cx, cz);
+    }
+    m_bulkTouchedChunks.clear();
+
+    if (relightAll) {
+        RecomputeLightingForBatch(coords);
+    } else {
+        for (const IVec2& cc : coords) {
+            if (VoxelChunk* ch = GetChunk(cc.x, cc.y)) {
+                ch->MarkAllSectionsDirty();
+                MarkChunkRingDirty(cc.x, cc.y);
+            }
+        }
+    }
+}
+
+bool VoxelWorld::FillColumn(int wx, int wz, int yMin, int yMax, BlockId id) {
+    if (yMin > yMax) std::swap(yMin, yMax);
+    yMin = std::max(0, yMin);
+    yMax = std::min(VoxelChunk::kSizeY - 1, yMax);
+    if (yMin > yMax) return false;
+
+    const bool autoBulk = (m_bulkEditDepth == 0);
+    if (autoBulk) BeginBulkEdit();
+
+    bool anyChanged = false;
+    const IVec2 cc = WorldToChunk(wx, wz);
+    VoxelChunk& ch = GetOrCreateChunk(cc.x, cc.y);
+    const int lx = kFloorMod(wx, VoxelChunk::kSizeX);
+    const int lz = kFloorMod(wz, VoxelChunk::kSizeZ);
+
+    for (int y = yMin; y <= yMax; ++y) {
+        const BlockId oldId = ch.GetBlock(lx, y, lz);
+        const std::uint16_t oldMeta = ch.GetMeta(lx, y, lz);
+        if (oldId == id && oldMeta == 0) continue;
+
+        ch.SetBlock(lx, y, lz, id);
+        ch.SetMeta(lx, y, lz, 0);
+        ch.MarkSectionDirty(y);
+        if (oldId != id) {
+            const std::uint32_t localIdx = static_cast<std::uint32_t>(VoxelChunk::Index(lx, y, lz));
+            if (ch.blockEntities) ch.blockEntities->erase(localIdx);
+            UpdateRedstoneIndex(ch, localIdx, oldId, id);
+        }
+        anyChanged = true;
+    }
+
+    if (anyChanged) {
+        ch.collisionDirty = true;
+        if (lx == 0) { if (VoxelChunk* n = GetChunk(cc.x - 1, cc.y)) { n->MarkAllSectionsDirty(); n->collisionDirty = true; } }
+        else if (lx == 15) { if (VoxelChunk* n = GetChunk(cc.x + 1, cc.y)) { n->MarkAllSectionsDirty(); n->collisionDirty = true; } }
+        if (lz == 0) { if (VoxelChunk* n = GetChunk(cc.x, cc.y - 1)) { n->MarkAllSectionsDirty(); n->collisionDirty = true; } }
+        else if (lz == 15) { if (VoxelChunk* n = GetChunk(cc.x, cc.y + 1)) { n->MarkAllSectionsDirty(); n->collisionDirty = true; } }
+        m_bulkTouchedChunks.push_back(PackChunkKey(cc.x, cc.y));
+    }
+
+    if (autoBulk) EndBulkEdit(true);
+    return anyChanged;
+}
+
+int VoxelWorld::GetTopSolidY(int wx, int wz) const {
+    const IVec2 cc = WorldToChunk(wx, wz);
+    const VoxelChunk* ch = GetChunk(cc.x, cc.y);
+    if (!ch) return -1;
+    const int lx = kFloorMod(wx, VoxelChunk::kSizeX);
+    const int lz = kFloorMod(wz, VoxelChunk::kSizeZ);
+    for (int sec = VoxelChunk::kSectionCount - 1; sec >= 0; --sec) {
+        const auto& s = ch->sections[static_cast<std::size_t>(sec)];
+        if (!s || s->nonAirCount == 0) continue;
+        for (int sly = 15; sly >= 0; --sly) {
+            const BlockId id = s->blocks[VoxelSection::LocalIndex(lx, sly, lz)];
+            if (id == kBlockAir) continue;
+            const BlockDef* def = GetBlockDef(id);
+            if (def && def->solid) {
+                return sec * VoxelChunk::kSectionHeight + sly;
+            }
+        }
+    }
+    return -1;
+}
+
 bool VoxelWorld::SetBlock(int wx, int wy, int wz, BlockId id) {
+    return SetBlockState(wx, wy, wz, id, 0);
+}
+
+bool VoxelWorld::SetBlockState(int wx, int wy, int wz, BlockId id, std::uint16_t meta) {
     if (wy < 0 || wy >= VoxelChunk::kSizeY) return false;
     const IVec2 cc = WorldToChunk(wx, wz);
     VoxelChunk& ch = GetOrCreateChunk(cc.x, cc.y);
     const int lx = kFloorMod(wx, VoxelChunk::kSizeX);
     const int lz = kFloorMod(wz, VoxelChunk::kSizeZ);
     const BlockId oldId = ch.GetBlock(lx, wy, lz);
-    if (oldId == id) return false;
+    const std::uint16_t oldMeta = ch.GetMeta(lx, wy, lz);
+    if (oldId == id && oldMeta == meta) return false;
 
     ch.SetBlock(lx, wy, lz, id);
-    MarkChunkAndNeighborsDirty(wx, wz);
-    PropagateLightUpdate(wx, wy, wz, oldId, id);
+    ch.SetMeta(lx, wy, lz, meta);
+    ch.MarkSectionDirty(wy);
+    if (oldId != id) {
+        const std::uint32_t idx = static_cast<std::uint32_t>(VoxelChunk::Index(lx, wy, lz));
+        if (ch.blockEntities) ch.blockEntities->erase(idx);
+        UpdateRedstoneIndex(ch, idx, oldId, id);
+    }
+    MarkChunkAndNeighborsDirty(wx, wz, true);
+    if (m_bulkEditDepth > 0) {
+        m_bulkTouchedChunks.push_back(PackChunkKey(cc.x, cc.y));
+    } else if (oldId != id) {
+        PropagateLightUpdate(wx, wy, wz, oldId, id);
+    }
     return true;
 }
 
 void VoxelWorld::PropagateLightUpdate(int wx, int wy, int wz, BlockId oldId, BlockId newId) {
     const BlockDef* oldDef = GetBlockDef(oldId);
     const BlockDef* newDef = GetBlockDef(newId);
-    const std::uint8_t oldEmit = oldDef ? oldDef->lightEmission : 0;
-    const std::uint8_t newEmit = newDef ? newDef->lightEmission : 0;
+    const bool oldOpaque = oldDef && oldDef->opaque;
     const bool newOpaque = newDef && newDef->opaque;
+    const std::uint8_t oldOpacity = oldDef ? (oldOpaque ? 15u : oldDef->lightOpacity) : 0u;
+    const std::uint8_t newOpacity = newDef ? (newOpaque ? 15u : newDef->lightOpacity) : 0u;
+    const std::uint8_t oldEmit = oldDef ? oldDef->lightEmission : 0u;
+    const std::uint8_t newEmit = newDef ? newDef->lightEmission : 0u;
 
-    // 1. 方块自发光（火把/荧光石）双阶段 BFS 移除与重播
-    std::queue<LightRemoveNode> blockRmQ;
-    std::queue<LightNode> blockAddQ;
+    // 光学属性完全相同（如泥土<->石头、非发光普通块互换）无需触发任何光照 BFS
+    if (oldOpaque == newOpaque && oldOpacity == newOpacity && oldEmit == newEmit) {
+        return;
+    }
+
+    auto& ls = GetLightScratch();
+    auto& blkRmQ = ls.blkRmQ;
+    auto& blkAddQ = ls.blkAddQ;
+    auto& sunRmQ = ls.sunRmQ;
+    auto& sunAddQ = ls.sunAddQ;
+    blkRmQ.clear();
+    blkAddQ.clear();
+    sunRmQ.clear();
+    sunAddQ.clear();
+
+    // 1. 方块自发光（火把/荧光石/岩浆）双阶段扁平 BFS 移除与重播
     const std::uint8_t curBlockLight = GetBlockLight(wx, wy, wz);
-    if (newOpaque || oldEmit > newEmit) {
+    if (newOpaque || newOpacity > oldOpacity || oldEmit > newEmit) {
         if (curBlockLight > 0) {
-            blockRmQ.push({wx, wy, wz, curBlockLight});
+            blkRmQ.push_back({wx, wy, wz, curBlockLight});
             SetBlockLightRaw(wx, wy, wz, 0);
         }
     }
     if (newEmit > 0) {
         SetBlockLightRaw(wx, wy, wz, newEmit);
-        blockAddQ.push({wx, wy, wz});
+        blkAddQ.push_back({wx, wy, wz});
     }
 
-    while (!blockRmQ.empty()) {
-        const auto cur = blockRmQ.front();
-        blockRmQ.pop();
+    for (std::size_t head = 0; head < blkRmQ.size(); ++head) {
+        const auto cur = blkRmQ[head];
         for (const auto& d : kDirs) {
             const int nx = cur.x + d[0];
             const int ny = cur.y + d[1];
@@ -416,16 +1011,15 @@ void VoxelWorld::PropagateLightUpdate(int wx, int wy, int wz, BlockId oldId, Blo
             const std::uint8_t nEmit = nd ? nd->lightEmission : 0;
             if (nVal < cur.val && nEmit < nVal) {
                 SetBlockLightRaw(nx, ny, nz, 0);
-                blockRmQ.push({nx, ny, nz, nVal});
+                blkRmQ.push_back({nx, ny, nz, nVal});
             } else if (nVal >= cur.val || nEmit > 0) {
-                blockAddQ.push({nx, ny, nz});
+                blkAddQ.push_back({nx, ny, nz});
             }
         }
     }
 
-    while (!blockAddQ.empty()) {
-        const auto cur = blockAddQ.front();
-        blockAddQ.pop();
+    for (std::size_t head = 0; head < blkAddQ.size(); ++head) {
+        const auto cur = blkAddQ[head];
         const std::uint8_t curVal = GetBlockLight(cur.x, cur.y, cur.z);
         if (curVal <= 1) continue;
         for (const auto& d : kDirs) {
@@ -433,40 +1027,52 @@ void VoxelWorld::PropagateLightUpdate(int wx, int wy, int wz, BlockId oldId, Blo
             const int ny = cur.y + d[1];
             const int nz = cur.z + d[2];
             if (ny < 0 || ny >= VoxelChunk::kSizeY) continue;
-            if (IsOpaqueAt(nx, ny, nz)) continue;
-            if (GetBlockLight(nx, ny, nz) + 1 < curVal) {
-                SetBlockLightRaw(nx, ny, nz, static_cast<std::uint8_t>(curVal - 1));
-                blockAddQ.push({nx, ny, nz});
+            const std::uint8_t op = GetLightOpacityAt(nx, ny, nz);
+            if (op >= 15) continue;
+            const std::uint8_t stepLoss = std::max<std::uint8_t>(1u, op);
+            if (curVal <= stepLoss) continue;
+            const std::uint8_t nv = static_cast<std::uint8_t>(curVal - stepLoss);
+            if (GetBlockLight(nx, ny, nz) < nv) {
+                SetBlockLightRaw(nx, ny, nz, nv);
+                blkAddQ.push_back({nx, ny, nz});
             }
         }
     }
 
-    // 2. 日光通道列传播 + BFS 移除与扩散
-    std::queue<LightRemoveNode> sunRmQ;
-    std::queue<LightNode> sunAddQ;
+    // 2. 日光通道列传播 + BFS 移除与扩散（支持真实 lightOpacity）
     const std::uint8_t oldSun = GetSunLight(wx, wy, wz);
     const std::uint8_t aboveSun = (wy + 1 < VoxelChunk::kSizeY) ? GetSunLight(wx, wy + 1, wz) : 15;
 
-    if (newOpaque) {
+    if (newOpaque || newOpacity > oldOpacity) {
         if (oldSun > 0) {
-            sunRmQ.push({wx, wy, wz, oldSun});
+            sunRmQ.push_back({wx, wy, wz, oldSun});
             SetSunLightRaw(wx, wy, wz, 0);
             if (oldSun == 15) {
                 for (int yy = wy - 1; yy >= 0; --yy) {
                     if (IsOpaqueAt(wx, yy, wz)) break;
                     const std::uint8_t colSun = GetSunLight(wx, yy, wz);
                     if (colSun == 0) break;
-                    sunRmQ.push({wx, yy, wz, colSun});
+                    sunRmQ.push_back({wx, yy, wz, colSun});
                     SetSunLightRaw(wx, yy, wz, 0);
                 }
             }
         }
     } else {
-        if (aboveSun == 15) {
+        if (aboveSun == 15 && newOpacity == 0) {
             for (int yy = wy; yy >= 0; --yy) {
-                if (IsOpaqueAt(wx, yy, wz)) break;
-                SetSunLightRaw(wx, yy, wz, 15);
-                sunAddQ.push({wx, yy, wz});
+                const std::uint8_t op = GetLightOpacityAt(wx, yy, wz);
+                if (op >= 15) break;
+                if (op == 0) {
+                    SetSunLightRaw(wx, yy, wz, 15);
+                    sunAddQ.push_back({wx, yy, wz});
+                } else {
+                    const std::uint8_t nv = static_cast<std::uint8_t>(15 - op);
+                    if (GetSunLight(wx, yy, wz) < nv) {
+                        SetSunLightRaw(wx, yy, wz, nv);
+                        sunAddQ.push_back({wx, yy, wz});
+                    }
+                    break;
+                }
             }
         } else {
             for (const auto& d : kDirs) {
@@ -475,15 +1081,14 @@ void VoxelWorld::PropagateLightUpdate(int wx, int wy, int wz, BlockId oldId, Blo
                 const int nz = wz + d[2];
                 if (ny < 0 || ny >= VoxelChunk::kSizeY) continue;
                 if (GetSunLight(nx, ny, nz) > 1) {
-                    sunAddQ.push({nx, ny, nz});
+                    sunAddQ.push_back({nx, ny, nz});
                 }
             }
         }
     }
 
-    while (!sunRmQ.empty()) {
-        const auto cur = sunRmQ.front();
-        sunRmQ.pop();
+    for (std::size_t head = 0; head < sunRmQ.size(); ++head) {
+        const auto cur = sunRmQ[head];
         for (const auto& d : kDirs) {
             const int nx = cur.x + d[0];
             const int ny = cur.y + d[1];
@@ -493,16 +1098,15 @@ void VoxelWorld::PropagateLightUpdate(int wx, int wy, int wz, BlockId oldId, Blo
             if (nVal == 0) continue;
             if (nVal < cur.val || (d[1] == -1 && cur.val == 15 && nVal == 15)) {
                 SetSunLightRaw(nx, ny, nz, 0);
-                sunRmQ.push({nx, ny, nz, nVal});
+                sunRmQ.push_back({nx, ny, nz, nVal});
             } else {
-                sunAddQ.push({nx, ny, nz});
+                sunAddQ.push_back({nx, ny, nz});
             }
         }
     }
 
-    while (!sunAddQ.empty()) {
-        const auto cur = sunAddQ.front();
-        sunAddQ.pop();
+    for (std::size_t head = 0; head < sunAddQ.size(); ++head) {
+        const auto cur = sunAddQ[head];
         const std::uint8_t curVal = GetSunLight(cur.x, cur.y, cur.z);
         if (curVal <= 1) continue;
         for (const auto& d : kDirs) {
@@ -510,51 +1114,178 @@ void VoxelWorld::PropagateLightUpdate(int wx, int wy, int wz, BlockId oldId, Blo
             const int ny = cur.y + d[1];
             const int nz = cur.z + d[2];
             if (ny < 0 || ny >= VoxelChunk::kSizeY) continue;
-            if (IsOpaqueAt(nx, ny, nz)) continue;
-            const std::uint8_t nextVal = (d[1] == -1 && curVal == 15) ? 15 : static_cast<std::uint8_t>(curVal - 1);
-            if (GetSunLight(nx, ny, nz) < nextVal) {
+            const std::uint8_t op = GetLightOpacityAt(nx, ny, nz);
+            if (op >= 15) continue;
+            std::uint8_t nextVal = 0;
+            if (d[1] == -1 && curVal == 15) {
+                nextVal = static_cast<std::uint8_t>(15 - op);
+            } else {
+                const std::uint8_t loss = std::max<std::uint8_t>(1u, op);
+                nextVal = (curVal > loss) ? static_cast<std::uint8_t>(curVal - loss) : 0u;
+            }
+            if (nextVal > 0 && GetSunLight(nx, ny, nz) < nextVal) {
                 SetSunLightRaw(nx, ny, nz, nextVal);
-                sunAddQ.push({nx, ny, nz});
+                sunAddQ.push_back({nx, ny, nz});
             }
         }
     }
 }
 
-void VoxelWorld::RecomputeAllLighting() {
-    std::queue<LightNode> sunQ;
-    std::queue<LightNode> blockQ;
+void VoxelWorld::RecomputeLightingForChunk(int cx, int cz) {
+    RecomputeLightingForBatch({IVec2(cx, cz)});
+}
 
-    for (auto& kv : m_chunks) {
-        VoxelChunk& ch = kv.second;
-        ch.light.fill(0);
+void VoxelWorld::RecomputeLightingForBatch(const std::vector<IVec2>& coords) {
+    if (coords.empty()) return;
+
+    std::vector<VoxelChunk*> targets;
+    targets.reserve(coords.size());
+    std::unordered_set<std::uint64_t> targetKeys;
+    targetKeys.reserve(coords.size() * 2);
+
+    for (const IVec2& cc : coords) {
+        const std::uint64_t key = PackChunkKey(cc.x, cc.y);
+        if (targetKeys.insert(key).second) {
+            if (VoxelChunk* ch = GetChunk(cc.x, cc.y)) {
+                targets.push_back(ch);
+            }
+        }
+    }
+    if (targets.empty()) return;
+
+    auto& ls = GetLightScratch();
+    auto& sunQ = ls.sunAddQ;
+    auto& blockQ = ls.blkAddQ;
+    sunQ.clear();
+    blockQ.clear();
+
+    // 1. 清零目标区块光照（高空全空 Section 保持 0xF0 零分配）与垂直天光柱状扫描
+    for (VoxelChunk* chPtr : targets) {
+        VoxelChunk& ch = *chPtr;
+        int maxSec = -1;
+        for (int s = VoxelChunk::kSectionCount - 1; s >= 0; --s) {
+            if (ch.GetSectionBlockCount(s) > 0) {
+                maxSec = s;
+                break;
+            }
+        }
+        for (int s = 0; s < VoxelChunk::kSectionCount; ++s) {
+            const std::uint8_t defLight = (s > maxSec) ? 0xF0u : 0x00u;
+            ch.emptySectionLight[static_cast<std::size_t>(s)] = defLight;
+            if (auto& secPtr = ch.sections[static_cast<std::size_t>(s)]) {
+                secPtr->uniformLight = defLight;
+                if (s > maxSec) {
+                    secPtr->light.reset();
+                } else if (secPtr->light) {
+                    secPtr->light->fill(0);
+                }
+            }
+        }
+
+        const int topY = (maxSec >= 0) ? std::min(VoxelChunk::kSizeY - 1, (maxSec + 1) * VoxelChunk::kSectionHeight - 1) : 0;
         const int baseX = ch.cx * VoxelChunk::kSizeX;
         const int baseZ = ch.cz * VoxelChunk::kSizeZ;
+
         for (int lz = 0; lz < VoxelChunk::kSizeZ; ++lz) {
             for (int lx = 0; lx < VoxelChunk::kSizeX; ++lx) {
-                bool blocked = false;
-                for (int ly = VoxelChunk::kSizeY - 1; ly >= 0; --ly) {
+                std::uint8_t sun = 15;
+                for (int ly = topY; ly >= 0; --ly) {
                     const BlockId id = ch.GetBlock(lx, ly, lz);
+                    if (id == kBlockAir) {
+                        if (sun > 0) ch.SetSunLight(lx, ly, lz, sun);
+                        continue;
+                    }
                     const BlockDef* def = GetBlockDef(id);
                     const bool opaque = def && def->opaque;
                     if (def && def->lightEmission > 0) {
                         ch.SetBlockLight(lx, ly, lz, def->lightEmission);
-                        blockQ.push({baseX + lx, ly, baseZ + lz});
+                        blockQ.push_back({baseX + lx, ly, baseZ + lz});
                     }
-                    if (!blocked && !opaque) {
-                        ch.SetSunLight(lx, ly, lz, 15);
-                        sunQ.push({baseX + lx, ly, baseZ + lz});
+                    if (opaque) {
+                        sun = 0;
                     } else {
-                        blocked = true;
+                        const std::uint8_t op = def ? def->lightOpacity : 0u;
+                        if (op > 0) {
+                            sun = (sun > op) ? static_cast<std::uint8_t>(sun - op) : 0u;
+                        }
+                        if (sun > 0) ch.SetSunLight(lx, ly, lz, sun);
                     }
                 }
             }
         }
-        ch.meshDirty = true;
+        ch.lightInitialized = true;
+        ch.MarkAllSectionsDirty();
     }
 
-    while (!sunQ.empty()) {
-        const auto cur = sunQ.front();
-        sunQ.pop();
+    // 2. 收集暗区边界与跨区块邻接边界种子
+    for (VoxelChunk* chPtr : targets) {
+        VoxelChunk& ch = *chPtr;
+        int selfTopSec = -1;
+        for (int s = VoxelChunk::kSectionCount - 1; s >= 0; --s) {
+            if (ch.GetSectionBlockCount(s) > 0) { selfTopSec = s; break; }
+        }
+        const VoxelChunk* nXm = GetChunk(ch.cx - 1, ch.cz);
+        const VoxelChunk* nXp = GetChunk(ch.cx + 1, ch.cz);
+        const VoxelChunk* nZm = GetChunk(ch.cx, ch.cz - 1);
+        const VoxelChunk* nZp = GetChunk(ch.cx, ch.cz + 1);
+
+        auto topSecOf = [](const VoxelChunk* c) noexcept -> int {
+            if (!c) return -1;
+            for (int s = VoxelChunk::kSectionCount - 1; s >= 0; --s) {
+                if (c->GetSectionBlockCount(s) > 0) return s;
+            }
+            return -1;
+        };
+        const int maxAnySec = std::max({selfTopSec, topSecOf(nXm), topSecOf(nXp), topSecOf(nZm), topSecOf(nZp)});
+        const int topY = (maxAnySec >= 0) ? std::min(VoxelChunk::kSizeY - 1, (maxAnySec + 1) * VoxelChunk::kSectionHeight - 1) : 0;
+        const int baseX = ch.cx * VoxelChunk::kSizeX;
+        const int baseZ = ch.cz * VoxelChunk::kSizeZ;
+
+        for (int lz = 0; lz < VoxelChunk::kSizeZ; ++lz) {
+            for (int lx = 0; lx < VoxelChunk::kSizeX; ++lx) {
+                for (int ly = topY; ly >= 0; --ly) {
+                    const std::uint8_t sl = ch.GetSunLight(lx, ly, lz);
+                    if (sl <= 1) continue;
+                    auto needSeed = [&](int nlx, int nlz) -> bool {
+                        if (nlx >= 0 && nlx < 16 && nlz >= 0 && nlz < 16) {
+                            const BlockDef* nd = GetBlockDef(ch.GetBlock(nlx, ly, nlz));
+                            return !(nd && nd->opaque) && ch.GetSunLight(nlx, ly, nlz) + 1 < sl;
+                        }
+                        if (nlx < 0) return nXm && nXm->GetSunLight(15, ly, nlz) + 1 < sl;
+                        if (nlx >= 16) return nXp && nXp->GetSunLight(0, ly, nlz) + 1 < sl;
+                        if (nlz < 0) return nZm && nZm->GetSunLight(nlx, ly, 15) + 1 < sl;
+                        if (nlz >= 16) return nZp && nZp->GetSunLight(nlx, ly, 0) + 1 < sl;
+                        return false;
+                    };
+                    if (needSeed(lx - 1, lz) || needSeed(lx + 1, lz) || needSeed(lx, lz - 1) || needSeed(lx, lz + 1)) {
+                        sunQ.push_back({baseX + lx, ly, baseZ + lz});
+                    }
+                }
+            }
+        }
+
+        auto seedNbrEdge = [&](const VoxelChunk* nbr, int ncx, int ncz, int edgeX, int edgeZ, bool varyZ) {
+            if (!nbr || targetKeys.find(PackChunkKey(ncx, ncz)) != targetKeys.end()) return;
+            for (int ly = 0; ly <= topY; ++ly) {
+                for (int i = 0; i < 16; ++i) {
+                    const int nlx = varyZ ? edgeX : i;
+                    const int nlz = varyZ ? i : edgeZ;
+                    const int wx = ncx * 16 + nlx;
+                    const int wz = ncz * 16 + nlz;
+                    if (nbr->GetSunLight(nlx, ly, nlz) > 1) sunQ.push_back({wx, ly, wz});
+                    if (nbr->GetBlockLight(nlx, ly, nlz) > 1) blockQ.push_back({wx, ly, wz});
+                }
+            }
+        };
+        seedNbrEdge(nXm, ch.cx - 1, ch.cz, 15, 0, true);
+        seedNbrEdge(nXp, ch.cx + 1, ch.cz, 0, 0, true);
+        seedNbrEdge(nZm, ch.cx, ch.cz - 1, 0, 15, false);
+        seedNbrEdge(nZp, ch.cx, ch.cz + 1, 0, 0, false);
+    }
+
+    // 3. 日光与方块光源扁平队列泛洪
+    for (std::size_t head = 0; head < sunQ.size(); ++head) {
+        const auto cur = sunQ[head];
         const std::uint8_t curVal = GetSunLight(cur.x, cur.y, cur.z);
         if (curVal <= 1) continue;
         for (const auto& d : kDirs) {
@@ -563,19 +1294,29 @@ void VoxelWorld::RecomputeAllLighting() {
             const int nz = cur.z + d[2];
             if (ny < 0 || ny >= VoxelChunk::kSizeY) continue;
             const IVec2 ncc = WorldToChunk(nx, nz);
-            if (!GetChunk(ncc.x, ncc.y)) continue;
-            if (IsOpaqueAt(nx, ny, nz)) continue;
-            const std::uint8_t nv = (d[1] == -1 && curVal == 15) ? 15 : static_cast<std::uint8_t>(curVal - 1);
-            if (GetSunLight(nx, ny, nz) < nv) {
-                SetSunLightRaw(nx, ny, nz, nv);
-                sunQ.push({nx, ny, nz});
+            VoxelChunk* nch = GetChunk(ncc.x, ncc.y);
+            if (!nch) continue;
+            const int nlx = kFloorMod(nx, 16), nlz = kFloorMod(nz, 16);
+            const BlockDef* nd = GetBlockDef(nch->GetBlock(nlx, ny, nlz));
+            const std::uint8_t op = nd ? (nd->opaque ? 15u : nd->lightOpacity) : 0u;
+            if (op >= 15) continue;
+            std::uint8_t nv = 0;
+            if (d[1] == -1 && curVal == 15) {
+                nv = static_cast<std::uint8_t>(15 - op);
+            } else {
+                const std::uint8_t loss = std::max<std::uint8_t>(1u, op);
+                nv = (curVal > loss) ? static_cast<std::uint8_t>(curVal - loss) : 0u;
+            }
+            if (nv > 0 && nch->GetSunLight(nlx, ny, nlz) < nv) {
+                nch->SetSunLight(nlx, ny, nlz, nv);
+                nch->MarkSectionDirty(ny);
+                sunQ.push_back({nx, ny, nz});
             }
         }
     }
 
-    while (!blockQ.empty()) {
-        const auto cur = blockQ.front();
-        blockQ.pop();
+    for (std::size_t head = 0; head < blockQ.size(); ++head) {
+        const auto cur = blockQ[head];
         const std::uint8_t curVal = GetBlockLight(cur.x, cur.y, cur.z);
         if (curVal <= 1) continue;
         for (const auto& d : kDirs) {
@@ -584,59 +1325,139 @@ void VoxelWorld::RecomputeAllLighting() {
             const int nz = cur.z + d[2];
             if (ny < 0 || ny >= VoxelChunk::kSizeY) continue;
             const IVec2 ncc = WorldToChunk(nx, nz);
-            if (!GetChunk(ncc.x, ncc.y)) continue;
-            if (IsOpaqueAt(nx, ny, nz)) continue;
-            if (GetBlockLight(nx, ny, nz) + 1 < curVal) {
-                SetBlockLightRaw(nx, ny, nz, static_cast<std::uint8_t>(curVal - 1));
-                blockQ.push({nx, ny, nz});
+            VoxelChunk* nch = GetChunk(ncc.x, ncc.y);
+            if (!nch) continue;
+            const int nlx = kFloorMod(nx, 16), nlz = kFloorMod(nz, 16);
+            const BlockDef* nd = GetBlockDef(nch->GetBlock(nlx, ny, nlz));
+            const std::uint8_t op = nd ? (nd->opaque ? 15u : nd->lightOpacity) : 0u;
+            if (op >= 15) continue;
+            const std::uint8_t loss = std::max<std::uint8_t>(1u, op);
+            if (curVal <= loss) continue;
+            const std::uint8_t nv = static_cast<std::uint8_t>(curVal - loss);
+            if (nch->GetBlockLight(nlx, ny, nlz) < nv) {
+                nch->SetBlockLight(nlx, ny, nlz, nv);
+                nch->MarkSectionDirty(ny);
+                blockQ.push_back({nx, ny, nz});
             }
         }
     }
 }
 
-void VoxelWorld::GenerateChunkTerrain(int cx, int cz, std::uint32_t seed) {
-    VoxelChunk& ch = GetOrCreateChunk(cx, cz);
-    ch.blocks.fill(kBlockAir);
-    const int baseX = cx * VoxelChunk::kSizeX;
-    const int baseZ = cz * VoxelChunk::kSizeZ;
+void VoxelWorld::RecomputeAllLighting() {
+    std::vector<IVec2> allCoords;
+    allCoords.reserve(CurrentDim().chunks.size());
+    for (const auto& kv : CurrentDim().chunks) {
+        allCoords.emplace_back(kv.second->cx, kv.second->cz);
+    }
+    RecomputeLightingForBatch(allCoords);
+}
+
+void VoxelWorld::GenerateChunkTerrainInto(VoxelChunk& ch, std::uint32_t seed) const {
+    for (auto& s : ch.sections) s.reset();
+    ch.emptySectionLight.fill(0xF0u);
+    ch.redstoneCells.clear();
+    if (ch.blockEntities) ch.blockEntities->clear();
+    ch.collisionDirty = true;
+    ch.lightInitialized = false;
+
+    const int baseX = ch.cx * VoxelChunk::kSizeX;
+    const int baseZ = ch.cz * VoxelChunk::kSizeZ;
     constexpr int kSeaLevel = 34;
 
+    // 1. 预计算 16×16 列高度并确定粗糙 3D 洞穴晶格上界
+    std::array<int, 256> surfaceHeights{};
+    int maxCaveY = 0;
     for (int lz = 0; lz < VoxelChunk::kSizeZ; ++lz) {
         for (int lx = 0; lx < VoxelChunk::kSizeX; ++lx) {
             const int wx = baseX + lx;
             const int wz = baseZ + lz;
             const float cont = Noise::Fbm2D(static_cast<float>(wx) * 0.008f, static_cast<float>(wz) * 0.008f, 4, 2.0f, 0.5f, seed);
             const float detail = Noise::Fbm2D(static_cast<float>(wx) * 0.032f, static_cast<float>(wz) * 0.032f, 3, 2.0f, 0.5f, seed + 17u);
-            const int surfaceH = std::clamp(38 + static_cast<int>(cont * 20.0f + detail * 6.0f), 8, VoxelChunk::kSizeY - 12);
+            const int sh = std::clamp(38 + static_cast<int>(cont * 20.0f + detail * 6.0f), 8, VoxelChunk::kSizeY - 24);
+            surfaceHeights[static_cast<std::size_t>(lz * 16 + lx)] = sh;
+            if (sh - 3 > maxCaveY) maxCaveY = sh - 3;
+        }
+    }
 
-            for (int ly = 0; ly <= std::max(surfaceH, kSeaLevel); ++ly) {
+    // 2. 4×4×4 粗糙晶格评估 Fbm3D 洞穴（边界与相邻区块共享，保证跨区块洞穴连续）
+    const int nyGrid = (maxCaveY > 4) ? ((maxCaveY + 3) / 4 + 1) : 2;
+    std::vector<float> caveGrid(static_cast<std::size_t>(5 * nyGrid * 5), 0.0f);
+    auto gridAt = [&](int gx, int gy, int gz) -> float& {
+        return caveGrid[(static_cast<std::size_t>(gy) * 5u + static_cast<std::size_t>(gz)) * 5u + static_cast<std::size_t>(gx)];
+    };
+    if (maxCaveY > 4) {
+        for (int gy = 0; gy < nyGrid; ++gy) {
+            const float wyf = static_cast<float>(gy * 4) * 0.055f;
+            for (int gz = 0; gz < 5; ++gz) {
+                const float wzf = static_cast<float>(baseZ + gz * 4) * 0.045f;
+                for (int gx = 0; gx < 5; ++gx) {
+                    const float wxf = static_cast<float>(baseX + gx * 4) * 0.045f;
+                    gridAt(gx, gy, gz) = Noise::Fbm3D(wxf, wyf, wzf, 3, 2.0f, 0.5f, seed + 99u);
+                }
+            }
+        }
+    }
+
+    auto sampleCave = [&](int lx, int ly, int lz) -> float {
+        const int gx = lx >> 2;
+        const int gy = ly >> 2;
+        const int gz = lz >> 2;
+        const float tx = static_cast<float>(lx & 3) * 0.25f;
+        const float ty = static_cast<float>(ly & 3) * 0.25f;
+        const float tz = static_cast<float>(lz & 3) * 0.25f;
+
+        const float c000 = gridAt(gx, gy, gz);
+        const float c100 = gridAt(gx + 1, gy, gz);
+        const float c010 = gridAt(gx, gy + 1, gz);
+        const float c110 = gridAt(gx + 1, gy + 1, gz);
+        const float c001 = gridAt(gx, gy, gz + 1);
+        const float c101 = gridAt(gx + 1, gy, gz + 1);
+        const float c011 = gridAt(gx, gy + 1, gz + 1);
+        const float c111 = gridAt(gx + 1, gy + 1, gz + 1);
+
+        const float x00 = c000 + (c100 - c000) * tx;
+        const float x10 = c010 + (c110 - c010) * tx;
+        const float x01 = c001 + (c101 - c001) * tx;
+        const float x11 = c011 + (c111 - c011) * tx;
+        const float y0 = x00 + (x10 - x00) * ty;
+        const float y1 = x01 + (x11 - x01) * ty;
+        return y0 + (y1 - y0) * tz;
+    };
+
+    // 3. Y 轴外层分 Section 填充，保证相邻层访问命中同一 VoxelSection
+    for (int lz = 0; lz < VoxelChunk::kSizeZ; ++lz) {
+        for (int lx = 0; lx < VoxelChunk::kSizeX; ++lx) {
+            const int wx = baseX + lx;
+            const int wz = baseZ + lz;
+            const int surfaceH = surfaceHeights[static_cast<std::size_t>(lz * 16 + lx)];
+            const int topCol = std::max(surfaceH, kSeaLevel);
+
+            for (int ly = 0; ly <= topCol; ++ly) {
                 if (ly > surfaceH) {
                     ch.SetBlock(lx, ly, lz, 8); // Water
                     continue;
                 }
                 if (ly > 4 && ly < surfaceH - 2) {
-                    const float cave = Noise::Fbm3D(static_cast<float>(wx) * 0.045f, static_cast<float>(ly) * 0.055f, static_cast<float>(wz) * 0.045f, 3, 2.0f, 0.5f, seed + 99u);
-                    if (cave > 0.36f) continue;
+                    if (sampleCave(lx, ly, lz) > 0.36f) continue;
                 }
 
                 BlockId id = 3; // Stone
                 if (ly == surfaceH) {
-                    id = (surfaceH <= kSeaLevel + 1) ? 7 : 1; // Sand near water, Grass above
+                    id = (surfaceH <= kSeaLevel + 1) ? 7 : 1;
                 } else if (ly >= surfaceH - 3) {
-                    id = (surfaceH <= kSeaLevel + 1) ? 7 : 2; // Sand / Dirt
+                    id = (surfaceH <= kSeaLevel + 1) ? 7 : 2;
                 } else {
                     const float ore = Noise::Perlin3D(static_cast<float>(wx) * 0.22f, static_cast<float>(ly) * 0.22f, static_cast<float>(wz) * 0.22f, seed + 501u);
-                    if (ore > 0.45f) id = (ly < 24) ? 11 : 10; // Iron / Coal
+                    if (ore > 0.45f) id = (ly < 24) ? 11 : 10;
                 }
                 ch.SetBlock(lx, ly, lz, id);
             }
 
-            // 程序化简易橡树（保持在区块内部 lx/lz ∈ [2, 13] 避免截断）
             if (surfaceH > kSeaLevel + 2 && lx >= 2 && lx <= 13 && lz >= 2 && lz <= 13 && surfaceH + 6 < VoxelChunk::kSizeY) {
                 const float treeProb = Noise::Cellular2D(static_cast<float>(wx) * 0.19f, static_cast<float>(wz) * 0.19f, seed + 777u);
                 if (treeProb < 0.08f) {
                     for (int ty = 1; ty <= 4; ++ty) {
-                        ch.SetBlock(lx, surfaceH + ty, lz, 5); // OakWood
+                        ch.SetBlock(lx, surfaceH + ty, lz, 5);
                     }
                     for (int dy = 3; dy <= 5; ++dy) {
                         const int rad = (dy == 5) ? 1 : 2;
@@ -644,7 +1465,7 @@ void VoxelWorld::GenerateChunkTerrain(int cx, int cz, std::uint32_t seed) {
                             for (int dx = -rad; dx <= rad; ++dx) {
                                 if (dx == 0 && dz == 0 && dy <= 4) continue;
                                 if (std::abs(dx) == 2 && std::abs(dz) == 2 && dy == 4) continue;
-                                ch.SetBlock(lx + dx, surfaceH + dy, lz + dz, 6); // OakLeaves
+                                ch.SetBlock(lx + dx, surfaceH + dy, lz + dz, 6);
                             }
                         }
                     }
@@ -652,7 +1473,12 @@ void VoxelWorld::GenerateChunkTerrain(int cx, int cz, std::uint32_t seed) {
             }
         }
     }
-    ch.meshDirty = true;
+    ch.MarkAllSectionsDirty();
+}
+
+void VoxelWorld::GenerateChunkTerrain(int cx, int cz, std::uint32_t seed) {
+    VoxelChunk& ch = GetOrCreateChunk(cx, cz);
+    GenerateChunkTerrainInto(ch, seed);
 }
 
 void VoxelWorld::UpdateStreaming(
@@ -660,56 +1486,173 @@ void VoxelWorld::UpdateStreaming(
     int loadRadiusChunks,
     int unloadRadiusChunks,
     std::uint32_t seed,
-    World* ecsWorld
+    World* ecsWorld,
+    int maxNewChunks,
+    bool strictCircle
 ) {
     const IVec2 center = WorldToChunk(static_cast<int>(std::floor(viewerPos.x)), static_cast<int>(std::floor(viewerPos.z)));
     unloadRadiusChunks = std::max(loadRadiusChunks + 1, unloadRadiusChunks);
+    auto& dim = CurrentDim();
 
-    for (auto it = m_chunks.begin(); it != m_chunks.end();) {
-        const int dx = std::abs(it->second.cx - center.x);
-        const int dz = std::abs(it->second.cz - center.y);
+    // 1. 卸载超出范围的区块并标脏存活的 8 邻域边界
+    std::vector<IVec2> unloadedCoords;
+    for (auto it = dim.chunks.begin(); it != dim.chunks.end(); ) {
+        const int dx = std::abs(it->second->cx - center.x);
+        const int dz = std::abs(it->second->cz - center.y);
         if (dx > unloadRadiusChunks || dz > unloadRadiusChunks) {
-            if (ecsWorld) {
-                if (!it->second.opaqueEntity.IsNull() && ecsWorld->IsAlive(it->second.opaqueEntity)) {
-                    ecsWorld->DestroyEntity(it->second.opaqueEntity);
-                }
-                if (!it->second.liquidEntity.IsNull() && ecsWorld->IsAlive(it->second.liquidEntity)) {
-                    ecsWorld->DestroyEntity(it->second.liquidEntity);
-                }
-            }
-            it = m_chunks.erase(it);
+            unloadedCoords.emplace_back(it->second->cx, it->second->cz);
+            DestroyChunkEntities(*it->second, ecsWorld);
+            it = dim.chunks.erase(it);
         } else {
             ++it;
         }
     }
+    if (!unloadedCoords.empty()) {
+        m_cacheEpoch = NextGlobalCacheEpoch();
+    }
+    for (const IVec2& uc : unloadedCoords) {
+        MarkChunkRingDirty(uc.x, uc.y);
+    }
 
-    bool loadedAny = false;
+    // 2. 收集缺失区块并按距离中心从近到远排序，支持单帧预算限流
+    struct Candidate {
+        int cx = 0;
+        int cz = 0;
+        int distSq = 0;
+    };
+    const float rLim = strictCircle ? static_cast<float>(loadRadiusChunks) : (static_cast<float>(loadRadiusChunks) + 0.5f);
+    const float rLimSq = rLim * rLim;
+    std::vector<Candidate> candidates;
     for (int dz = -loadRadiusChunks; dz <= loadRadiusChunks; ++dz) {
         for (int dx = -loadRadiusChunks; dx <= loadRadiusChunks; ++dx) {
+            const int dSq = dx * dx + dz * dz;
+            if (static_cast<float>(dSq) > rLimSq) continue;
             const int cx = center.x + dx;
             const int cz = center.y + dz;
             if (!GetChunk(cx, cz)) {
-                GenerateChunkTerrain(cx, cz, seed);
-                loadedAny = true;
+                candidates.push_back({cx, cz, dSq});
             }
         }
     }
-    if (loadedAny) {
-        RecomputeAllLighting();
+    if (candidates.empty()) return;
+
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+        return a.distSq < b.distSq;
+    });
+    if (maxNewChunks > 0 && static_cast<int>(candidates.size()) > maxNewChunks) {
+        candidates.resize(static_cast<std::size_t>(maxNewChunks));
     }
+
+    // 3. 主线程先创建空壳并标脏邻域，再在工作线程并行生成地形，最后批量重光照
+    std::vector<VoxelChunk*> genPtrs;
+    std::vector<IVec2> newlyLoaded;
+    genPtrs.reserve(candidates.size());
+    newlyLoaded.reserve(candidates.size());
+    for (const Candidate& c : candidates) {
+        VoxelChunk& ch = GetOrCreateChunk(c.cx, c.cz);
+        genPtrs.push_back(&ch);
+        newlyLoaded.emplace_back(c.cx, c.cz);
+    }
+
+    if (genPtrs.size() >= 2) {
+        JobSystem::Instance().ParallelFor(genPtrs.size(), 1, [&](std::size_t begin, std::size_t end) {
+            for (std::size_t idx = begin; idx < end; ++idx) {
+                GenerateChunkTerrainInto(*genPtrs[idx], seed);
+            }
+        });
+    } else {
+        GenerateChunkTerrainInto(*genPtrs[0], seed);
+    }
+
+    RecomputeLightingForBatch(newlyLoaded);
 }
 
 void VoxelWorld::RebuildChunkMeshes(int cx, int cz, MeshData& outOpaque, MeshData& outLiquid) const {
+    RebuildChunkMeshes(cx, cz, outOpaque, outLiquid, nullptr, nullptr, nullptr);
+}
+
+void VoxelWorld::RebuildChunkMeshes(
+    int cx,
+    int cz,
+    MeshData& outOpaque,
+    MeshData& outLiquid,
+    MeshData* outCutout,
+    MeshData* outCollision,
+    MeshData* outEmissive
+) const {
     outOpaque = MeshData{};
     outOpaque.name = "VoxelChunkOpaque_" + std::to_string(cx) + "_" + std::to_string(cz);
     outLiquid = MeshData{};
     outLiquid.name = "VoxelChunkLiquid_" + std::to_string(cx) + "_" + std::to_string(cz);
+    if (outCutout) {
+        *outCutout = MeshData{};
+        outCutout->name = "VoxelChunkCutout_" + std::to_string(cx) + "_" + std::to_string(cz);
+    }
+    if (outCollision) {
+        *outCollision = MeshData{};
+        outCollision->name = "VoxelChunkCollision_" + std::to_string(cx) + "_" + std::to_string(cz);
+    }
+    if (outEmissive) {
+        *outEmissive = MeshData{};
+        outEmissive->name = "VoxelChunkEmissive_" + std::to_string(cx) + "_" + std::to_string(cz);
+    }
 
     const VoxelChunk* ch = GetChunk(cx, cz);
     if (!ch) return;
 
-    const int baseX = cx * VoxelChunk::kSizeX;
-    const int baseZ = cz * VoxelChunk::kSizeZ;
+    const bool wantCutout = (outCutout != nullptr);
+    const bool wantEmissive = (outEmissive != nullptr);
+
+    // 3x3 邻接区块指针缓存 + 快速 BlockDef 直表查找
+    const VoxelChunk* nbr[3][3]{};
+    for (int dz = -1; dz <= 1; ++dz) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            nbr[dz + 1][dx + 1] = (dx == 0 && dz == 0) ? ch : GetChunk(cx + dx, cz + dz);
+        }
+    }
+    auto getDefFast = [this](BlockId id) noexcept -> const BlockDef* {
+        if (id < m_fastDefs.size()) return m_fastDefs[id];
+        auto it = m_registry.find(id);
+        return (it != m_registry.end()) ? &it->second : nullptr;
+    };
+    auto resolveCell = [&](int lx, int ly, int lz, const VoxelChunk*& outCh, int& olx, int& olz) noexcept -> bool {
+        if (ly < 0 || ly >= VoxelChunk::kSizeY) return false;
+        int dcx = 1, dcz = 1;
+        olx = lx;
+        olz = lz;
+        if (olx < 0) { dcx = 0; olx += 16; }
+        else if (olx >= 16) { dcx = 2; olx -= 16; }
+        if (olz < 0) { dcz = 0; olz += 16; }
+        else if (olz >= 16) { dcz = 2; olz -= 16; }
+        outCh = nbr[dcz][dcx];
+        return outCh != nullptr;
+    };
+    auto getBlockFast = [&](int lx, int ly, int lz) noexcept -> BlockId {
+        const VoxelChunk* target = nullptr;
+        int olx = 0, olz = 0;
+        if (!resolveCell(lx, ly, lz, target, olx, olz)) return kBlockAir;
+        return target->GetBlock(olx, ly, olz);
+    };
+    auto isOpaqueFast = [&](int lx, int ly, int lz) noexcept -> bool {
+        const BlockDef* d = getDefFast(getBlockFast(lx, ly, lz));
+        return d && d->opaque;
+    };
+    auto getSunFast = [&](int lx, int ly, int lz) noexcept -> std::uint8_t {
+        if (ly < 0) return 0;
+        if (ly >= VoxelChunk::kSizeY) return 15;
+        const VoxelChunk* target = nullptr;
+        int olx = 0, olz = 0;
+        if (!resolveCell(lx, ly, lz, target, olx, olz)) return 15;
+        return target->GetSunLight(olx, ly, olz);
+    };
+    auto getBlkFast = [&](int lx, int ly, int lz) noexcept -> std::uint8_t {
+        if (ly < 0 || ly >= VoxelChunk::kSizeY) return 0;
+        const VoxelChunk* target = nullptr;
+        int olx = 0, olz = 0;
+        if (!resolveCell(lx, ly, lz, target, olx, olz)) return 0;
+        return target->GetBlockLight(olx, ly, olz);
+    };
+
     const float invCols = 1.0f / static_cast<float>(std::max(1, m_atlasCols));
     const float invRows = 1.0f / static_cast<float>(std::max(1, m_atlasRows));
     const float padU = invCols * 0.002f;
@@ -724,7 +1667,7 @@ void VoxelWorld::RebuildChunkMeshes(int cx, int cz, MeshData& outOpaque, MeshDat
         IVec3 iUp;
         float shade;
     };
-    const FaceBasis faces[6] = {
+    static constexpr FaceBasis faces[6] = {
         { { 1, 0, 0}, { 0, 0,-1}, {0, 1, 0}, { 1, 0, 0}, { 0, 0,-1}, {0, 1, 0}, 0.86f }, // +X
         { {-1, 0, 0}, { 0, 0, 1}, {0, 1, 0}, {-1, 0, 0}, { 0, 0, 1}, {0, 1, 0}, 0.86f }, // -X
         { { 0, 1, 0}, { 1, 0, 0}, {0, 0,-1}, { 0, 1, 0}, { 1, 0, 0}, {0, 0,-1}, 1.00f }, // +Y
@@ -733,91 +1676,417 @@ void VoxelWorld::RebuildChunkMeshes(int cx, int cz, MeshData& outOpaque, MeshDat
         { { 0, 0,-1}, {-1, 0, 0}, {0, 1, 0}, { 0, 0,-1}, {-1, 0, 0}, {0, 1, 0}, 0.92f }, // -Z
     };
 
-    auto sampleAoAndLight = [&](int wx, int wy, int wz, const FaceBasis& fb, int sR, int sU, float& outLum) -> Vec4 {
-        const IVec3 airPos(wx + fb.iNormal.x, wy + fb.iNormal.y, wz + fb.iNormal.z);
-        const int occS1 = IsOpaqueAt(airPos.x + fb.iRight.x * sR, airPos.y + fb.iRight.y * sR, airPos.z + fb.iRight.z * sR) ? 1 : 0;
-        const int occS2 = IsOpaqueAt(airPos.x + fb.iUp.x * sU,    airPos.y + fb.iUp.y * sU,    airPos.z + fb.iUp.z * sU) ? 1 : 0;
-        const int occCn = IsOpaqueAt(airPos.x + fb.iRight.x * sR + fb.iUp.x * sU,
-                                     airPos.y + fb.iRight.y * sR + fb.iUp.y * sU,
-                                     airPos.z + fb.iRight.z * sR + fb.iUp.z * sU) ? 1 : 0;
-        const int aoLevel = (occS1 && occS2) ? 0 : (3 - (occS1 + occS2 + occCn));
-        constexpr float kAoTable[4] = {0.42f, 0.62f, 0.80f, 1.00f};
-        const float ao = kAoTable[aoLevel];
+    // 若外部直接置位 meshDirty 而未设置具体 Section 掩码，则全量重算非空切片
+    const std::uint16_t effectiveDirtyMask =
+        (ch->sectionDirtyMask != 0) ? ch->sectionDirtyMask : (ch->meshDirty ? 0xFFFFu : 0u);
 
-        const float sun = static_cast<float>(GetSunLight(airPos.x, airPos.y, airPos.z)) / 15.0f;
-        const float blk = static_cast<float>(GetBlockLight(airPos.x, airPos.y, airPos.z)) / 15.0f;
+    int minActiveY = VoxelChunk::kSizeY;
+    int maxActiveY = -1;
 
-        // 组合日光与温暖火把光（保证完全处于地下暗洞时依然保持可辨识最小环境底光）
-        const float sunTerm = 0.16f + 0.84f * sun;
-        const Vec3 sunRgb(sunTerm, sunTerm, std::min(1.0f, sunTerm * 1.03f));
-        const Vec3 torchRgb = Vec3(1.0f, 0.78f, 0.45f) * (blk * 1.15f);
-        const Vec3 lightRgb = glm::max(sunRgb, torchRgb) * (ao * fb.shade);
-        outLum = ao * std::max(sunTerm, blk);
-        return Vec4(glm::clamp(lightRgb, Vec3(0.05f), Vec3(1.15f)), 1.0f);
-    };
+    for (int sec = 0; sec < VoxelChunk::kSectionCount; ++sec) {
+        const auto& secPtr = ch->sections[static_cast<std::size_t>(sec)];
+        SectionMeshSlice& slice = ch->sectionCache[static_cast<std::size_t>(sec)];
+        const bool emptySec = (!secPtr || secPtr->nonAirCount == 0);
 
-    for (int ly = 0; ly < VoxelChunk::kSizeY; ++ly) {
-        for (int lz = 0; lz < VoxelChunk::kSizeZ; ++lz) {
-            for (int lx = 0; lx < VoxelChunk::kSizeX; ++lx) {
-                const BlockId id = ch->GetBlock(lx, ly, lz);
-                if (id == kBlockAir) continue;
-                const BlockDef* def = GetBlockDef(id);
-                if (!def) continue;
+        if (emptySec) {
+            slice.opaqueVerts.clear(); slice.opaqueIndices.clear();
+            slice.cutoutVerts.clear(); slice.cutoutIndices.clear();
+            slice.liquidVerts.clear(); slice.liquidIndices.clear();
+            slice.emissiveVerts.clear(); slice.emissiveIndices.clear();
+            slice.collisionExtraVerts.clear(); slice.collisionExtraIndices.clear();
+            slice.minY = 255;
+            slice.maxY = 0;
+            slice.hasAnyBlock = false;
+            slice.builtWithCutout = wantCutout;
+            slice.builtWithEmissive = wantEmissive;
+            slice.valid = true;
+            continue;
+        }
 
-                const int wx = baseX + lx;
-                const int wz = baseZ + lz;
-                // 区块内部局部坐标围绕 [0..16] 生成，区块实体定位在 (cx*16, 0, cz*16)
-                const Vec3 blockCenter(static_cast<float>(lx) + 0.5f, static_cast<float>(ly) + 0.5f, static_cast<float>(lz) + 0.5f);
+        const bool needRebuild =
+            !slice.valid ||
+            slice.builtWithCutout != wantCutout ||
+            slice.builtWithEmissive != wantEmissive ||
+            ((effectiveDirtyMask & static_cast<std::uint16_t>(1u << sec)) != 0u);
 
-                for (int fi = 0; fi < 6; ++fi) {
-                    const FaceBasis& fb = faces[fi];
-                    const int nwx = wx + fb.iNormal.x;
-                    const int nwy = ly + fb.iNormal.y;
-                    const int nwz = wz + fb.iNormal.z;
-                    const BlockId nId = GetBlock(nwx, nwy, nwz);
-                    const BlockDef* nDef = GetBlockDef(nId);
+        if (needRebuild) {
+            slice.opaqueVerts.clear(); slice.opaqueIndices.clear();
+            slice.cutoutVerts.clear(); slice.cutoutIndices.clear();
+            slice.liquidVerts.clear(); slice.liquidIndices.clear();
+            slice.emissiveVerts.clear(); slice.emissiveIndices.clear();
+            slice.collisionExtraVerts.clear(); slice.collisionExtraIndices.clear();
+            slice.minY = 255;
+            slice.maxY = 0;
+            slice.hasAnyBlock = false;
 
-                    if (def->liquid) {
-                        if (nId == id || (nDef && nDef->opaque)) continue;
-                    } else {
-                        if (nDef && nDef->opaque) continue;
-                        if (nId == id && !def->opaque) continue;
+            const int y0 = sec * VoxelChunk::kSectionHeight;
+            for (int sly = 0; sly < VoxelChunk::kSectionHeight; ++sly) {
+                const int ly = y0 + sly;
+                for (int lz = 0; lz < VoxelChunk::kSizeZ; ++lz) {
+                    for (int lx = 0; lx < VoxelChunk::kSizeX; ++lx) {
+                        const BlockId id = secPtr->blocks[VoxelSection::LocalIndex(lx, sly, lz)];
+                        if (id == kBlockAir) continue;
+                        const BlockDef* def = getDefFast(id);
+                        if (!def) continue;
+
+                        slice.hasAnyBlock = true;
+                        slice.minY = std::min(slice.minY, static_cast<std::uint8_t>(ly));
+                        slice.maxY = std::max(slice.maxY, static_cast<std::uint8_t>(ly));
+
+                        const std::uint16_t meta = ch->GetMeta(lx, ly, lz);
+                        const Vec3 blockOrigin(static_cast<float>(lx), static_cast<float>(ly), static_cast<float>(lz));
+                        const Vec3 blockCenter = blockOrigin + Vec3(0.5f);
+
+                        const bool isHighEmissive = (wantEmissive && def->lightEmission >= 10);
+                        std::vector<Vertex>* dstV = &slice.opaqueVerts;
+                        std::vector<std::uint32_t>* dstI = &slice.opaqueIndices;
+                        if (isHighEmissive) {
+                            dstV = &slice.emissiveVerts;
+                            dstI = &slice.emissiveIndices;
+                        } else if (wantCutout && def->cutout) {
+                            dstV = &slice.cutoutVerts;
+                            dstI = &slice.cutoutIndices;
+                        } else if (def->liquid) {
+                            dstV = &slice.liquidVerts;
+                            dstI = &slice.liquidIndices;
+                        }
+
+                        auto getTintType = [&](int faceIdx) noexcept -> std::uint32_t {
+                            if (def->lightEmission > 0) return 4u;
+                            if (id == 1) return (faceIdx == 2) ? 1u : 2u;
+                            if (def->tintByBiome) return (def->shape == BlockShape::CrossPlant) ? 1u : 3u;
+                            return 0u;
+                        };
+
+                        if (def->shape != BlockShape::FullCube) {
+                            const std::uint32_t tintType = getTintType(2);
+                            UVec4 cellMeta(getSunFast(lx, ly, lz), getBlkFast(lx, ly, lz), tintType, 0u);
+                            Vec4 baseCol = def->tint;
+                            if (def->isRedstoneWire) {
+                                const std::uint8_t pwr = ch->GetRedstonePower(lx, ly, lz);
+                                const float k = 0.25f + 0.75f * (static_cast<float>(pwr) / 15.0f);
+                                baseCol = Vec4(k, 0.05f, 0.05f, 1.0f);
+                                cellMeta.z = 4u;
+                            }
+
+                            auto emitBox = [&](const Vec3& bMin, const Vec3& bMax) {
+                                AppendBoxSubmesh(*dstV, *dstI, blockOrigin + bMin, blockOrigin + bMax,
+                                                 def->faceTiles, m_atlasCols, m_atlasRows, baseCol, cellMeta);
+                                if (def->solid) {
+                                    AppendBoxSubmesh(slice.collisionExtraVerts, slice.collisionExtraIndices,
+                                                     blockOrigin + bMin, blockOrigin + bMax,
+                                                     def->faceTiles, m_atlasCols, m_atlasRows, Vec4(1.0f));
+                                }
+                            };
+
+                            switch (def->shape) {
+                                case BlockShape::CrossPlant: {
+                                    const std::uint16_t tile = def->faceTiles[0];
+                                    const int col = static_cast<int>(tile) % m_atlasCols;
+                                    const int row = static_cast<int>(tile) / m_atlasCols;
+                                    const Vec2 uvMin(col * invCols + padU, row * invRows + padV);
+                                    const Vec2 uvMax((col + 1) * invCols - padU, (row + 1) * invRows - padV);
+                                    const Vec3 a0 = blockOrigin + Vec3(0.15f, 0.0f, 0.15f);
+                                    const Vec3 a1 = blockOrigin + Vec3(0.85f, 0.0f, 0.85f);
+                                    const Vec3 a2 = blockOrigin + Vec3(0.85f, 0.90f, 0.85f);
+                                    const Vec3 a3 = blockOrigin + Vec3(0.15f, 0.90f, 0.15f);
+                                    const Vec3 b0 = blockOrigin + Vec3(0.15f, 0.0f, 0.85f);
+                                    const Vec3 b1 = blockOrigin + Vec3(0.85f, 0.0f, 0.15f);
+                                    const Vec3 b2 = blockOrigin + Vec3(0.85f, 0.90f, 0.15f);
+                                    const Vec3 b3 = blockOrigin + Vec3(0.15f, 0.90f, 0.85f);
+                                    AppendVertexAOQuad(*dstV, *dstI, a0, a1, a2, a3, glm::normalize(Vec3(-1, 0, 1)), glm::normalize(Vec3(1, 0, 1)), uvMin, uvMax, baseCol, baseCol, baseCol, baseCol, 1, 1, 1, 1, cellMeta);
+                                    AppendVertexAOQuad(*dstV, *dstI, b0, b1, b2, b3, glm::normalize(Vec3(1, 0, 1)), glm::normalize(Vec3(1, 0, -1)), uvMin, uvMax, baseCol, baseCol, baseCol, baseCol, 1, 1, 1, 1, cellMeta);
+                                    if (!wantCutout) {
+                                        AppendVertexAOQuad(*dstV, *dstI, a1, a0, a3, a2, glm::normalize(Vec3(1, 0, -1)), glm::normalize(Vec3(-1, 0, -1)), uvMin, uvMax, baseCol, baseCol, baseCol, baseCol, 1, 1, 1, 1, cellMeta);
+                                        AppendVertexAOQuad(*dstV, *dstI, b1, b0, b3, b2, glm::normalize(Vec3(-1, 0, -1)), glm::normalize(Vec3(-1, 0, 1)), uvMin, uvMax, baseCol, baseCol, baseCol, baseCol, 1, 1, 1, 1, cellMeta);
+                                    }
+                                    break;
+                                }
+                                case BlockShape::Slab: {
+                                    if ((meta & 0x02u) != 0) emitBox(Vec3(0.0f, 0.0f, 0.0f), Vec3(1.0f, 1.0f, 1.0f));
+                                    else if ((meta & 0x01u) != 0) emitBox(Vec3(0.0f, 0.5f, 0.0f), Vec3(1.0f, 1.0f, 1.0f));
+                                    else emitBox(Vec3(0.0f, 0.0f, 0.0f), Vec3(1.0f, 0.5f, 1.0f));
+                                    break;
+                                }
+                                case BlockShape::Stair: {
+                                    const bool upsideDown = (meta & 0x04u) != 0;
+                                    const std::uint16_t facing = meta & 0x03u;
+                                    if (upsideDown) emitBox(Vec3(0.0f, 0.5f, 0.0f), Vec3(1.0f, 1.0f, 1.0f));
+                                    else emitBox(Vec3(0.0f, 0.0f, 0.0f), Vec3(1.0f, 0.5f, 1.0f));
+                                    const float sy0 = upsideDown ? 0.0f : 0.5f;
+                                    const float sy1 = upsideDown ? 0.5f : 1.0f;
+                                    if (facing == 0) emitBox(Vec3(0.0f, sy0, 0.5f), Vec3(1.0f, sy1, 1.0f));
+                                    else if (facing == 1) emitBox(Vec3(0.0f, sy0, 0.0f), Vec3(0.5f, sy1, 1.0f));
+                                    else if (facing == 2) emitBox(Vec3(0.0f, sy0, 0.0f), Vec3(1.0f, sy1, 0.5f));
+                                    else emitBox(Vec3(0.5f, sy0, 0.0f), Vec3(1.0f, sy1, 1.0f));
+                                    break;
+                                }
+                                case BlockShape::Torch: {
+                                    Vec3 off(0.0f);
+                                    if (meta == 1) off = Vec3(-0.25f, 0.18f, 0.0f);
+                                    else if (meta == 2) off = Vec3(0.25f, 0.18f, 0.0f);
+                                    else if (meta == 3) off = Vec3(0.0f, 0.18f, -0.25f);
+                                    else if (meta == 4) off = Vec3(0.0f, 0.18f, 0.25f);
+                                    emitBox(Vec3(0.4375f, 0.0f, 0.4375f) + off, Vec3(0.5625f, 0.625f, 0.5625f) + off);
+                                    break;
+                                }
+                                case BlockShape::FlatLayer: {
+                                    const float h = def->isRedstoneWire
+                                        ? 0.0625f
+                                        : static_cast<float>((meta & 0x07u) + 1u) / 8.0f;
+                                    emitBox(Vec3(0.0f, 0.0f, 0.0f), Vec3(1.0f, h, 1.0f));
+                                    break;
+                                }
+                                case BlockShape::FencePost: {
+                                    emitBox(Vec3(0.375f, 0.0f, 0.375f), Vec3(0.625f, 1.0f, 0.625f));
+                                    auto connects = [&](int nlx, int nly, int nlz) {
+                                        const BlockDef* nd = getDefFast(getBlockFast(nlx, nly, nlz));
+                                        return nd && (nd->opaque || nd->shape == BlockShape::FencePost);
+                                    };
+                                    if (connects(lx + 1, ly, lz)) emitBox(Vec3(0.625f, 0.375f, 0.4375f), Vec3(1.0f, 0.875f, 0.5625f));
+                                    if (connects(lx - 1, ly, lz)) emitBox(Vec3(0.0f, 0.375f, 0.4375f), Vec3(0.375f, 0.875f, 0.5625f));
+                                    if (connects(lx, ly, lz + 1)) emitBox(Vec3(0.4375f, 0.375f, 0.625f), Vec3(0.5625f, 0.875f, 1.0f));
+                                    if (connects(lx, ly, lz - 1)) emitBox(Vec3(0.4375f, 0.375f, 0.0f), Vec3(0.5625f, 0.875f, 0.375f));
+                                    break;
+                                }
+                                case BlockShape::CustomBox: {
+                                    const Vec3 bMin = def->customBounds.valid ? def->customBounds.min : Vec3(0.0f);
+                                    const Vec3 bMax = def->customBounds.valid ? def->customBounds.max : Vec3(1.0f);
+                                    emitBox(bMin, bMax);
+                                    break;
+                                }
+                                default:
+                                    break;
+                            }
+                            continue;
+                        }
+
+                        // 标准全立方体：保留每个像素瓷砖的独立四边形（适配 2D 纹理图集与顶角平滑 AO）
+                        for (int fi = 0; fi < 6; ++fi) {
+                            const FaceBasis& fb = faces[fi];
+                            const int nlx = lx + fb.iNormal.x;
+                            const int nly = ly + fb.iNormal.y;
+                            const int nlz = lz + fb.iNormal.z;
+                            const BlockId nId = getBlockFast(nlx, nly, nlz);
+                            const BlockDef* nDef = getDefFast(nId);
+
+                            if (def->liquid) {
+                                if (nId == id || (nDef && nDef->opaque)) continue;
+                            } else {
+                                if (nDef && nDef->opaque) continue;
+                                if (nId == id && !def->opaque) continue;
+                            }
+
+                            const std::uint16_t tile = def->faceTiles[static_cast<std::size_t>(fi)];
+                            const int col = static_cast<int>(tile) % m_atlasCols;
+                            const int row = static_cast<int>(tile) / m_atlasCols;
+                            const Vec2 uvMin(col * invCols + padU, row * invRows + padV);
+                            const Vec2 uvMax((col + 1) * invCols - padU, (row + 1) * invRows - padV);
+
+                            float topDrop = 0.0f;
+                            if (def->liquid && fi == 2) {
+                                if ((meta & 0x07u) > 0 && (meta & 0x08u) == 0) {
+                                    topDrop = std::min(0.85f, static_cast<float>(meta & 0x07u) * 0.11f);
+                                } else if (m_realisticWater && !isHighEmissive && getBlockFast(lx, ly + 1, lz) != id) {
+                                    topDrop = 0.10f;
+                                }
+                            }
+                            const Vec3 faceCenter = blockCenter + fb.normal * 0.5f - Vec3(0.0f, topDrop, 0.0f);
+                            const Vec3 hr = fb.right * 0.5f;
+                            const Vec3 hu = fb.up * 0.5f;
+
+                            const std::uint32_t tintType = getTintType(fi);
+                            // 每个暴露面只查询一次外部空气格的双通道光照
+                            const std::uint8_t sunU8 = getSunFast(nlx, nly, nlz);
+                            const std::uint8_t blkU8 = getBlkFast(nlx, nly, nlz);
+                            const UVec4 faceJoints(sunU8, blkU8, tintType, 0u);
+
+                            if (def->lightEmission > 0) {
+                                const Vec4 cFull(1.0f);
+                                AppendVertexAOQuad(
+                                    *dstV, *dstI,
+                                    faceCenter - hr - hu, faceCenter + hr - hu,
+                                    faceCenter + hr + hu, faceCenter - hr + hu,
+                                    fb.normal, fb.right, uvMin, uvMax,
+                                    cFull, cFull, cFull, cFull,
+                                    1.0f, 1.0f, 1.0f, 1.0f, faceJoints
+                                );
+                            } else {
+                                const float sun = static_cast<float>(sunU8) / 15.0f;
+                                const float blk = static_cast<float>(blkU8) / 15.0f;
+                                const float baseLight = std::max(0.16f + 0.84f * sun, blk);
+                                constexpr float kAoTable[4] = {0.42f, 0.62f, 0.80f, 1.00f};
+
+                                auto cornerAo = [&](int sR, int sU, float& outLum) -> Vec4 {
+                                    const int s1 = isOpaqueFast(nlx + fb.iRight.x * sR, nly + fb.iRight.y * sR, nlz + fb.iRight.z * sR) ? 1 : 0;
+                                    const int s2 = isOpaqueFast(nlx + fb.iUp.x * sU,    nly + fb.iUp.y * sU,    nlz + fb.iUp.z * sU) ? 1 : 0;
+                                    const int cn = isOpaqueFast(nlx + fb.iRight.x * sR + fb.iUp.x * sU,
+                                                                nly + fb.iRight.y * sR + fb.iUp.y * sU,
+                                                                nlz + fb.iRight.z * sR + fb.iUp.z * sU) ? 1 : 0;
+                                    const int aoLevel = (s1 && s2) ? 0 : (3 - (s1 + s2 + cn));
+                                    const float ao = kAoTable[aoLevel];
+                                    outLum = ao * baseLight;
+                                    return Vec4(Vec3(ao * fb.shade), 1.0f) * def->tint;
+                                };
+
+                                float l0 = 1.0f, l1 = 1.0f, l2 = 1.0f, l3 = 1.0f;
+                                const Vec4 c0 = cornerAo(-1, -1, l0);
+                                const Vec4 c1 = cornerAo( 1, -1, l1);
+                                const Vec4 c2 = cornerAo( 1,  1, l2);
+                                const Vec4 c3 = cornerAo(-1,  1, l3);
+
+                                AppendVertexAOQuad(
+                                    *dstV, *dstI,
+                                    faceCenter - hr - hu, faceCenter + hr - hu,
+                                    faceCenter + hr + hu, faceCenter - hr + hu,
+                                    fb.normal, fb.right, uvMin, uvMax,
+                                    c0, c1, c2, c3, l0, l1, l2, l3, faceJoints
+                                );
+                            }
+                        }
                     }
+                }
+            }
 
-                    const std::uint16_t tile = def->faceTiles[static_cast<std::size_t>(fi)];
-                    const int col = static_cast<int>(tile) % m_atlasCols;
-                    const int row = static_cast<int>(tile) / m_atlasCols;
-                    const Vec2 uvMin(col * invCols + padU, row * invRows + padV);
-                    const Vec2 uvMax((col + 1) * invCols - padU, (row + 1) * invRows - padV);
+            slice.builtWithCutout = wantCutout;
+            slice.builtWithEmissive = wantEmissive;
+            slice.valid = true;
+        }
 
-                    const Vec3 faceCenter = blockCenter + fb.normal * 0.5f;
-                    const Vec3 hr = fb.right * 0.5f;
-                    const Vec3 hu = fb.up * 0.5f;
+        if (slice.hasAnyBlock) {
+            minActiveY = std::min(minActiveY, static_cast<int>(slice.minY));
+            maxActiveY = std::max(maxActiveY, static_cast<int>(slice.maxY));
+        }
+    }
 
-                    float l0 = 1.0f, l1 = 1.0f, l2 = 1.0f, l3 = 1.0f;
-                    Vec4 c0 = sampleAoAndLight(wx, ly, wz, fb, -1, -1, l0) * def->tint;
-                    Vec4 c1 = sampleAoAndLight(wx, ly, wz, fb,  1, -1, l1) * def->tint;
-                    Vec4 c2 = sampleAoAndLight(wx, ly, wz, fb,  1,  1, l2) * def->tint;
-                    Vec4 c3 = sampleAoAndLight(wx, ly, wz, fb, -1,  1, l3) * def->tint;
+    // 预估容量并拼接所有已缓存 Section 切片（零中间重分配）
+    std::size_t opV = 0, opI = 0, liqV = 0, liqI = 0, cutV = 0, cutI = 0, emV = 0, emI = 0, colV = 0, colI = 0;
+    for (int sec = 0; sec < VoxelChunk::kSectionCount; ++sec) {
+        const SectionMeshSlice& s = ch->sectionCache[static_cast<std::size_t>(sec)];
+        if (!s.hasAnyBlock) continue;
+        opV += s.opaqueVerts.size();     opI += s.opaqueIndices.size();
+        liqV += s.liquidVerts.size();    liqI += s.liquidIndices.size();
+        cutV += s.cutoutVerts.size();    cutI += s.cutoutIndices.size();
+        emV += s.emissiveVerts.size();   emI += s.emissiveIndices.size();
+        colV += s.collisionExtraVerts.size(); colI += s.collisionExtraIndices.size();
+    }
+    outOpaque.vertices.reserve(opV); outOpaque.indices.reserve(opI);
+    outLiquid.vertices.reserve(liqV); outLiquid.indices.reserve(liqI);
+    if (outCutout) { outCutout->vertices.reserve(cutV); outCutout->indices.reserve(cutI); }
+    if (outEmissive) { outEmissive->vertices.reserve(emV); outEmissive->indices.reserve(emI); }
+    if (outCollision && colV > 0) { outCollision->vertices.reserve(colV); outCollision->indices.reserve(colI); }
 
-                    if (def->lightEmission > 0) {
-                        c0 = c1 = c2 = c3 = Vec4(1.0f, 0.92f, 0.72f, 1.0f);
+    for (int sec = 0; sec < VoxelChunk::kSectionCount; ++sec) {
+        const SectionMeshSlice& s = ch->sectionCache[static_cast<std::size_t>(sec)];
+        if (!s.hasAnyBlock) continue;
+        AppendMeshSlice(outOpaque, s.opaqueVerts, s.opaqueIndices);
+        AppendMeshSlice(outLiquid, s.liquidVerts, s.liquidIndices);
+        if (outCutout) AppendMeshSlice(*outCutout, s.cutoutVerts, s.cutoutIndices);
+        if (outEmissive) AppendMeshSlice(*outEmissive, s.emissiveVerts, s.emissiveIndices);
+        if (outCollision) AppendMeshSlice(*outCollision, s.collisionExtraVerts, s.collisionExtraIndices);
+    }
+
+    // 物理碰撞网格 2D 贪心合面（仅针对实心 FullCube，将 Jolt 三角形数降低 80%~95%）
+    if (outCollision && minActiveY <= maxActiveY) {
+        auto isSolidFullCubeLocal = [&](int lx, int ly, int lz) noexcept -> bool {
+            const BlockDef* d = getDefFast(ch->GetBlock(lx, ly, lz));
+            return d && d->solid && d->shape == BlockShape::FullCube;
+        };
+        auto isOpaqueOrSolidNeighbor = [&](int lx, int ly, int lz) noexcept -> bool {
+            const BlockDef* d = getDefFast(getBlockFast(lx, ly, lz));
+            return d && (d->opaque || (d->solid && d->shape == BlockShape::FullCube));
+        };
+
+        for (int fi = 0; fi < 6; ++fi) {
+            const FaceBasis& fb = faces[fi];
+            const int axis = (fi < 2) ? 0 : ((fi < 4) ? 1 : 2);
+            const int dMin = (axis == 1) ? minActiveY : 0;
+            const int dMax = (axis == 1) ? maxActiveY : 15;
+            constexpr int uSize = 16;
+            const int vMin = (axis == 1) ? 0 : minActiveY;
+            const int vMax = (axis == 1) ? 15 : maxActiveY;
+            const int vSpan = vMax - vMin + 1;
+            std::vector<std::uint8_t> mask(static_cast<std::size_t>(uSize * vSpan), 0);
+
+            for (int slice = dMin; slice <= dMax; ++slice) {
+                std::fill(mask.begin(), mask.end(), static_cast<std::uint8_t>(0));
+                for (int v = 0; v < vSpan; ++v) {
+                    const int coordV = vMin + v;
+                    if (axis != 1 && ch->GetSectionBlockCount(coordV / VoxelChunk::kSectionHeight) == 0) continue;
+                    if (axis == 1 && ch->GetSectionBlockCount(slice / VoxelChunk::kSectionHeight) == 0) break;
+                    for (int u = 0; u < uSize; ++u) {
+                        int lx = 0, ly = 0, lz = 0;
+                        if (axis == 0) { lx = slice; ly = coordV; lz = u; }
+                        else if (axis == 1) { ly = slice; lz = coordV; lx = u; }
+                        else { lz = slice; ly = coordV; lx = u; }
+
+                        if (!isSolidFullCubeLocal(lx, ly, lz)) continue;
+                        if (isOpaqueOrSolidNeighbor(lx + fb.iNormal.x, ly + fb.iNormal.y, lz + fb.iNormal.z)) continue;
+                        mask[static_cast<std::size_t>(v * uSize + u)] = 1;
                     }
+                }
 
-                    MeshData& target = def->liquid ? outLiquid : outOpaque;
-                    AppendVertexAOQuad(
-                        target,
-                        faceCenter - hr - hu,
-                        faceCenter + hr - hu,
-                        faceCenter + hr + hu,
-                        faceCenter - hr + hu,
-                        fb.normal,
-                        fb.right,
-                        uvMin,
-                        uvMax,
-                        c0, c1, c2, c3,
-                        l0, l1, l2, l3
-                    );
+                for (int v = 0; v < vSpan; ++v) {
+                    for (int u = 0; u < uSize; ) {
+                        if (!mask[static_cast<std::size_t>(v * uSize + u)]) { ++u; continue; }
+                        int w = 1;
+                        while (u + w < uSize && mask[static_cast<std::size_t>(v * uSize + u + w)]) ++w;
+                        int h = 1;
+                        while (v + h < vSpan) {
+                            bool ok = true;
+                            for (int k = 0; k < w; ++k) {
+                                if (!mask[static_cast<std::size_t>((v + h) * uSize + u + k)]) { ok = false; break; }
+                            }
+                            if (!ok) break;
+                            ++h;
+                        }
+                        for (int dy = 0; dy < h; ++dy) {
+                            for (int dx = 0; dx < w; ++dx) {
+                                mask[static_cast<std::size_t>((v + dy) * uSize + u + dx)] = 0;
+                            }
+                        }
+
+                        Vec3 p0{}, p1{}, p2{}, p3{};
+                        if (fi == 0) {
+                            const float fx = static_cast<float>(slice + 1);
+                            const float fy0 = static_cast<float>(vMin + v), fy1 = static_cast<float>(vMin + v + h);
+                            const float fz0 = static_cast<float>(u), fz1 = static_cast<float>(u + w);
+                            p0 = Vec3(fx, fy0, fz1); p1 = Vec3(fx, fy0, fz0); p2 = Vec3(fx, fy1, fz0); p3 = Vec3(fx, fy1, fz1);
+                        } else if (fi == 1) {
+                            const float fx = static_cast<float>(slice);
+                            const float fy0 = static_cast<float>(vMin + v), fy1 = static_cast<float>(vMin + v + h);
+                            const float fz0 = static_cast<float>(u), fz1 = static_cast<float>(u + w);
+                            p0 = Vec3(fx, fy0, fz0); p1 = Vec3(fx, fy0, fz1); p2 = Vec3(fx, fy1, fz1); p3 = Vec3(fx, fy1, fz0);
+                        } else if (fi == 2) {
+                            const float fy = static_cast<float>(slice + 1);
+                            const float fx0 = static_cast<float>(u), fx1 = static_cast<float>(u + w);
+                            const float fz0 = static_cast<float>(vMin + v), fz1 = static_cast<float>(vMin + v + h);
+                            p0 = Vec3(fx0, fy, fz1); p1 = Vec3(fx1, fy, fz1); p2 = Vec3(fx1, fy, fz0); p3 = Vec3(fx0, fy, fz0);
+                        } else if (fi == 3) {
+                            const float fy = static_cast<float>(slice);
+                            const float fx0 = static_cast<float>(u), fx1 = static_cast<float>(u + w);
+                            const float fz0 = static_cast<float>(vMin + v), fz1 = static_cast<float>(vMin + v + h);
+                            p0 = Vec3(fx0, fy, fz0); p1 = Vec3(fx1, fy, fz0); p2 = Vec3(fx1, fy, fz1); p3 = Vec3(fx0, fy, fz1);
+                        } else if (fi == 4) {
+                            const float fz = static_cast<float>(slice + 1);
+                            const float fx0 = static_cast<float>(u), fx1 = static_cast<float>(u + w);
+                            const float fy0 = static_cast<float>(vMin + v), fy1 = static_cast<float>(vMin + v + h);
+                            p0 = Vec3(fx0, fy0, fz); p1 = Vec3(fx1, fy0, fz); p2 = Vec3(fx1, fy1, fz); p3 = Vec3(fx0, fy1, fz);
+                        } else {
+                            const float fz = static_cast<float>(slice);
+                            const float fx0 = static_cast<float>(u), fx1 = static_cast<float>(u + w);
+                            const float fy0 = static_cast<float>(vMin + v), fy1 = static_cast<float>(vMin + v + h);
+                            p0 = Vec3(fx1, fy0, fz); p1 = Vec3(fx0, fy0, fz); p2 = Vec3(fx0, fy1, fz); p3 = Vec3(fx1, fy1, fz);
+                        }
+                        AppendVertexAOQuad(
+                            outCollision->vertices, outCollision->indices,
+                            p0, p1, p2, p3,
+                            fb.normal, fb.right, Vec2(0.0f), Vec2(1.0f),
+                            Vec4(1.0f), Vec4(1.0f), Vec4(1.0f), Vec4(1.0f),
+                            1.0f, 1.0f, 1.0f, 1.0f
+                        );
+                        u += w;
+                    }
                 }
             }
         }
@@ -825,63 +2094,247 @@ void VoxelWorld::RebuildChunkMeshes(int cx, int cz, MeshData& outOpaque, MeshDat
 
     outOpaque.RecomputeBounds();
     outLiquid.RecomputeBounds();
+    if (outCutout) outCutout->RecomputeBounds();
+    if (outCollision) outCollision->RecomputeBounds();
+    if (outEmissive) outEmissive->RecomputeBounds();
 }
 
-void VoxelWorld::SyncToWorld(World& world, AssetManager& assets, SceneRenderer* renderer, PhysicsWorld* physics) {
-    for (auto& kv : m_chunks) {
-        VoxelChunk& ch = kv.second;
-        if (!ch.meshDirty) continue;
+void VoxelWorld::SetWorldOriginOffset(const Vec3& offset, World* ecsWorld) {
+    const Vec3 delta = offset - m_worldOriginOffset;
+    if (glm::length2(delta) < 1e-8f) return;
+    m_worldOriginOffset = offset;
+    if (!ecsWorld) return;
+    for (auto& kv : CurrentDim().chunks) {
+        VoxelChunk& ch = *kv.second;
+        const Vec3 origin(
+            static_cast<float>(ch.cx * VoxelChunk::kSizeX) - m_worldOriginOffset.x,
+            -m_worldOriginOffset.y,
+            static_cast<float>(ch.cz * VoxelChunk::kSizeZ) - m_worldOriginOffset.z
+        );
+        for (Entity e : {ch.opaqueEntity, ch.cutoutEntity, ch.liquidEntity, ch.emissiveEntity}) {
+            if (!e.IsNull() && ecsWorld->IsAlive(e)) {
+                if (auto* tf = ecsWorld->GetComponent<TransformComponent>(e)) {
+                    tf->position = origin;
+                    tf->dirty = true;
+                }
+            }
+        }
+    }
+}
 
+void VoxelWorld::SyncToWorld(
+    World& world,
+    AssetManager& assets,
+    SceneRenderer* renderer,
+    PhysicsWorld* physics,
+    int maxChunksPerFrame,
+    const Vec3* priorityPos
+) {
+    if (renderer) {
+        auto& rs = renderer->GetSettings();
+        rs.skyLightMultiplier = m_skyLightMultiplier;
+        rs.voxelGrassTint = m_grassTint;
+        rs.voxelLeavesTint = m_leavesTint;
+    }
+
+    std::vector<VoxelChunk*> dirtyChunks;
+    dirtyChunks.reserve(CurrentDim().chunks.size());
+    for (auto& kv : CurrentDim().chunks) {
+        if (kv.second->meshDirty) {
+            dirtyChunks.push_back(kv.second.get());
+        }
+    }
+    if (dirtyChunks.empty()) return;
+
+    if (maxChunksPerFrame > 0 && static_cast<int>(dirtyChunks.size()) > maxChunksPerFrame) {
+        const Vec3 refPos = priorityPos ? *priorityPos : Vec3(0.0f);
+        auto distFn = [&](const VoxelChunk* c) -> float {
+            const float x = static_cast<float>(c->cx * VoxelChunk::kSizeX + 8) - m_worldOriginOffset.x - refPos.x;
+            const float z = static_cast<float>(c->cz * VoxelChunk::kSizeZ + 8) - m_worldOriginOffset.z - refPos.z;
+            return x * x + z * z;
+        };
+        auto nth = dirtyChunks.begin() + static_cast<std::ptrdiff_t>(maxChunksPerFrame);
+        std::nth_element(dirtyChunks.begin(), nth, dirtyChunks.end(), [&](const VoxelChunk* a, const VoxelChunk* b) {
+            return distFn(a) < distFn(b);
+        });
+        dirtyChunks.resize(static_cast<std::size_t>(maxChunksPerFrame));
+    }
+
+    struct BuiltChunkMeshes {
+        VoxelChunk* ch = nullptr;
         MeshData opaqueMesh;
         MeshData liquidMesh;
-        RebuildChunkMeshes(ch.cx, ch.cz, opaqueMesh, liquidMesh);
+        MeshData cutoutMesh;
+        MeshData collisionMesh;
+        MeshData emissiveMesh;
+        std::shared_ptr<void> builtCompoundShape;
+        bool builtCollision = false;
+    };
 
-        const std::string tagBase = std::to_string(ch.cx) + "_" + std::to_string(ch.cz);
+    const std::size_t nDirty = dirtyChunks.size();
+    std::vector<BuiltChunkMeshes> built(nDirty);
+    for (std::size_t i = 0; i < nDirty; ++i) {
+        built[i].ch = dirtyChunks[i];
+        built[i].builtCollision = dirtyChunks[i]->collisionDirty;
+    }
+
+    const bool buildPhysicsShapesInWorker = (physics != nullptr);
+    auto buildOne = [&](std::size_t i) {
+        auto& b = built[i];
+        RebuildChunkMeshes(
+            b.ch->cx, b.ch->cz,
+            b.opaqueMesh, b.liquidMesh, &b.cutoutMesh,
+            b.builtCollision ? &b.collisionMesh : nullptr,
+            &b.emissiveMesh
+        );
+        if (buildPhysicsShapesInWorker && b.builtCollision && !b.collisionMesh.indices.empty()) {
+            std::vector<CollisionSectionData> secs(1);
+            secs[0].vertices.reserve(b.collisionMesh.vertices.size());
+            for (const auto& v : b.collisionMesh.vertices) {
+                secs[0].vertices.push_back(v.position);
+            }
+            secs[0].indices = b.collisionMesh.indices;
+            b.builtCompoundShape = PhysicsWorld::BuildCompoundMeshShapeOpaque(secs);
+        }
+    };
+
+    if (nDirty >= 2) {
+        JobSystem::Instance().ParallelFor(nDirty, 1, [&](std::size_t begin, std::size_t end) {
+            for (std::size_t idx = begin; idx < end; ++idx) {
+                buildOne(idx);
+            }
+        });
+    } else {
+        buildOne(0);
+    }
+
+    for (auto& item : built) {
+        VoxelChunk& ch = *item.ch;
+        MeshData& opaqueMesh = item.opaqueMesh;
+        MeshData& liquidMesh = item.liquidMesh;
+        MeshData& cutoutMesh = item.cutoutMesh;
+        MeshData& collisionMesh = item.collisionMesh;
+        MeshData& emissiveMesh = item.emissiveMesh;
+
+        const std::string tagBase = std::to_string(m_currentDimension) + "_" + std::to_string(ch.cx) + "_" + std::to_string(ch.cz);
         const std::string opaqueKey = "voxel_chunk://" + tagBase + "_opaque";
+        const std::string cutoutKey = "voxel_chunk://" + tagBase + "_cutout";
         const std::string liquidKey = "voxel_chunk://" + tagBase + "_liquid";
-        const Vec3 chunkOrigin(static_cast<float>(ch.cx * VoxelChunk::kSizeX), 0.0f, static_cast<float>(ch.cz * VoxelChunk::kSizeZ));
+        const std::string emissiveKey = "voxel_chunk://" + tagBase + "_emissive";
+        const std::string collisionKey = "voxel_chunk://" + tagBase + "_collision";
+        const Vec3 chunkOrigin(
+            static_cast<float>(ch.cx * VoxelChunk::kSizeX) - m_worldOriginOffset.x,
+            -m_worldOriginOffset.y,
+            static_cast<float>(ch.cz * VoxelChunk::kSizeZ) - m_worldOriginOffset.z
+        );
 
-        auto setupMaterial = [&](PbrMaterialData& mat, bool isLiquid) {
-            mat.name = isLiquid ? "VoxelWaterMat" : "VoxelOpaqueMat";
+        auto setupMaterial = [&](PbrMaterialData& mat, bool isLiquid, bool isCutout, bool isEmissive = false) {
+            mat.name = isEmissive ? "VoxelEmissiveMat" : (isLiquid ? "VoxelWaterMat" : (isCutout ? "VoxelCutoutMat" : "VoxelOpaqueMat"));
             mat.baseColorTexture = m_atlasTextureKey;
+            mat.normalTexture = (isLiquid || isEmissive) ? std::string{} : m_atlasNormalKey;
+            mat.normalScale = m_atlasNormalScale;
+            mat.emissiveTexture = isEmissive ? m_atlasTextureKey : std::string{};
+            mat.emissiveFactor = isEmissive ? Vec3(1.85f, 1.35f, 0.85f) : Vec3(0.0f);
             mat.nearestFilter = true;
+            mat.voxelDynamicLighting = true;
             mat.metallicFactor = 0.0f;
-            mat.roughnessFactor = isLiquid ? 0.15f : 0.92f;
-            mat.alphaMode = isLiquid ? AlphaMode::Blend : AlphaMode::Mask;
+            mat.roughnessFactor = isLiquid ? 0.12f : (isEmissive ? 0.65f : m_atlasRoughness);
+            mat.alphaMode = isLiquid ? AlphaMode::Blend : ((isCutout || isEmissive) ? AlphaMode::Mask : AlphaMode::Opaque);
             mat.alphaCutoff = 0.5f;
+            mat.doubleSided = isCutout || isEmissive || (isLiquid && m_realisticWater);
+            if (isLiquid && m_realisticWater) {
+                mat.shadingModel = ShadingModel::Water;
+                mat.waterWaveScale = 1.45f;
+                mat.waterWaveSpeed = 1.15f;
+                mat.baseColorFactor = Vec4(0.85f, 0.95f, 1.0f, 0.76f);
+            } else {
+                mat.shadingModel = ShadingModel::PBR;
+                mat.baseColorFactor = Vec4(1.0f);
+            }
         };
 
-        if (!opaqueMesh.indices.empty()) {
-            assets.RegisterMesh(opaqueKey, std::move(opaqueMesh));
-            if (renderer) renderer->InvalidateMesh(opaqueKey);
+        const bool hasRenderOpaque = !opaqueMesh.indices.empty();
+        const bool hasCollision = item.builtCollision ? !collisionMesh.indices.empty() : (assets.GetMesh(collisionKey) != nullptr);
+        if (item.builtCollision && !collisionMesh.indices.empty()) {
+            assets.RegisterMesh(collisionKey, std::move(collisionMesh));
+        }
+
+        if (hasRenderOpaque || hasCollision) {
+            if (hasRenderOpaque) {
+                assets.RegisterMesh(opaqueKey, std::move(opaqueMesh));
+                if (renderer) renderer->InvalidateMesh(opaqueKey);
+            }
 
             if (ch.opaqueEntity.IsNull() || !world.IsAlive(ch.opaqueEntity)) {
                 ch.opaqueEntity = world.CreateEntity("VoxelChunk_" + tagBase);
                 if (auto* tag = world.GetComponent<TagComponent>(ch.opaqueEntity)) tag->tag = "Voxel";
-                auto& mr = world.AddComponent<MeshRendererComponent>(ch.opaqueEntity);
-                mr.meshPath = opaqueKey;
-                setupMaterial(mr.material, false);
-                auto& rb = world.AddComponent<RigidBodyComponent>(ch.opaqueEntity);
-                rb.motionType = BodyMotionType::Static;
-                auto& col = world.AddComponent<ColliderComponent>(ch.opaqueEntity);
-                col.shapeType = ColliderShapeType::Mesh;
-                col.meshAssetKey = opaqueKey;
+                world.AddComponent<MeshRendererComponent>(ch.opaqueEntity);
             }
             if (auto* tf = world.GetComponent<TransformComponent>(ch.opaqueEntity)) {
                 tf->position = chunkOrigin;
                 tf->dirty = true;
             }
             if (auto* mr = world.GetComponent<MeshRendererComponent>(ch.opaqueEntity)) {
-                mr->meshPath = opaqueKey;
-                mr->visible = true;
-                setupMaterial(mr->material, false);
+                mr->meshPath = hasRenderOpaque ? opaqueKey : std::string{};
+                mr->visible = hasRenderOpaque;
+                setupMaterial(mr->material, false, false);
             }
-            if (auto* col = world.GetComponent<ColliderComponent>(ch.opaqueEntity)) {
-                col->shapeType = ColliderShapeType::Mesh;
-                col->meshAssetKey = opaqueKey;
+            if (hasCollision) {
+                if (!world.HasComponent<RigidBodyComponent>(ch.opaqueEntity)) {
+                    auto& rb = world.AddComponent<RigidBodyComponent>(ch.opaqueEntity);
+                    rb.motionType = BodyMotionType::Static;
+                }
+                if (!world.HasComponent<ColliderComponent>(ch.opaqueEntity)) {
+                    world.AddComponent<ColliderComponent>(ch.opaqueEntity);
+                }
+                if (auto* col = world.GetComponent<ColliderComponent>(ch.opaqueEntity)) {
+                    col->shapeType = ColliderShapeType::Mesh;
+                    col->meshAssetKey = collisionKey;
+                }
+                if (item.builtCollision && physics) {
+                    if (item.builtCompoundShape) {
+                        physics->SetEntityCompoundShape(ch.opaqueEntity, chunkOrigin, item.builtCompoundShape);
+                        m_hasSyncedPhysicsCollision = true;
+                    } else {
+                        physics->InvalidateBody(ch.opaqueEntity);
+                    }
+                }
+            } else {
+                // 无碰撞（如全是空气或仅含非实心/液体）时彻底移除碰撞组件，避免 SyncBodies 回退至视觉网格
+                if (physics) physics->InvalidateBody(ch.opaqueEntity);
+                if (world.HasComponent<ColliderComponent>(ch.opaqueEntity)) {
+                    world.RemoveComponent<ColliderComponent>(ch.opaqueEntity);
+                }
+                if (world.HasComponent<RigidBodyComponent>(ch.opaqueEntity)) {
+                    world.RemoveComponent<RigidBodyComponent>(ch.opaqueEntity);
+                }
             }
         } else if (!ch.opaqueEntity.IsNull() && world.IsAlive(ch.opaqueEntity)) {
-            if (auto* mr = world.GetComponent<MeshRendererComponent>(ch.opaqueEntity)) {
+            if (physics) physics->InvalidateBody(ch.opaqueEntity);
+            world.DestroyEntity(ch.opaqueEntity);
+            ch.opaqueEntity = Entity::Null();
+        }
+
+        if (!cutoutMesh.indices.empty()) {
+            assets.RegisterMesh(cutoutKey, std::move(cutoutMesh));
+            if (renderer) renderer->InvalidateMesh(cutoutKey);
+
+            if (ch.cutoutEntity.IsNull() || !world.IsAlive(ch.cutoutEntity)) {
+                ch.cutoutEntity = world.CreateEntity("VoxelCutout_" + tagBase);
+                if (auto* tag = world.GetComponent<TagComponent>(ch.cutoutEntity)) tag->tag = "VoxelCutout";
+                world.AddComponent<MeshRendererComponent>(ch.cutoutEntity);
+            }
+            if (auto* tf = world.GetComponent<TransformComponent>(ch.cutoutEntity)) {
+                tf->position = chunkOrigin;
+                tf->dirty = true;
+            }
+            if (auto* mr = world.GetComponent<MeshRendererComponent>(ch.cutoutEntity)) {
+                mr->meshPath = cutoutKey;
+                mr->visible = true;
+                setupMaterial(mr->material, false, true);
+            }
+        } else if (!ch.cutoutEntity.IsNull() && world.IsAlive(ch.cutoutEntity)) {
+            if (auto* mr = world.GetComponent<MeshRendererComponent>(ch.cutoutEntity)) {
                 mr->visible = false;
             }
         }
@@ -894,9 +2347,7 @@ void VoxelWorld::SyncToWorld(World& world, AssetManager& assets, SceneRenderer* 
                 ch.liquidEntity = world.CreateEntity("VoxelWater_" + tagBase);
                 if (auto* tag = world.GetComponent<TagComponent>(ch.liquidEntity)) tag->tag = "VoxelWater";
                 auto& mr = world.AddComponent<MeshRendererComponent>(ch.liquidEntity);
-                mr.meshPath = liquidKey;
                 mr.castShadows = false;
-                setupMaterial(mr.material, true);
             }
             if (auto* tf = world.GetComponent<TransformComponent>(ch.liquidEntity)) {
                 tf->position = chunkOrigin;
@@ -905,7 +2356,8 @@ void VoxelWorld::SyncToWorld(World& world, AssetManager& assets, SceneRenderer* 
             if (auto* mr = world.GetComponent<MeshRendererComponent>(ch.liquidEntity)) {
                 mr->meshPath = liquidKey;
                 mr->visible = true;
-                setupMaterial(mr->material, true);
+                mr->castShadows = false;
+                setupMaterial(mr->material, true, false);
             }
         } else if (!ch.liquidEntity.IsNull() && world.IsAlive(ch.liquidEntity)) {
             if (auto* mr = world.GetComponent<MeshRendererComponent>(ch.liquidEntity)) {
@@ -913,10 +2365,35 @@ void VoxelWorld::SyncToWorld(World& world, AssetManager& assets, SceneRenderer* 
             }
         }
 
+        if (!emissiveMesh.indices.empty()) {
+            assets.RegisterMesh(emissiveKey, std::move(emissiveMesh));
+            if (renderer) renderer->InvalidateMesh(emissiveKey);
+
+            if (ch.emissiveEntity.IsNull() || !world.IsAlive(ch.emissiveEntity)) {
+                ch.emissiveEntity = world.CreateEntity("VoxelEmissive_" + tagBase);
+                if (auto* tag = world.GetComponent<TagComponent>(ch.emissiveEntity)) tag->tag = "VoxelEmissive";
+                auto& mr = world.AddComponent<MeshRendererComponent>(ch.emissiveEntity);
+                mr.castShadows = false;
+            }
+            if (auto* tf = world.GetComponent<TransformComponent>(ch.emissiveEntity)) {
+                tf->position = chunkOrigin;
+                tf->dirty = true;
+            }
+            if (auto* mr = world.GetComponent<MeshRendererComponent>(ch.emissiveEntity)) {
+                mr->meshPath = emissiveKey;
+                mr->visible = true;
+                mr->castShadows = false;
+                setupMaterial(mr->material, false, false, true);
+            }
+        } else if (!ch.emissiveEntity.IsNull() && world.IsAlive(ch.emissiveEntity)) {
+            if (auto* mr = world.GetComponent<MeshRendererComponent>(ch.emissiveEntity)) {
+                mr->visible = false;
+            }
+        }
+
         ch.meshDirty = false;
-    }
-    if (physics) {
-        physics->SyncBodies(world);
+        ch.sectionDirtyMask = 0;
+        if (item.builtCollision) ch.collisionDirty = false;
     }
 }
 
@@ -952,20 +2429,37 @@ VoxelRaycastHit VoxelWorld::Raycast(const Vec3& origin, const Vec3& direction, f
     float dist = 0.0f;
     IVec3 normal(0, 0, 0);
 
+    // 游标级区块指针缓存，避免同一区块内连续步进重复查表
+    int curCx = std::numeric_limits<int>::max();
+    int curCz = std::numeric_limits<int>::max();
+    const VoxelChunk* curCh = nullptr;
+
     for (int iter = 0; iter < 1024; ++iter) {
         if (y >= 0 && y < VoxelChunk::kSizeY) {
-            const BlockId id = GetBlock(x, y, z);
-            if (id != kBlockAir) {
-                const BlockDef* def = GetBlockDef(id);
-                if (def && (def->solid || (hitLiquids && def->liquid))) {
-                    hit.hit = true;
-                    hit.blockPos = IVec3(x, y, z);
-                    hit.faceNormal = normal;
-                    hit.placePos = hit.blockPos + normal;
-                    hit.blockId = id;
-                    hit.distance = dist;
-                    hit.hitPoint = origin + dir * dist;
-                    return hit;
+            const int cx = kFloorDiv(x, VoxelChunk::kSizeX);
+            const int cz = kFloorDiv(z, VoxelChunk::kSizeZ);
+            if (cx != curCx || cz != curCz) {
+                curCx = cx;
+                curCz = cz;
+                curCh = GetChunk(cx, cz);
+            }
+            if (curCh) {
+                const int lx = kFloorMod(x, VoxelChunk::kSizeX);
+                const int lz = kFloorMod(z, VoxelChunk::kSizeZ);
+                const BlockId id = curCh->GetBlock(lx, y, lz);
+                if (id != kBlockAir) {
+                    const BlockDef* def = GetBlockDef(id);
+                    if (def && (def->solid || (hitLiquids && def->liquid) || def->shape == BlockShape::Torch || def->shape == BlockShape::CrossPlant)) {
+                        hit.hit = true;
+                        hit.blockPos = IVec3(x, y, z);
+                        hit.faceNormal = normal;
+                        hit.placePos = hit.blockPos + normal;
+                        hit.blockId = id;
+                        hit.meta = curCh->GetMeta(lx, y, lz);
+                        hit.distance = dist;
+                        hit.hitPoint = origin + dir * dist;
+                        return hit;
+                    }
                 }
             }
         }
@@ -993,6 +2487,375 @@ VoxelRaycastHit VoxelWorld::Raycast(const Vec3& origin, const Vec3& direction, f
     return hit;
 }
 
+void VoxelWorld::ScheduleBlockTick(const IVec3& pos, std::uint32_t delayTicks, int priority, const std::string& tag) {
+    auto& ticks = CurrentDim().scheduledTicks;
+    ticks.push_back({pos, m_currentTick + static_cast<std::uint64_t>(std::max<std::uint32_t>(1u, delayTicks)), priority, tag});
+    auto cmp = [](const ScheduledTickEntry& a, const ScheduledTickEntry& b) noexcept {
+        if (a.targetTick != b.targetTick) return a.targetTick > b.targetTick;
+        return a.priority > b.priority;
+    };
+    std::push_heap(ticks.begin(), ticks.end(), cmp);
+}
+
+bool VoxelWorld::StepFluidAt(int wx, int wy, int wz, std::vector<IVec3>* outChanged) {
+    if (wy < 0 || wy >= VoxelChunk::kSizeY) return false;
+    const BlockId id = GetBlock(wx, wy, wz);
+    const BlockDef* def = GetBlockDef(id);
+    if (!def || !def->isFluid) return false;
+
+    const std::uint16_t meta = GetBlockMeta(wx, wy, wz);
+    const int level = static_cast<int>(meta & 0x07u);
+    const bool isWater = (def->fluidViscosity <= 1);
+    const int maxSpread = isWater ? 7 : ((m_currentDimension == -1) ? 7 : 3);
+    bool changed = false;
+
+    auto recordChange = [&](int x, int y, int z) {
+        changed = true;
+        if (outChanged) outChanged->emplace_back(x, y, z);
+    };
+
+    for (const auto& d : kDirs) {
+        const int nx = wx + d[0], ny = wy + d[1], nz = wz + d[2];
+        if (ny < 0 || ny >= VoxelChunk::kSizeY) continue;
+        const BlockId nId = GetBlock(nx, ny, nz);
+        const BlockDef* nDef = GetBlockDef(nId);
+        if (nDef && nDef->isFluid && nDef->fluidViscosity != def->fluidViscosity) {
+            const bool nIsLava = (nDef->fluidViscosity >= 2);
+            const std::uint16_t nMeta = GetBlockMeta(nx, ny, nz);
+            if (isWater && nIsLava) {
+                const BlockId resultId = ((nMeta & 0x07u) == 0) ? 14 : 4;
+                SetBlockState(nx, ny, nz, resultId, 0);
+                recordChange(nx, ny, nz);
+            } else if (!isWater && !nIsLava && d[1] == 1) {
+                const BlockId resultId = (level == 0) ? 14 : 4;
+                SetBlockState(wx, wy, wz, resultId, 0);
+                recordChange(wx, wy, wz);
+                return true;
+            }
+        }
+    }
+
+    if (wy > 0) {
+        const BlockId belowId = GetBlock(wx, wy - 1, wz);
+        const BlockDef* belowDef = GetBlockDef(belowId);
+        const bool canFlowDown = (belowId == kBlockAir) || (belowDef && !belowDef->solid && !belowDef->isFluid);
+        if (canFlowDown) {
+            SetBlockState(wx, wy - 1, wz, id, 0x08u);
+            recordChange(wx, wy - 1, wz);
+            return true;
+        }
+    }
+
+    if (level < maxSpread) {
+        const std::uint16_t nextLevel = static_cast<std::uint16_t>(level + 1);
+        for (const auto& hd : kHorizDirs) {
+            const int nx = wx + hd[0];
+            const int nz = wz + hd[1];
+            const BlockId nId = GetBlock(nx, wy, nz);
+            const BlockDef* nDef = GetBlockDef(nId);
+            if (nId == kBlockAir || (nDef && !nDef->solid && !nDef->isFluid)) {
+                std::uint16_t spawnMeta = nextLevel;
+                if (isWater) {
+                    int sourceNeighbors = 0;
+                    for (const auto& hd2 : kHorizDirs) {
+                        const BlockId adjId = GetBlock(nx + hd2[0], wy, nz + hd2[1]);
+                        if (adjId == id && (GetBlockMeta(nx + hd2[0], wy, nz + hd2[1]) & 0x0Fu) == 0) {
+                            ++sourceNeighbors;
+                        }
+                    }
+                    const BlockId bId = GetBlock(nx, wy - 1, nz);
+                    const BlockDef* bDef = GetBlockDef(bId);
+                    if (sourceNeighbors >= 2 && (bId == id || (bDef && bDef->solid))) {
+                        spawnMeta = 0;
+                    }
+                }
+                SetBlockState(nx, wy, nz, id, spawnMeta);
+                recordChange(nx, wy, nz);
+            } else if (nId == id) {
+                const int nLvl = static_cast<int>(GetBlockMeta(nx, wy, nz) & 0x07u);
+                if (nLvl > static_cast<int>(nextLevel)) {
+                    SetBlockMeta(nx, wy, nz, nextLevel);
+                    recordChange(nx, wy, nz);
+                }
+            }
+        }
+    }
+
+    return changed;
+}
+
+std::uint8_t VoxelWorld::GetRedstonePower(int wx, int wy, int wz) const {
+    if (wy < 0 || wy >= VoxelChunk::kSizeY) return 0;
+    const IVec2 cc = WorldToChunk(wx, wz);
+    const VoxelChunk* ch = GetChunk(cc.x, cc.y);
+    if (!ch) return 0;
+    return ch->GetRedstonePower(kFloorMod(wx, VoxelChunk::kSizeX), wy, kFloorMod(wz, VoxelChunk::kSizeZ));
+}
+
+void VoxelWorld::UpdateRedstoneNetwork(int wx, int wy, int wz, std::vector<IVec3>* outChanged) {
+    struct RsNode {
+        int x = 0, y = 0, z = 0;
+        std::uint8_t power = 0;
+    };
+
+    constexpr int kRadius = 24;
+    std::vector<RsNode> q;
+    std::vector<IVec3> affected;
+    q.reserve(64);
+    affected.reserve(64);
+
+    // 仅遍历半径内区块的红石元件索引，避免对 40,817 个空气格做哈希探测
+    const IVec2 cMin = WorldToChunk(wx - kRadius, wz - kRadius);
+    const IVec2 cMax = WorldToChunk(wx + kRadius, wz + kRadius);
+    for (int cz = cMin.y; cz <= cMax.y; ++cz) {
+        for (int cx = cMin.x; cx <= cMax.x; ++cx) {
+            VoxelChunk* ch = GetChunk(cx, cz);
+            if (!ch || ch->redstoneCells.empty()) continue;
+            const int baseX = ch->cx * VoxelChunk::kSizeX;
+            const int baseZ = ch->cz * VoxelChunk::kSizeZ;
+
+            for (std::uint32_t localIdx : ch->redstoneCells) {
+                const int lx = static_cast<int>(localIdx & 0x0Fu);
+                const int lz = static_cast<int>((localIdx >> 4) & 0x0Fu);
+                const int yy = static_cast<int>(localIdx >> 8);
+                const int xx = baseX + lx;
+                const int zz = baseZ + lz;
+                if (std::abs(xx - wx) > kRadius || std::abs(zz - wz) > kRadius || std::abs(yy - wy) > 8) continue;
+
+                const BlockDef* def = GetBlockDef(ch->GetBlock(lx, yy, lz));
+                if (!def) continue;
+
+                if (def->isRedstonePowerSource) {
+                    const std::uint16_t m = ch->GetMeta(lx, yy, lz);
+                    const std::uint8_t emit = (m & 0x10u) ? 0 : 15;
+                    if (ch->GetRedstonePower(lx, yy, lz) != emit) {
+                        ch->SetRedstonePower(lx, yy, lz, emit);
+                        ch->MarkSectionDirty(yy);
+                        if (outChanged) outChanged->emplace_back(xx, yy, zz);
+                    }
+                    if (emit > 0) q.push_back({xx, yy, zz, emit});
+                } else if (def->isRedstoneWire || def->isRedstoneConductor || def->isRedstoneRepeater) {
+                    if (ch->GetRedstonePower(lx, yy, lz) != 0) {
+                        ch->SetRedstonePower(lx, yy, lz, 0);
+                        affected.emplace_back(xx, yy, zz);
+                    }
+                }
+            }
+        }
+    }
+
+    auto setPower = [&](int x, int y, int z, std::uint8_t p) {
+        const IVec2 cc = WorldToChunk(x, z);
+        if (VoxelChunk* ch = GetChunk(cc.x, cc.y)) {
+            const int lx = kFloorMod(x, VoxelChunk::kSizeX);
+            const int lz = kFloorMod(z, VoxelChunk::kSizeZ);
+            ch->SetRedstonePower(lx, y, lz, p);
+            ch->MarkSectionDirty(y);
+            MarkChunkAndNeighborsDirty(x, z, false);
+            if (outChanged) outChanged->emplace_back(x, y, z);
+        }
+    };
+
+    for (std::size_t head = 0; head < q.size(); ++head) {
+        const RsNode cur = q[head];
+        if (cur.power <= 1) continue;
+
+        const BlockDef* curDef = GetBlockDef(GetBlock(cur.x, cur.y, cur.z));
+        if (curDef && curDef->isRedstoneRepeater) {
+            const std::uint16_t m = GetBlockMeta(cur.x, cur.y, cur.z);
+            const int facing = static_cast<int>(m & 0x03u);
+            constexpr int kFwd[4][2] = {{0, 1}, {-1, 0}, {0, -1}, {1, 0}};
+            const int fx = cur.x + kFwd[facing][0];
+            const int fz = cur.z + kFwd[facing][1];
+            const BlockDef* fDef = GetBlockDef(GetBlock(fx, cur.y, fz));
+            if (fDef && (fDef->isRedstoneWire || fDef->isRedstoneConductor || fDef->isRedstoneRepeater)) {
+                if (GetRedstonePower(fx, cur.y, fz) < 15) {
+                    setPower(fx, cur.y, fz, 15);
+                    q.push_back({fx, cur.y, fz, 15});
+                }
+            }
+            continue;
+        }
+
+        for (const auto& d : kDirs) {
+            const int nx = cur.x + d[0];
+            const int ny = cur.y + d[1];
+            const int nz = cur.z + d[2];
+            if (ny < 0 || ny >= VoxelChunk::kSizeY) continue;
+            const BlockDef* nd = GetBlockDef(GetBlock(nx, ny, nz));
+            if (!nd) continue;
+
+            if (nd->isRedstoneRepeater && d[1] == 0) {
+                const std::uint16_t m = GetBlockMeta(nx, ny, nz);
+                const int facing = static_cast<int>(m & 0x03u);
+                constexpr int kFwd[4][2] = {{0, 1}, {-1, 0}, {0, -1}, {1, 0}};
+                if (d[0] == kFwd[facing][0] && d[2] == kFwd[facing][1]) {
+                    if (GetRedstonePower(nx, ny, nz) < 15) {
+                        setPower(nx, ny, nz, 15);
+                        q.push_back({nx, ny, nz, 15});
+                    }
+                }
+            } else if (nd->isRedstoneWire || nd->isRedstoneConductor) {
+                const std::uint8_t nextP = (curDef && curDef->isRedstonePowerSource)
+                    ? cur.power
+                    : static_cast<std::uint8_t>(cur.power - 1);
+                if (GetRedstonePower(nx, ny, nz) < nextP) {
+                    setPower(nx, ny, nz, nextP);
+                    q.push_back({nx, ny, nz, nextP});
+                }
+            }
+        }
+    }
+
+    for (const IVec3& p : affected) {
+        if (GetRedstonePower(p.x, p.y, p.z) == 0) {
+            const IVec2 cc = WorldToChunk(p.x, p.z);
+            if (VoxelChunk* ch = GetChunk(cc.x, cc.y)) {
+                ch->MarkSectionDirty(p.y);
+                MarkChunkAndNeighborsDirty(p.x, p.z, false);
+            }
+            if (outChanged) outChanged->push_back(p);
+        }
+    }
+}
+
+VoxelTickResult VoxelWorld::StepSimulationTickInternal(std::uint32_t randomTicksPerSection, bool collectRandomEvents) {
+    ++m_currentTick;
+    VoxelTickResult res;
+    res.currentTick = m_currentTick;
+
+    auto& dim = CurrentDim();
+    auto cmp = [](const ScheduledTickEntry& a, const ScheduledTickEntry& b) noexcept {
+        if (a.targetTick != b.targetTick) return a.targetTick > b.targetTick;
+        return a.priority > b.priority;
+    };
+
+    while (!dim.scheduledTicks.empty() && dim.scheduledTicks.front().targetTick <= m_currentTick) {
+        std::pop_heap(dim.scheduledTicks.begin(), dim.scheduledTicks.end(), cmp);
+        ScheduledTickEntry entry = std::move(dim.scheduledTicks.back());
+        dim.scheduledTicks.pop_back();
+
+        const BlockId id = GetBlock(entry.pos.x, entry.pos.y, entry.pos.z);
+        const std::uint16_t meta = GetBlockMeta(entry.pos.x, entry.pos.y, entry.pos.z);
+        res.scheduledEvents.push_back({entry.pos, id, meta, false, entry.tag});
+        if (entry.tag == "fluid") {
+            StepFluidAt(entry.pos.x, entry.pos.y, entry.pos.z, &res.fluidUpdated);
+        } else if (entry.tag == "redstone") {
+            UpdateRedstoneNetwork(entry.pos.x, entry.pos.y, entry.pos.z, &res.redstoneUpdated);
+        }
+    }
+
+    if (randomTicksPerSection > 0 && collectRandomEvents) {
+        for (const auto& kv : dim.chunks) {
+            const VoxelChunk& ch = *kv.second;
+            const int baseX = ch.cx * VoxelChunk::kSizeX;
+            const int baseZ = ch.cz * VoxelChunk::kSizeZ;
+            for (int sec = 0; sec < VoxelChunk::kSectionCount; ++sec) {
+                const auto& secPtr = ch.sections[static_cast<std::size_t>(sec)];
+                if (!secPtr || secPtr->nonAirCount == 0) continue; // 跳过空子区块
+                for (std::uint32_t k = 0; k < randomTicksPerSection; ++k) {
+                    const std::uint32_t r = NextFastRand(m_randomState);
+                    const int lx = static_cast<int>(r & 0x0Fu);
+                    const int lz = static_cast<int>((r >> 4) & 0x0Fu);
+                    const int sly = static_cast<int>((r >> 8) & 0x0Fu);
+                    const BlockId id = secPtr->blocks[VoxelSection::LocalIndex(lx, sly, lz)];
+                    if (id == kBlockAir) continue;
+                    const int ly = sec * VoxelChunk::kSectionHeight + sly;
+                    res.randomEvents.push_back({
+                        IVec3(baseX + lx, ly, baseZ + lz),
+                        id,
+                        ch.GetMeta(lx, ly, lz),
+                        true,
+                        {}
+                    });
+                }
+            }
+        }
+    }
+
+    return res;
+}
+
+VoxelTickResult VoxelWorld::StepSimulationTick(std::uint32_t randomTicksPerSection) {
+    return StepSimulationTickInternal(randomTicksPerSection, true);
+}
+
+VoxelStructure VoxelWorld::CaptureStructure(const IVec3& minPos, const IVec3& maxPos, const std::string& name) const {
+    const IVec3 lo = glm::min(minPos, maxPos);
+    const IVec3 hi = glm::max(minPos, maxPos);
+    VoxelStructure st;
+    st.name = name;
+    st.size = (hi - lo) + IVec3(1, 1, 1);
+
+    int curCx = std::numeric_limits<int>::max();
+    int curCz = std::numeric_limits<int>::max();
+    const VoxelChunk* curCh = nullptr;
+
+    for (int y = lo.y; y <= hi.y; ++y) {
+        if (y < 0 || y >= VoxelChunk::kSizeY) continue;
+        for (int z = lo.z; z <= hi.z; ++z) {
+            const int cz = kFloorDiv(z, VoxelChunk::kSizeZ);
+            const int lz = kFloorMod(z, VoxelChunk::kSizeZ);
+            for (int x = lo.x; x <= hi.x; ++x) {
+                const int cx = kFloorDiv(x, VoxelChunk::kSizeX);
+                if (cx != curCx || cz != curCz) {
+                    curCx = cx;
+                    curCz = cz;
+                    curCh = GetChunk(cx, cz);
+                }
+                if (!curCh) continue;
+                const int lx = kFloorMod(x, VoxelChunk::kSizeX);
+                const BlockId id = curCh->GetBlock(lx, y, lz);
+                const std::string be = curCh->blockEntities
+                    ? curCh->FindBlockEntityData(static_cast<std::uint32_t>(VoxelChunk::Index(lx, y, lz)))
+                    : std::string{};
+                if (id == kBlockAir && be.empty()) continue;
+                st.cells.push_back({IVec3(x - lo.x, y - lo.y, z - lo.z), id, curCh->GetMeta(lx, y, lz), be});
+            }
+        }
+    }
+    return st;
+}
+
+void VoxelWorld::StampStructure(
+    const IVec3& origin,
+    const VoxelStructure& structure,
+    int rotSteps90,
+    bool mirrorX,
+    bool mirrorZ,
+    bool skipAir
+) {
+    const int rot = ((rotSteps90 % 4) + 4) % 4;
+    const int sx = std::max(1, structure.size.x);
+    const int sz = std::max(1, structure.size.z);
+
+    BeginBulkEdit();
+    for (const auto& cell : structure.cells) {
+        if (skipAir && cell.blockId == kBlockAir) continue;
+        int x = mirrorX ? (sx - 1 - cell.offset.x) : cell.offset.x;
+        int z = mirrorZ ? (sz - 1 - cell.offset.z) : cell.offset.z;
+        int rx = x, rz = z;
+        if (rot == 1) { rx = sz - 1 - z; rz = x; }
+        else if (rot == 2) { rx = sx - 1 - x; rz = sz - 1 - z; }
+        else if (rot == 3) { rx = z; rz = sx - 1 - x; }
+
+        std::uint16_t rotatedMeta = cell.meta;
+        const BlockDef* def = GetBlockDef(cell.blockId);
+        if (def && def->shape == BlockShape::Stair) {
+            rotatedMeta = static_cast<std::uint16_t>((cell.meta & ~0x03u) | ((cell.meta + rot) & 0x03u));
+        }
+
+        const int wx = origin.x + rx;
+        const int wy = origin.y + cell.offset.y;
+        const int wz = origin.z + rz;
+        SetBlockState(wx, wy, wz, cell.blockId, rotatedMeta);
+        if (!cell.blockEntityJson.empty()) {
+            SetBlockEntityData(wx, wy, wz, cell.blockEntityJson);
+        }
+    }
+    EndBulkEdit(true);
+}
+
 std::vector<std::uint8_t> VoxelWorld::SerializeChunkRle(int cx, int cz) const {
     const VoxelChunk* ch = GetChunk(cx, cz);
     if (!ch) return {};
@@ -1004,30 +2867,139 @@ std::vector<std::uint8_t> VoxelWorld::SerializeChunkRle(int cx, int cz) const {
         out.insert(out.end(), p, p + sizeof(v));
     };
 
+    bool hasMeta = false;
+    for (int sec = 0; sec < VoxelChunk::kSectionCount && !hasMeta; ++sec) {
+        const auto& s = ch->sections[static_cast<std::size_t>(sec)];
+        if (!s || !s->meta) continue;
+        for (std::uint16_t m : *s->meta) {
+            if (m != 0) { hasMeta = true; break; }
+        }
+    }
+    bool uniformBiome = true;
+    const std::uint8_t b0 = ch->biomes[0];
+    for (std::uint8_t b : ch->biomes) {
+        if (b != b0) { uniformBiome = false; break; }
+    }
+    const bool hasBlockEntities = (ch->blockEntities != nullptr && !ch->blockEntities->empty());
+    // flags bit3 (0x08) 表示尾部附带 4 字节 CRC32 校验码
+    const std::uint8_t flags = static_cast<std::uint8_t>(
+        (hasMeta ? 1u : 0u) | (uniformBiome ? 2u : 0u) | (hasBlockEntities ? 4u : 0u) | 0x08u
+    );
+
     appendPod(kChunkMagic);
-    appendPod(kChunkVersion);
+    appendPod(kChunkVersionV2);
     appendPod(static_cast<std::int32_t>(cx));
     appendPod(static_cast<std::int32_t>(cz));
+    appendPod(flags);
 
-    std::size_t i = 0;
-    while (i < VoxelChunk::kVolume) {
-        const BlockId id = ch->blocks[i];
-        std::uint16_t run = 1;
-        while (i + run < VoxelChunk::kVolume && ch->blocks[i + run] == id && run < 65535u) {
-            ++run;
+    // 稀疏 Section 直跳式 RLE 编码（空 Section 整段以 kBlockAir 4096 计入游程）
+    BlockId curId = 0;
+    std::uint32_t curRun = 0;
+    bool hasRun = false;
+    auto pushBlockSpan = [&](BlockId id, std::uint32_t count) {
+        while (count > 0) {
+            if (!hasRun) {
+                curId = id;
+                curRun = std::min<std::uint32_t>(count, 65535u);
+                hasRun = true;
+                count -= curRun;
+            } else if (curId == id && curRun < 65535u) {
+                const std::uint32_t take = std::min<std::uint32_t>(count, 65535u - curRun);
+                curRun += take;
+                count -= take;
+            } else {
+                appendPod(curId);
+                appendPod(static_cast<std::uint16_t>(curRun));
+                hasRun = false;
+            }
         }
-        appendPod(id);
-        appendPod(run);
-        i += run;
+    };
+    for (int sec = 0; sec < VoxelChunk::kSectionCount; ++sec) {
+        const auto& s = ch->sections[static_cast<std::size_t>(sec)];
+        if (!s || s->nonAirCount == 0) {
+            pushBlockSpan(kBlockAir, static_cast<std::uint32_t>(VoxelSection::kVolume));
+        } else {
+            for (BlockId id : s->blocks) {
+                pushBlockSpan(id, 1u);
+            }
+        }
     }
+    if (hasRun) {
+        appendPod(curId);
+        appendPod(static_cast<std::uint16_t>(curRun));
+    }
+
+    if (hasMeta) {
+        std::uint16_t curMeta = 0;
+        std::uint32_t metaRun = 0;
+        bool hasMetaRun = false;
+        auto pushMetaSpan = [&](std::uint16_t mv, std::uint32_t count) {
+            while (count > 0) {
+                if (!hasMetaRun) {
+                    curMeta = mv;
+                    metaRun = std::min<std::uint32_t>(count, 65535u);
+                    hasMetaRun = true;
+                    count -= metaRun;
+                } else if (curMeta == mv && metaRun < 65535u) {
+                    const std::uint32_t take = std::min<std::uint32_t>(count, 65535u - metaRun);
+                    metaRun += take;
+                    count -= take;
+                } else {
+                    appendPod(curMeta);
+                    appendPod(static_cast<std::uint16_t>(metaRun));
+                    hasMetaRun = false;
+                }
+            }
+        };
+        for (int sec = 0; sec < VoxelChunk::kSectionCount; ++sec) {
+            const auto& s = ch->sections[static_cast<std::size_t>(sec)];
+            if (!s || !s->meta) {
+                pushMetaSpan(0u, static_cast<std::uint32_t>(VoxelSection::kVolume));
+            } else {
+                for (std::uint16_t mv : *s->meta) {
+                    pushMetaSpan(mv, 1u);
+                }
+            }
+        }
+        if (hasMetaRun) {
+            appendPod(curMeta);
+            appendPod(static_cast<std::uint16_t>(metaRun));
+        }
+    }
+
+    if (uniformBiome) {
+        appendPod(b0);
+    } else {
+        out.insert(out.end(), ch->biomes.begin(), ch->biomes.end());
+    }
+
+    if (hasBlockEntities) {
+        appendPod(static_cast<std::uint32_t>(ch->blockEntities->size()));
+        for (const auto& kv : *ch->blockEntities) {
+            appendPod(kv.first);
+            appendPod(static_cast<std::uint32_t>(kv.second.size()));
+            out.insert(out.end(), kv.second.begin(), kv.second.end());
+        }
+    }
+
+    const std::uint32_t crc = ComputeCrc32(out.data(), out.size());
+    appendPod(crc);
     return out;
 }
 
-bool VoxelWorld::DeserializeChunkRle(const std::uint8_t* data, std::size_t size, int* outCx, int* outCz) {
+bool VoxelWorld::DeserializeChunkRle(
+    const std::uint8_t* data,
+    std::size_t size,
+    int* outCx,
+    int* outCz,
+    bool deferLighting
+) {
     if (!data || size < 14) return false;
     std::size_t offset = 0;
+    std::size_t payloadEnd = size;
+
     auto readPod = [&](auto& v) -> bool {
-        if (offset + sizeof(v) > size) return false;
+        if (offset + sizeof(v) > payloadEnd) return false;
         std::memcpy(&v, data + offset, sizeof(v));
         offset += sizeof(v);
         return true;
@@ -1038,22 +3010,132 @@ bool VoxelWorld::DeserializeChunkRle(const std::uint8_t* data, std::size_t size,
     std::int32_t cx = 0;
     std::int32_t cz = 0;
     if (!readPod(magic) || !readPod(ver) || !readPod(cx) || !readPod(cz)) return false;
-    if (magic != kChunkMagic || ver != kChunkVersion) return false;
+    if (magic != kChunkMagic || (ver != kChunkVersionV1 && ver != kChunkVersionV2)) return false;
 
-    VoxelChunk& ch = GetOrCreateChunk(cx, cz);
+    std::uint8_t flags = 0;
+    if (ver == kChunkVersionV2) {
+        if (!readPod(flags)) return false;
+        if (flags & 0x08u) {
+            if (size < offset + 4) return false;
+            payloadEnd = size - 4;
+            std::uint32_t expectedCrc = 0;
+            std::memcpy(&expectedCrc, data + payloadEnd, 4);
+            if (ComputeCrc32(data, payloadEnd) != expectedCrc) {
+                return false;
+            }
+        }
+    }
+
+    // 事务化解析：先在临时对象完整校验解码，成功后才替换世界中的数据
+    auto tempChunk = std::make_unique<VoxelChunk>();
+    tempChunk->cx = cx;
+    tempChunk->cz = cz;
+    tempChunk->biomes.fill(0);
+
+    const std::size_t expectedVol = (ver == kChunkVersionV1) ? (16u * 128u * 16u) : VoxelChunk::kVolume;
     std::size_t writeIdx = 0;
-    while (offset < size && writeIdx < VoxelChunk::kVolume) {
+    while (offset < payloadEnd && writeIdx < expectedVol) {
         BlockId id = 0;
         std::uint16_t run = 0;
         if (!readPod(id) || !readPod(run)) return false;
-        if (writeIdx + run > VoxelChunk::kVolume) return false;
-        std::fill_n(ch.blocks.begin() + static_cast<std::ptrdiff_t>(writeIdx), run, id);
-        writeIdx += run;
+        if (run == 0 || writeIdx + run > expectedVol) return false;
+        if (id == kBlockAir) {
+            writeIdx += run;
+            continue;
+        }
+        std::uint32_t remaining = run;
+        while (remaining > 0) {
+            const int secIdx = static_cast<int>(writeIdx / VoxelSection::kVolume);
+            const std::size_t secOff = writeIdx % VoxelSection::kVolume;
+            const std::uint32_t take = static_cast<std::uint32_t>(std::min<std::size_t>(remaining, VoxelSection::kVolume - secOff));
+            VoxelSection& sec = tempChunk->EnsureSection(secIdx);
+            std::fill_n(sec.blocks.begin() + static_cast<std::ptrdiff_t>(secOff), take, id);
+            sec.nonAirCount = static_cast<std::uint16_t>(sec.nonAirCount + take);
+            if (IsRedstoneTrackedBlock(GetBlockDef(id))) {
+                for (std::uint32_t k = 0; k < take; ++k) {
+                    tempChunk->redstoneCells.push_back(static_cast<std::uint32_t>(writeIdx + k));
+                }
+            }
+            writeIdx += take;
+            remaining -= take;
+        }
     }
-    if (writeIdx != VoxelChunk::kVolume) return false;
+    if (writeIdx != expectedVol) return false;
 
-    ch.meshDirty = true;
-    RecomputeAllLighting();
+    if (ver == kChunkVersionV2) {
+        if (flags & 1u) {
+            std::size_t mIdx = 0;
+            while (offset < payloadEnd && mIdx < VoxelChunk::kVolume) {
+                std::uint16_t mv = 0;
+                std::uint16_t run = 0;
+                if (!readPod(mv) || !readPod(run)) return false;
+                if (run == 0 || mIdx + run > VoxelChunk::kVolume) return false;
+                if (mv == 0) {
+                    mIdx += run;
+                    continue;
+                }
+                std::uint32_t remaining = run;
+                while (remaining > 0) {
+                    const int secIdx = static_cast<int>(mIdx / VoxelSection::kVolume);
+                    const std::size_t secOff = mIdx % VoxelSection::kVolume;
+                    const std::uint32_t take = static_cast<std::uint32_t>(std::min<std::size_t>(remaining, VoxelSection::kVolume - secOff));
+                    VoxelSection& sec = tempChunk->EnsureSection(secIdx);
+                    if (!sec.meta) {
+                        sec.meta = std::make_unique<std::array<std::uint16_t, VoxelSection::kVolume>>();
+                        sec.meta->fill(0);
+                    }
+                    std::fill_n(sec.meta->begin() + static_cast<std::ptrdiff_t>(secOff), take, mv);
+                    mIdx += take;
+                    remaining -= take;
+                }
+            }
+            if (mIdx != VoxelChunk::kVolume) return false;
+        }
+        if (flags & 2u) {
+            std::uint8_t b0 = 0;
+            if (!readPod(b0)) return false;
+            tempChunk->biomes.fill(b0);
+        } else {
+            if (offset + tempChunk->biomes.size() > payloadEnd) return false;
+            std::memcpy(tempChunk->biomes.data(), data + offset, tempChunk->biomes.size());
+            offset += tempChunk->biomes.size();
+        }
+        if (flags & 4u) {
+            std::uint32_t beCount = 0;
+            if (!readPod(beCount)) return false;
+            if (beCount > 0) {
+                tempChunk->blockEntities = std::make_unique<std::unordered_map<std::uint32_t, std::string>>();
+                tempChunk->blockEntities->reserve(beCount);
+                for (std::uint32_t i = 0; i < beCount; ++i) {
+                    std::uint32_t idx = 0;
+                    std::uint32_t len = 0;
+                    if (!readPod(idx) || !readPod(len)) return false;
+                    if (offset + len > payloadEnd) return false;
+                    (*tempChunk->blockEntities)[idx] = std::string(reinterpret_cast<const char*>(data + offset), len);
+                    offset += len;
+                }
+            }
+        }
+    }
+
+    tempChunk->collisionDirty = true;
+    tempChunk->MarkAllSectionsDirty();
+
+    auto& dim = CurrentDim();
+    const std::uint64_t key = PackChunkKey(cx, cz);
+    if (auto it = dim.chunks.find(key); it != dim.chunks.end() && it->second) {
+        tempChunk->opaqueEntity = it->second->opaqueEntity;
+        tempChunk->cutoutEntity = it->second->cutoutEntity;
+        tempChunk->liquidEntity = it->second->liquidEntity;
+        tempChunk->emissiveEntity = it->second->emissiveEntity;
+    }
+    dim.chunks[key] = std::move(tempChunk);
+    m_cacheEpoch = NextGlobalCacheEpoch();
+    MarkChunkRingDirty(cx, cz);
+
+    if (!deferLighting) {
+        RecomputeLightingForChunk(cx, cz);
+    }
     if (outCx) *outCx = cx;
     if (outCz) *outCz = cz;
     return true;

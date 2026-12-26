@@ -1,12 +1,14 @@
 /**
  * @file ProjectConfig.cpp
- * @brief 游戏项目清单（.vipproj）JSON 序列化实现
+ * @brief 游戏项目清单（.vipproj）JSON 序列化实现（兼容 v1 与完整 v2 渲染参数）
  */
 
 #include "vipterra/runtime/ProjectConfig.h"
 #include "vipterra/core/FileSystem.h"
 
 #include <nlohmann/json.hpp>
+
+#include <algorithm>
 
 namespace vipterra {
 
@@ -20,6 +22,7 @@ Result ProjectConfig::LoadFromFile(const std::string& path, ProjectConfig& outCo
     }
     try {
         const Json j = Json::parse(text);
+        outConfig.configVersion = j.value("configVersion", 1);
         outConfig.name = j.value("name", outConfig.name);
         outConfig.version = j.value("version", outConfig.version);
         outConfig.entryScene = j.value("entryScene", outConfig.entryScene);
@@ -27,14 +30,61 @@ Result ProjectConfig::LoadFromFile(const std::string& path, ProjectConfig& outCo
         outConfig.windowWidth = j.value("windowWidth", outConfig.windowWidth);
         outConfig.windowHeight = j.value("windowHeight", outConfig.windowHeight);
         outConfig.vsync = j.value("vsync", outConfig.vsync);
+        outConfig.maxFps = j.value("maxFps", outConfig.maxFps);
+
         if (j.contains("render") && j["render"].is_object()) {
             const auto& r = j["render"];
-            outConfig.renderDefaults.enableShadows = r.value("enableShadows", outConfig.renderDefaults.enableShadows);
-            outConfig.renderDefaults.enableSSAO = r.value("enableSSAO", outConfig.renderDefaults.enableSSAO);
-            outConfig.renderDefaults.enableIBL = r.value("enableIBL", outConfig.renderDefaults.enableIBL);
-            outConfig.renderDefaults.exposure = r.value("exposure", outConfig.renderDefaults.exposure);
-            outConfig.renderDefaults.tonemapMode = static_cast<TonemapMode>(
-                r.value("tonemapMode", static_cast<int>(outConfig.renderDefaults.tonemapMode))
+            auto& d = outConfig.renderDefaults;
+            if (r.contains("qualityPreset")) {
+                const auto preset = static_cast<RenderQualityPreset>(
+                    std::clamp(r["qualityPreset"].get<int>(), 0, static_cast<int>(RenderQualityPreset::Custom))
+                );
+                if (preset != RenderQualityPreset::Custom) {
+                    ApplyQualityPreset(d, preset);
+                } else {
+                    d.qualityPreset = preset;
+                }
+            }
+            d.renderScale = std::clamp(r.value("renderScale", d.renderScale), 0.5f, 1.0f);
+            d.sharpenStrength = std::clamp(r.value("sharpenStrength", d.sharpenStrength), 0.0f, 1.0f);
+            d.enableDynamicResolution = r.value("enableDynamicResolution", d.enableDynamicResolution);
+            d.targetFrameMs = std::max(4.0f, r.value("targetFrameMs", d.targetFrameMs));
+
+            d.enableShadows = r.value("enableShadows", d.enableShadows);
+            d.shadowMapResolution = r.value("shadowMapResolution", d.shadowMapResolution);
+            d.csmCascadeCount = std::clamp(r.value("csmCascadeCount", d.csmCascadeCount), 1, 4);
+            d.shadowOrthoSize = r.value("shadowOrthoSize", d.shadowOrthoSize);
+            d.shadowBias = r.value("shadowBias", d.shadowBias);
+            d.csmBiasScale = r.value("csmBiasScale", d.csmBiasScale);
+
+            d.enableSSAO = r.value("enableSSAO", d.enableSSAO);
+            d.ssaoHalfResolution = r.value("ssaoHalfResolution", d.ssaoHalfResolution);
+            d.ssaoSampleCount = std::clamp(r.value("ssaoSampleCount", d.ssaoSampleCount), 4, 64);
+            d.ssaoRadius = r.value("ssaoRadius", d.ssaoRadius);
+            d.ssaoBias = r.value("ssaoBias", d.ssaoBias);
+            d.ssaoPower = r.value("ssaoPower", d.ssaoPower);
+            d.ssaoStrength = r.value("ssaoStrength", d.ssaoStrength);
+
+            d.enableIBL = r.value("enableIBL", d.enableIBL);
+            d.iblIntensity = r.value("iblIntensity", d.iblIntensity);
+            d.drawSkybox = r.value("drawSkybox", d.drawSkybox);
+
+            d.enableBloom = r.value("enableBloom", d.enableBloom);
+            d.bloomThreshold = r.value("bloomThreshold", d.bloomThreshold);
+            d.bloomIntensity = r.value("bloomIntensity", d.bloomIntensity);
+            d.vignetteIntensity = r.value("vignetteIntensity", d.vignetteIntensity);
+
+            d.enableFog = r.value("enableFog", d.enableFog);
+            d.fogDensity = r.value("fogDensity", d.fogDensity);
+            d.fogStart = r.value("fogStart", d.fogStart);
+            d.fogHeightFalloff = r.value("fogHeightFalloff", d.fogHeightFalloff);
+
+            d.exposure = r.value("exposure", d.exposure);
+            d.gamma = r.value("gamma", d.gamma);
+            d.saturation = r.value("saturation", d.saturation);
+            d.contrast = r.value("contrast", d.contrast);
+            d.tonemapMode = static_cast<TonemapMode>(
+                r.value("tonemapMode", static_cast<int>(d.tonemapMode))
             );
         }
         return Result::Ok();
@@ -44,8 +94,10 @@ Result ProjectConfig::LoadFromFile(const std::string& path, ProjectConfig& outCo
 }
 
 Result ProjectConfig::SaveToFile(const std::string& path, const ProjectConfig& cfg) {
+    const auto& d = cfg.renderDefaults;
     Json j;
     j["format"] = "vipterra.project";
+    j["configVersion"] = 2;
     j["name"] = cfg.name;
     j["version"] = cfg.version;
     j["entryScene"] = cfg.entryScene;
@@ -53,15 +105,46 @@ Result ProjectConfig::SaveToFile(const std::string& path, const ProjectConfig& c
     j["windowWidth"] = cfg.windowWidth;
     j["windowHeight"] = cfg.windowHeight;
     j["vsync"] = cfg.vsync;
+    j["maxFps"] = cfg.maxFps;
     j["render"] = {
-        {"enableShadows", cfg.renderDefaults.enableShadows},
-        {"enableSSAO", cfg.renderDefaults.enableSSAO},
-        {"enableIBL", cfg.renderDefaults.enableIBL},
-        {"exposure", cfg.renderDefaults.exposure},
-        {"tonemapMode", static_cast<int>(cfg.renderDefaults.tonemapMode)}
+        {"qualityPreset", static_cast<int>(d.qualityPreset)},
+        {"renderScale", d.renderScale},
+        {"sharpenStrength", d.sharpenStrength},
+        {"enableDynamicResolution", d.enableDynamicResolution},
+        {"targetFrameMs", d.targetFrameMs},
+        {"enableShadows", d.enableShadows},
+        {"shadowMapResolution", d.shadowMapResolution},
+        {"csmCascadeCount", d.csmCascadeCount},
+        {"shadowOrthoSize", d.shadowOrthoSize},
+        {"shadowBias", d.shadowBias},
+        {"csmBiasScale", d.csmBiasScale},
+        {"enableSSAO", d.enableSSAO},
+        {"ssaoHalfResolution", d.ssaoHalfResolution},
+        {"ssaoSampleCount", d.ssaoSampleCount},
+        {"ssaoRadius", d.ssaoRadius},
+        {"ssaoBias", d.ssaoBias},
+        {"ssaoPower", d.ssaoPower},
+        {"ssaoStrength", d.ssaoStrength},
+        {"enableIBL", d.enableIBL},
+        {"iblIntensity", d.iblIntensity},
+        {"drawSkybox", d.drawSkybox},
+        {"enableBloom", d.enableBloom},
+        {"bloomThreshold", d.bloomThreshold},
+        {"bloomIntensity", d.bloomIntensity},
+        {"vignetteIntensity", d.vignetteIntensity},
+        {"enableFog", d.enableFog},
+        {"fogDensity", d.fogDensity},
+        {"fogStart", d.fogStart},
+        {"fogHeightFalloff", d.fogHeightFalloff},
+        {"exposure", d.exposure},
+        {"gamma", d.gamma},
+        {"saturation", d.saturation},
+        {"contrast", d.contrast},
+        {"tonemapMode", static_cast<int>(d.tonemapMode)}
     };
-    if (!FileSystem::WriteTextFile(path, j.dump(2))) {
-        return Result::Fail("写入项目配置文件失败: " + path);
+    const std::string resolved = FileSystem::ResolveWritePath(path);
+    if (!FileSystem::WriteTextFile(resolved, j.dump(2))) {
+        return Result::Fail("写入项目配置文件失败: " + resolved);
     }
     return Result::Ok();
 }

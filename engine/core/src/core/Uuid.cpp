@@ -1,13 +1,11 @@
 /**
  * @file Uuid.cpp
- * @brief 64 位随机 UUID 生成与序列化实现
+ * @brief 64 位随机 UUID 生成与零流分配十六进制转换实现
  */
 
 #include "vipterra/core/Uuid.h"
 
-#include <iomanip>
 #include <random>
-#include <sstream>
 
 namespace vipterra {
 
@@ -23,15 +21,39 @@ Uuid Uuid::Generate() {
 Uuid Uuid::FromHexString(const std::string& hex) {
     if (hex.empty()) return Uuid(0);
     std::uint64_t val = 0;
-    std::istringstream iss(hex);
-    iss >> std::hex >> val;
+    std::size_t i = 0;
+    while (i < hex.size() && (hex[i] == ' ' || hex[i] == '\t')) {
+        ++i;
+    }
+    if (i + 1 < hex.size() && hex[i] == '0' && (hex[i + 1] == 'x' || hex[i + 1] == 'X')) {
+        i += 2;
+    }
+    for (; i < hex.size(); ++i) {
+        const char ch = hex[i];
+        std::uint64_t nibble = 0;
+        if (ch >= '0' && ch <= '9') {
+            nibble = static_cast<std::uint64_t>(ch - '0');
+        } else if (ch >= 'a' && ch <= 'f') {
+            nibble = static_cast<std::uint64_t>(ch - 'a' + 10);
+        } else if (ch >= 'A' && ch <= 'F') {
+            nibble = static_cast<std::uint64_t>(ch - 'A' + 10);
+        } else {
+            break;
+        }
+        val = (val << 4) | nibble;
+    }
     return Uuid(val);
 }
 
 std::string Uuid::ToHexString() const {
-    std::ostringstream oss;
-    oss << std::hex << std::setfill('0') << std::setw(16) << m_value;
-    return oss.str();
+    static constexpr char kHexDigits[] = "0123456789abcdef";
+    char buf[16];
+    std::uint64_t v = m_value;
+    for (int i = 15; i >= 0; --i) {
+        buf[i] = kHexDigits[v & 0xFu];
+        v >>= 4;
+    }
+    return std::string(buf, 16);
 }
 
 } // namespace vipterra

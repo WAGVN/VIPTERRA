@@ -50,7 +50,7 @@ bool ImGuiNvrhiBackend::Initialize(nvrhi::IDevice* device, nvrhi::Format renderT
     io.BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
 
     m_initialized = true;
-    VIPTERRA_LOG_INFO("ImGuiNvrhi", "自研 NVRHI Dear ImGui 渲染后端初始化完成");
+    VIPTERRA_LOG_INFO("ImGuiNvrhi", "Custom NVRHI Dear ImGui render backend initialized");
     return true;
 }
 
@@ -58,7 +58,7 @@ bool ImGuiNvrhiBackend::CreatePipeline(nvrhi::Format format) {
     m_vs = ShaderCompiler::CreateShaderFromFile(m_device, "engine://shaders/imgui.vert", ShaderStage::Vertex);
     m_ps = ShaderCompiler::CreateShaderFromFile(m_device, "engine://shaders/imgui.frag", ShaderStage::Fragment);
     if (!m_vs || !m_ps) {
-        VIPTERRA_LOG_ERROR("ImGuiNvrhi", "ImGui 着色器编译失败");
+        VIPTERRA_LOG_ERROR("ImGuiNvrhi", "ImGui shader compilation failed");
         return false;
     }
 
@@ -131,7 +131,8 @@ bool ImGuiNvrhiBackend::CreateFontTexture() {
 
 ImTextureID ImGuiNvrhiBackend::RegisterTexture(nvrhi::ITexture* texture) {
     if (!texture) return static_cast<ImTextureID>(0);
-    if (m_textureBindingCache.find(texture) == m_textureBindingCache.end()) {
+    auto it = m_textureBindingCache.find(texture);
+    if (it == m_textureBindingCache.end()) {
         nvrhi::BindingSetHandle bs = m_device->createBindingSet(
             nvrhi::BindingSetDesc()
                 .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, m_constantBuffer))
@@ -139,9 +140,27 @@ ImTextureID ImGuiNvrhiBackend::RegisterTexture(nvrhi::ITexture* texture) {
                 .addItem(nvrhi::BindingSetItem::Texture_SRV(2, texture)),
             m_bindingLayout
         );
-        m_textureBindingCache.emplace(texture, bs);
+        m_textureBindingCache.emplace(texture, CachedBindingEntry{bs, m_frameCounter});
+    } else {
+        it->second.lastUsedFrame = m_frameCounter;
     }
     return reinterpret_cast<ImTextureID>(texture);
+}
+
+void ImGuiNvrhiBackend::UnregisterTexture(nvrhi::ITexture* texture) {
+    if (!texture || texture == m_fontTexture.Get()) return;
+    m_textureBindingCache.erase(texture);
+    m_targetFbs.erase(texture);
+}
+
+void ImGuiNvrhiBackend::ClearTextureBindingCache() {
+    for (auto it = m_textureBindingCache.begin(); it != m_textureBindingCache.end();) {
+        if (it->first != m_fontTexture.Get()) {
+            it = m_textureBindingCache.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void ImGuiNvrhiBackend::RenderDrawData(ImDrawData* drawData, nvrhi::ITexture* targetTexture) {
@@ -152,8 +171,9 @@ void ImGuiNvrhiBackend::RenderDrawData(ImDrawData* drawData, nvrhi::ITexture* ta
     if (fbWidth <= 0 || fbHeight <= 0 || drawData->TotalVtxCount == 0 || drawData->TotalIdxCount == 0) {
         return;
     }
+    ++m_frameCounter;
 
-    // 交换链格式变动时重建管线
+    // 交换链格式变动时重建管线（清空全部绑定缓存以匹配新布局）
     const auto targetFormat = targetTexture->getDesc().format;
     if (targetFormat != m_targetFormat) {
         m_targetFormat = targetFormat;
@@ -180,10 +200,10 @@ void ImGuiNvrhiBackend::RenderDrawData(ImDrawData* drawData, nvrhi::ITexture* ta
         );
     }
 
-    std::vector<ImDrawVert> vtxUpload(static_cast<std::size_t>(drawData->TotalVtxCount));
-    std::vector<ImDrawIdx> idxUpload(static_cast<std::size_t>(drawData->TotalIdxCount));
-    ImDrawVert* vtxDst = vtxUpload.data();
-    ImDrawIdx* idxDst = idxUpload.data();
+    m_vtxUpload.resize(static_cast<std::size_t>(drawData->TotalVtxCount));
+    m_idxUpload.resize(static_cast<std::size_t>(drawData->TotalIdxCount));
+    ImDrawVert* vtxDst = m_vtxUpload.data();
+    ImDrawIdx* idxDst = m_idxUpload.data();
     for (int n = 0; n < drawData->CmdListsCount; ++n) {
         const ImDrawList* cl = drawData->CmdLists[n];
         std::memcpy(vtxDst, cl->VtxBuffer.Data, static_cast<std::size_t>(cl->VtxBuffer.Size) * sizeof(ImDrawVert));
@@ -195,8 +215,8 @@ void ImGuiNvrhiBackend::RenderDrawData(ImDrawData* drawData, nvrhi::ITexture* ta
     if (!m_cmdList) m_cmdList = m_device->createCommandList();
     m_cmdList->open();
     nvrhi::CommandListHandle cmd = m_cmdList;
-    cmd->writeBuffer(m_vertexBuffer, vtxUpload.data(), reqVbSize);
-    cmd->writeBuffer(m_indexBuffer, idxUpload.data(), reqIbSize);
+    cmd->writeBuffer(m_vertexBuffer, m_vtxUpload.data(), reqVbSize);
+    cmd->writeBuffer(m_indexBuffer, m_idxUpload.data(), reqIbSize);
 
     // 正交投影映射到 NVRHI NDC（NVRHI 对齐 D3D 约定：y=+1 为屏幕顶部，y=-1 为屏幕底部）
     // 将 ImGui 屏幕坐标 (0,0)=左上、(W,H)=右下 正确映射至 (-1,+1) .. (+1,-1)
@@ -207,10 +227,12 @@ void ImGuiNvrhiBackend::RenderDrawData(ImDrawData* drawData, nvrhi::ITexture* ta
     ubo.translate[1] = 1.0f - drawData->DisplayPos.y * ubo.scale[1];
     cmd->writeBuffer(m_constantBuffer, &ubo, sizeof(ubo));
 
-    auto& fb = m_targetFbs[targetTexture];
-    if (!fb) {
-        fb = m_device->createFramebuffer(nvrhi::FramebufferDesc().addColorAttachment(targetTexture));
+    auto& fbEntry = m_targetFbs[targetTexture];
+    if (!fbEntry.fb) {
+        fbEntry.fb = m_device->createFramebuffer(nvrhi::FramebufferDesc().addColorAttachment(targetTexture));
     }
+    fbEntry.lastUsedFrame = m_frameCounter;
+    nvrhi::FramebufferHandle fb = fbEntry.fb;
     const ImVec2 clipOff = drawData->DisplayPos;
     const ImVec2 clipScale = drawData->FramebufferScale;
 
@@ -233,7 +255,7 @@ void ImGuiNvrhiBackend::RenderDrawData(ImDrawData* drawData, nvrhi::ITexture* ta
             auto* tex = reinterpret_cast<nvrhi::ITexture*>(pcmd.GetTexID());
             if (!tex) tex = m_fontTexture.Get();
             RegisterTexture(tex);
-            auto bs = m_textureBindingCache[tex];
+            auto bs = m_textureBindingCache[tex].bindingSet;
 
             nvrhi::GraphicsState state;
             state.pipeline = m_pipeline;
@@ -259,6 +281,22 @@ void ImGuiNvrhiBackend::RenderDrawData(ImDrawData* drawData, nvrhi::ITexture* ta
 
     cmd->close();
     m_device->executeCommandList(cmd);
+
+    // 帧末回收超过飞行窗口且未再使用的临时纹理绑定与 Framebuffer，彻底杜绝视口 Resize 显存泄漏
+    for (auto it = m_textureBindingCache.begin(); it != m_textureBindingCache.end();) {
+        if (it->first != m_fontTexture.Get() && (m_frameCounter - it->second.lastUsedFrame) > 3u) {
+            it = m_textureBindingCache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = m_targetFbs.begin(); it != m_targetFbs.end();) {
+        if ((m_frameCounter - it->second.lastUsedFrame) > 8u) {
+            it = m_targetFbs.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void ImGuiNvrhiBackend::ClearFramebufferCache() {

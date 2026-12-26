@@ -1,0 +1,16 @@
+{
+  "format": "vipterra.project",
+  "name": "MiniCraft - Early Edition",
+  "version": "0.1.0",
+  "entryScene": "assets/scenes/main.vscene",
+  "windowWidth": 1280,
+  "windowHeight": 720,
+  "vsync": true,
+  "render": {
+    "enableShadows": true,
+    "enableSSAO": true,
+    "enableIBL": true,
+    "exposure": 1.05,
+    "tonemapMode": 0
+  }
+}

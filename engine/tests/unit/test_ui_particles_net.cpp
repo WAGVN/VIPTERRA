@@ -232,4 +232,44 @@ TEST_CASE("NetworkManager UDP loopback 1 Server + 2 Clients, 24KB Reliable fragm
     REQUIRE(rHit.hit);
     CHECK(rHit.networkId == 77u);
     CHECK(rHit.headshot);
+
+    // 5. 回归校验（W-01 / W-11）：连续 2×64 KiB（120 分片）可靠传输、确认窗口完全清零与超时断线回收
+    {
+        std::vector<std::uint8_t> maxPayload(65536u);
+        for (std::size_t i = 0; i < maxPayload.size(); ++i) {
+            maxPayload[i] = static_cast<std::uint8_t>((i * 73u + 19u) & 0xFFu);
+        }
+        REQUIRE(c1.SendToServer(NetChannel::ReliableOrdered, maxPayload.data(), maxPayload.size()));
+        REQUIRE(c1.SendToServer(NetChannel::ReliableOrdered, maxPayload.data(), maxPayload.size()));
+
+        std::vector<std::vector<std::uint8_t>> rxPackets;
+        for (int i = 0; i < 80; ++i) {
+            server.Poll(0.016f);
+            c1.Poll(0.016f);
+            c2.Poll(0.016f);
+            for (auto& ev : server.DrainEvents()) {
+                if (ev.type == NetEventType::Packet && ev.channel == NetChannel::ReliableOrdered) {
+                    rxPackets.push_back(std::move(ev.payload));
+                }
+            }
+            if (rxPackets.size() == 2 && c1.GetUnackedCount(0) == 0) break;
+        }
+        REQUIRE(rxPackets.size() == 2);
+        CHECK(rxPackets[0] == maxPayload);
+        CHECK(rxPackets[1] == maxPayload);
+        CHECK(c1.GetUnackedCount(0) == 0u);
+
+        // 停止 c2 轮询并推进服务器超时，验证死连接被自动回收
+        server.SetPeerTimeoutSeconds(0.5f);
+        for (int i = 0; i < 40; ++i) {
+            server.Poll(0.02f);
+            c1.Poll(0.02f);
+        }
+        bool sawDisconnect = false;
+        for (const auto& ev : server.DrainEvents()) {
+            if (ev.type == NetEventType::Disconnected) sawDisconnect = true;
+        }
+        CHECK(sawDisconnect);
+        CHECK(server.GetConnectedPeerCount() == 1u);
+    }
 }

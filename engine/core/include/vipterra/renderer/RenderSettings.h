@@ -1,11 +1,12 @@
 #pragma once
 /**
  * @file RenderSettings.h
- * @brief 渲染管线全局参数与逐帧统计数据
+ * @brief 渲染管线全局参数、画质预设与逐帧统计数据（含 4 级级联阴影、SSAO、IBL、渲染缩放与后处理）
  */
 
 #include "vipterra/core/Types.h"
 
+#include <algorithm>
 #include <cstdint>
 
 namespace vipterra {
@@ -16,13 +17,39 @@ enum class TonemapMode : std::uint8_t {
     Neutral  = 2
 };
 
+/// 天空盒渲染模式（HDRI 立方体贴图 / 程序化昼夜大气天空）
+enum class SkyMode : std::uint8_t {
+    HdriCubemap          = 0,
+    ProceduralAtmosphere = 1
+};
+
+/// 内置渲染画质预设（一键缩放阴影分辨率、级联数、SSAO 与内部分辨率缩放）
+enum class RenderQualityPreset : std::uint8_t {
+    Low    = 0,
+    Medium = 1,
+    High   = 2,
+    Ultra  = 3,
+    Custom = 4
+};
+
 struct RenderSettings {
+    RenderQualityPreset qualityPreset = RenderQualityPreset::High;
+    float renderScale = 1.0f;            // [0.5..1.0] 3D 场景内部渲染缩放（UI 与交换链维持原生分辨率）
+    float sharpenStrength = 0.0f;        // [0.0..1.0] 轻量对比自适应锐化强度（CAS）
+    bool enableDynamicResolution = false;
+    float targetFrameMs = 16.67f;
+
     bool enableShadows = true;
     std::uint32_t shadowMapResolution = 2048;
+    int csmCascadeCount = 4;             // [1..4] 阴影级联数量
     float shadowOrthoSize = 22.0f;
     float shadowBias = 0.002f;
+    Vec4 csmSplitDistances{16.0f, 50.0f, 130.0f, 280.0f};
+    float csmBiasScale = 1.0f;
 
     bool enableSSAO = true;
+    bool ssaoHalfResolution = true;
+    int ssaoSampleCount = 16;
     float ssaoRadius = 0.65f;
     float ssaoBias = 0.025f;
     float ssaoPower = 1.6f;
@@ -32,9 +59,27 @@ struct RenderSettings {
     float iblIntensity = 1.0f;
     bool drawSkybox = true;
 
+    // 程序化大气昼夜天空与动态风场
+    SkyMode skyMode = SkyMode::HdriCubemap;
+    float skyTimeOfDay = 0.25f; // [0..1] 0=黎明, 0.25=正午, 0.5=黄昏, 0.75=午夜
+    Vec3 sunDirection{0.45f, 0.82f, 0.35f}; // 指向太阳的单位方向
+    Vec3 skyZenithColor{0.18f, 0.44f, 0.88f};
+    Vec3 skyHorizonColor{0.68f, 0.82f, 0.96f};
+    Vec3 skyGroundColor{0.22f, 0.25f, 0.28f};
+    Vec3 sunColor{1.0f, 0.95f, 0.84f};
+    float cloudCoverage = 0.45f;
+    float cloudSpeed = 0.02f;
+    float starIntensity = 0.8f;
+    float skyLightMultiplier = 1.0f; // 全局动态天光倍率（供昼夜循环与体素世界联动）
+    Vec3 voxelGrassTint{1.0f, 1.0f, 1.0f};
+    Vec3 voxelLeavesTint{1.0f, 1.0f, 1.0f};
+    Vec2 windDirection{1.0f, 0.3f};
+
     TonemapMode tonemapMode = TonemapMode::ACES;
     float exposure = 0.95f;
     float gamma = 2.2f;
+    float saturation = 1.0f;
+    float contrast = 1.0f;
 
     // 大气距离/高度雾效
     bool enableFog = false;
@@ -54,13 +99,75 @@ struct RenderSettings {
     bool drawColliders = false;
 };
 
+/// 根据画质预设同步各子通道开关与缩放系数
+inline void ApplyQualityPreset(RenderSettings& s, RenderQualityPreset preset) {
+    s.qualityPreset = preset;
+    switch (preset) {
+        case RenderQualityPreset::Low:
+            s.shadowMapResolution = 1024;
+            s.csmCascadeCount = 2;
+            s.enableSSAO = false;
+            s.ssaoHalfResolution = true;
+            s.ssaoSampleCount = 8;
+            s.enableBloom = false;
+            s.renderScale = 0.75f;
+            break;
+        case RenderQualityPreset::Medium:
+            s.shadowMapResolution = 1024;
+            s.csmCascadeCount = 3;
+            s.enableSSAO = true;
+            s.ssaoHalfResolution = true;
+            s.ssaoSampleCount = 8;
+            s.enableBloom = true;
+            s.renderScale = 0.85f;
+            break;
+        case RenderQualityPreset::High:
+            s.shadowMapResolution = 2048;
+            s.csmCascadeCount = 4;
+            s.enableSSAO = true;
+            s.ssaoHalfResolution = true;
+            s.ssaoSampleCount = 16;
+            s.enableBloom = true;
+            s.renderScale = 1.0f;
+            break;
+        case RenderQualityPreset::Ultra:
+            s.shadowMapResolution = 2048;
+            s.csmCascadeCount = 4;
+            s.enableSSAO = true;
+            s.ssaoHalfResolution = false;
+            s.ssaoSampleCount = 24;
+            s.enableBloom = true;
+            s.renderScale = 1.0f;
+            break;
+        case RenderQualityPreset::Custom:
+        default:
+            s.renderScale = std::clamp(s.renderScale, 0.5f, 1.0f);
+            s.csmCascadeCount = std::clamp(s.csmCascadeCount, 1, 4);
+            break;
+    }
+}
+
 struct RenderStats {
-    std::uint32_t drawCalls = 0;
+    std::uint32_t drawCalls = 0;       // 全管线总绘制调用（含阴影/深度/主通道/后处理/UI）
+    std::uint32_t shadowDrawCalls = 0;
+    std::uint32_t depthDrawCalls = 0;
+    std::uint32_t mainDrawCalls = 0;
+    std::uint32_t postUiDrawCalls = 0;
     std::uint32_t triangleCount = 0;
     std::uint32_t visibleMeshCount = 0;
     std::uint32_t lightCount = 0;
     std::uint32_t viewportWidth = 0;
     std::uint32_t viewportHeight = 0;
+    std::uint32_t gpuUploadsThisFrame = 0;
+    std::uint32_t pendingRetiredResources = 0;
+    float cpuRenderMs = 0.0f;
+    float gpuTotalMs = 0.0f;
+    float gpuShadowMs = 0.0f;
+    float gpuDepthNormalMs = 0.0f;
+    float gpuSsaoMs = 0.0f;
+    float gpuMainPbrMs = 0.0f;
+    float gpuPostMs = 0.0f;
+    float gpuUiMs = 0.0f;
 };
 
 /// 外部覆盖视图（例如编辑器自由漫游相机）

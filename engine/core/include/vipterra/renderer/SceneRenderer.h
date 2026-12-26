@@ -3,13 +3,12 @@
  * @file SceneRenderer.h
  * @brief VIPTERRA 生产级 3D 前向 PBR 渲染器
  * @details
- *  每帧完整执行 6 个标准渲染 Pass：
- *   1. Shadow Pass        （2048² D32F 方向光软阴影贴图 + Texel Snapping）
- *   2. Depth-Normal Pass  （视图空间法线 RGBA16F + 硬件深度 D32F）
- *   3. SSAO + Blur Pass   （32 样本半球核 + 随机旋转噪声 + 法线双边滤波）
- *   4. HDR PBR Pass       （Cook-Torrance GGX + IBL + 多光源 + Poisson PCF + 透明排序）
- *   5. Skybox & DebugDraw （环境天空盒 + 网格/碰撞体/3D Gizmo 叠加）
- *   6. Tone Mapping Pass  （ACES / Reinhard / Neutral + 曝光 + Gamma -> RGBA8 LDR）
+ *  性能优化架构：
+ *   1. 44 字节紧凑 GPU 顶点格式（RGB32 pos + RGBA16_SNORM normal + RG32 uv + RGBA8 TBN/Skin/Color）
+ *   2. ObjectSSBO + BoneSSBO + 16 字节 PushConstants，消除单物件逐帧 UBO 重写与描述符切换
+ *   3. 4 层 Texture2DArray CSM 级联阴影 + Hardware Compare PCF + 远景级联跳帧缓存
+ *   4. 紧凑渲染目标（R10G10B10A2 法线 / R8 SSAO / R11G11B10 HDR）按需懒分配 + RenderScale + CAS 锐化
+ *   5. 自动静态合批实例化（>= 4 个同材质静态网格）+ TerrainPatch 视锥裁剪 + 多光源视锥 Top-16 优先裁剪
  */
 
 #include "vipterra/asset/AssetManager.h"
@@ -23,8 +22,10 @@
 
 #include <nvrhi/nvrhi.h>
 #include <array>
+#include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace vipterra {
 
@@ -39,7 +40,7 @@ public:
     bool Initialize(VulkanContext* context, AssetManager* assets, std::uint32_t width, std::uint32_t height);
     void Shutdown();
 
-    /// 动态调整视口分辨率（自动重建 HDR/LDR/深度/法线/SSAO 全部中间目标）
+    /// 动态调整视口输出分辨率（自动重建 LDR 与按比例缩放的场景中间渲染目标）
     bool Resize(std::uint32_t width, std::uint32_t height);
 
     /// 加载并烘焙指定 Poly Haven HDRI 环境贴图
@@ -57,8 +58,8 @@ public:
     /// 获取最终色调映射后的 RGBA8 LDR 视口纹理（可直接供编辑器 ImGui::Image 显示或 Blit 到交换链）
     nvrhi::TextureHandle GetOutputTexture() const noexcept { return m_ldrColorTex; }
 
-    /// 获取当前渲染的深度纹理（或 SSAO 纹理，便于调试检验）
-    nvrhi::TextureHandle GetSsaoTexture() const noexcept { return m_ssaoBlurTex; }
+    /// 获取当前渲染的 SSAO 纹理（SSAO 关闭时返回 1x1 白色占位纹理）
+    nvrhi::TextureHandle GetSsaoTexture() const noexcept { return m_ssaoBlurTex ? m_ssaoBlurTex : m_whiteTex; }
 
     /// 将最终渲染结果复制（或全屏绘制）到交换链后备缓冲区
     void CopyToBackBuffer(nvrhi::ITexture* backBuffer);
@@ -68,6 +69,17 @@ public:
 
     /// 使指定纹理的 GPU 缓存失效（供运行时重绘体素图集或地形权重贴图）
     void InvalidateTexture(const std::string& key);
+
+    /// 原地更新同尺寸 RGBA8 纹理像素内容（尺寸与格式一致时不重建纹理与 BindingSet）
+    void UpdateTextureInPlace(const std::string& key, const ImageDataRGBA8& img, bool hwSrgb);
+
+    /// 原地更新单通道 R8_UNORM 字体字形图集纹理（节省 75% 显存与上传带宽）
+    void UpdateAlpha8TextureInPlace(
+        const std::string& key,
+        int width,
+        int height,
+        const std::uint8_t* alphaPixels
+    );
 
     /// 清理交换链后备缓冲帧缓存（交换链重建或退出前调用）
     void ClearBackBufferCache();
@@ -82,33 +94,76 @@ public:
     const RenderSettings& GetSettings() const noexcept { return m_settings; }
     const RenderStats& GetStats() const noexcept { return m_stats; }
     const std::string& GetActiveHdriPath() const noexcept { return m_ibl.sourceHdriPath; }
+    void SetElapsedTime(double elapsedSeconds) noexcept { m_elapsedTime = static_cast<float>(elapsedSeconds); }
 
-    /// 生成 Vulkan 兼容的右手透视投影矩阵（depth [0,1] 且翻转 Y 以保持 CCW 正面）
+    /// 生成 Vulkan 兼容的右手透视投影矩阵与正交投影矩阵
     static Mat4 BuildVulkanPerspective(float fovDegrees, float aspect, float nearPlane, float farPlane);
     static Mat4 BuildVulkanOrtho(float left, float right, float bottom, float top, float nearPlane, float farPlane);
 
 private:
+    /// GPU 紧凑 PBR 顶点布局（44 字节，相比 80 字节 CPU 顶点降低 45% 显存与带宽）
+    struct GpuVertex {
+        float position[3];
+        std::int16_t normal[4];  // RGBA16_SNORM
+        float texCoord[2];
+        std::int8_t tangent[4];  // RGBA8_SNORM
+        std::uint8_t joints[4];  // RGBA8_UINT
+        std::uint8_t weights[4]; // RGBA8_UNORM
+        std::uint8_t color[4];   // RGBA8_UNORM
+    };
+    static_assert(sizeof(GpuVertex) == 44, "GpuVertex must be exactly 44 bytes");
+
+    /// GPU 逐物件参数块（256 字节 std430，由 ObjectSSBO[pc.x] 读取）
+    struct ObjectGpuData {
+        Mat4 model{1.0f};
+        Vec4 baseColorFactor{1.0f};
+        Vec4 materialParams{0.0f, 0.5f, 1.0f, 1.0f};
+        Vec4 emissiveAlpha{0.0f, 0.0f, 0.0f, 0.5f};
+        Vec4 texFlags{0.0f};
+        Vec4 extraFlags{0.0f};
+        Vec4 uvTransform{1.0f, 1.0f, 0.0f, 0.0f};
+        Vec4 styleParams{0.0f};
+        Vec4 toonShadowParams{0.58f, 0.52f, 0.66f, 1.8f};
+        Vec4 rimParams{1.0f, 0.96f, 0.90f, 3.5f};
+        Vec4 waterRimExtra{0.45f, 1.0f, 1.0f, 0.0f};
+        Vec4 outlineColor{0.12f, 0.09f, 0.14f, 1.0f};
+        Vec4 voxelFlags{0.0f};
+    };
+    static_assert(sizeof(ObjectGpuData) == 256, "ObjectGpuData must match GLSL std430 256 bytes");
+
+    struct InstanceGpuData {
+        Mat4 model{1.0f};
+        Vec4 color{1.0f};
+    };
+    static_assert(sizeof(InstanceGpuData) == 80, "InstanceGpuData must be 80 bytes");
+
+    struct DrawPushConstants {
+        std::uint32_t objectIdx = 0;
+        std::uint32_t boneBase = 0xFFFFFFFFu; // 0xFFFFFFFF 表示无骨骼蒙皮
+        std::uint32_t cascadeIdx = 0;
+        std::uint32_t flags = 0;
+    };
+    static_assert(sizeof(DrawPushConstants) == 16, "DrawPushConstants must be 16 bytes");
+
     struct GpuMesh {
         nvrhi::BufferHandle vertexBuffer;
         nvrhi::BufferHandle indexBuffer;
         std::uint32_t indexCount = 0;
+        std::uint32_t vertexCount = 0;
+        std::uint64_t cpuRevision = 0;
         AABB bounds;
     };
 
-    bool CreateSamplersAndDefaults();
-    bool CreatePipelines();
-    bool CreateRenderTargets(std::uint32_t width, std::uint32_t height);
-    bool CreateShadowTarget(std::uint32_t resolution);
-    bool CreateSsaoKernelAndNoise();
-    void InvalidatePassBindingSets();
-
     struct MaterialTexKey {
+        nvrhi::ISampler* sampler = nullptr;
         std::array<nvrhi::ITexture*, 5> tex{};
-        bool operator==(const MaterialTexKey& other) const noexcept { return tex == other.tex; }
+        bool operator==(const MaterialTexKey& other) const noexcept {
+            return sampler == other.sampler && tex == other.tex;
+        }
     };
     struct MaterialTexKeyHash {
         std::size_t operator()(const MaterialTexKey& k) const noexcept {
-            std::size_t h = 0;
+            std::size_t h = std::hash<const void*>{}(k.sampler);
             for (const auto* ptr : k.tex) {
                 h ^= std::hash<const void*>{}(ptr) + 0x9e3779b9u + (h << 6) + (h >> 2);
             }
@@ -116,8 +171,122 @@ private:
         }
     };
 
+    struct TextureCacheKey {
+        std::string key;
+        bool hwSrgb = true;
+        bool generateMips = true;
+        bool operator==(const TextureCacheKey& o) const noexcept {
+            return hwSrgb == o.hwSrgb && generateMips == o.generateMips && key == o.key;
+        }
+    };
+    struct TextureCacheKeyHash {
+        std::size_t operator()(const TextureCacheKey& k) const noexcept {
+            const std::size_t flags = (k.hwSrgb ? 1u : 0u) | (k.generateMips ? 2u : 0u);
+            return std::hash<std::string>{}(k.key) ^ (flags * 0x9e3779b97f4a7c15ULL);
+        }
+    };
+    struct CachedTextureEntry {
+        nvrhi::TextureHandle texture;
+        nvrhi::Format format = nvrhi::Format::UNKNOWN;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        std::size_t approxBytes = 0;
+        std::uint64_t lastUsedFrame = 0;
+    };
+
+    /// POD 轻量化单物件绘制条目（复用跨帧容器）
+    struct DrawItem {
+        const GpuMesh* mesh = nullptr;
+        MaterialTexKey matKey{};
+        std::uint32_t objectIdx = 0;
+        std::uint32_t boneBase = 0xFFFFFFFFu;
+        std::uint8_t shadingModel = 0; // 0=PBR, 1=Toon, 2=Unlit, 3=Water
+        std::uint8_t bucket = 0;       // 0=Opaque, 1=DoubleSided, 2=Blend
+        bool castShadows = true;
+        bool hasOutline = false;
+        bool voxelDynamic = false;
+        bool isMorph = false;
+        bool isAlphaMask = false;
+        float camDistSq = 0.0f;
+        Vec3 worldCenter{0.0f};
+        float worldRadius = 1.0f;
+        AABB worldBounds;
+    };
+
+    struct InstancedDrawItem {
+        const GpuMesh* mesh = nullptr;
+        nvrhi::IBuffer* instanceBuffer = nullptr;
+        std::uint32_t firstInstance = 0;
+        std::uint32_t instanceCount = 0;
+        MaterialTexKey matKey{};
+        std::uint32_t objectIdx = 0;
+        std::uint8_t shadingModel = 0;
+        std::uint8_t bucket = 0;
+        bool castShadows = false;
+        bool isAlphaMask = false;
+        AABB worldBounds;
+    };
+
+    struct TerrainObjUboData {
+        Mat4 model{1.0f};
+        Mat4 normalMat{1.0f};
+        Vec4 layerUvScales{24.0f};
+        Vec4 layerRoughness{0.85f};
+        Vec4 flags{0.0f, 1.0f, 0.0f, 0.0f};
+    };
+
+    struct TerrainDrawItem {
+        const GpuMesh* mesh = nullptr;
+        const TerrainComponent* component = nullptr;
+        std::uint32_t objectIdx = 0;
+        Mat4 worldMatrix{1.0f};
+        TerrainObjUboData uboData;
+        MaterialTexKey matKey{};
+        bool castShadows = true;
+        AABB worldBounds;
+    };
+
+    bool CreateSamplersAndDefaults();
+    bool CreatePipelines();
+    bool CreateOutputTargets(std::uint32_t width, std::uint32_t height);
+    bool CreateSceneTargets(std::uint32_t width, std::uint32_t height);
+    bool EnsureSsaoTargets();
+    bool EnsureBloomTargets();
+    bool CreateShadowTarget(std::uint32_t resolution);
+    bool CreateSsaoKernelAndNoise();
+
+    nvrhi::GraphicsPipelineHandle GetOrCreatePbrPipeline(int shadingModel, int bucket, bool instanced);
+    bool EnsureOutlinePipeline();
+    bool EnsureTerrainPipeline();
+    bool EnsureSsaoPipelines();
+    bool EnsureBloomPipeline();
+
+    void InvalidatePassBindingSets();
+    void EnsureUploadCmdOpen();
+    void FlushUploadCmd();
+    void RetireGpuMesh(GpuMesh& gpu);
+    void RetireBindingSetsForCacheReset();
+    void FlushRetiredResources(bool forceAll = false);
+    void EvictTexturesIfNeeded();
+
+    bool EnsureObjectSsboCapacity(std::size_t requiredCount);
+    bool EnsureBoneSsboCapacity(std::size_t requiredCount);
+    bool EnsureAutoInstanceBufferCapacity(std::size_t requiredCount);
+
     const GpuMesh* GetOrUploadMesh(const std::string& key, PrimitiveMeshType primitive);
-    nvrhi::TextureHandle GetOrUploadTexture(const std::string& key, bool srgb, bool isNormalMap = false);
+    const GpuMesh* GetOrUploadMorphedMesh(
+        const std::string& cacheKey,
+        const MeshData& cpuMesh,
+        const std::vector<float>& weights
+    );
+    nvrhi::TextureHandle GetOrUploadTexture(
+        const std::string& key,
+        bool hwSrgb,
+        bool isNormalMap = false,
+        bool generateMips = true
+    );
+    nvrhi::BindingSetHandle GetOrCreateMaterialBindingSet(const MaterialTexKey& key);
+    nvrhi::BindingSetHandle GetOrCreateTerrainBindingSet(const MaterialTexKey& key);
 
     VulkanContext* m_context = nullptr;
     nvrhi::IDevice* m_device = nullptr;
@@ -128,9 +297,22 @@ private:
     IblBaker m_iblBaker;
     IblResources m_ibl;
 
-    std::uint32_t m_width = 1280;
-    std::uint32_t m_height = 720;
+    // 原生输出分辨率与 3D 场景内部缩放分辨率分离
+    std::uint32_t m_outputWidth = 1280;
+    std::uint32_t m_outputHeight = 720;
+    std::uint32_t m_sceneWidth = 1280;
+    std::uint32_t m_sceneHeight = 720;
+    std::uint32_t m_ssaoWidth = 640;
+    std::uint32_t m_ssaoHeight = 360;
+    bool m_ssaoCachedHalfRes = true;
     std::uint32_t m_shadowResolution = 2048;
+    std::uint32_t m_shadowLayerResolution = 1024;
+    float m_effectiveRenderScale = 1.0f;
+    float m_smoothedFrameMs = 16.67f;
+
+    nvrhi::Format m_hdrFormat = nvrhi::Format::RGBA16_FLOAT;
+    nvrhi::Format m_normalFormat = nvrhi::Format::R10G10B10A2_UNORM;
+    nvrhi::Format m_ssaoFormat = nvrhi::Format::R8_UNORM;
 
     // 采样器与默认 1x1 占位纹理
     nvrhi::SamplerHandle m_linearClampSampler;
@@ -143,15 +325,93 @@ private:
     nvrhi::TextureHandle m_ssaoNoiseTex;
     Vec4 m_ssaoKernel[32]{};
 
-    // GPU 资源与持久化描述符集缓存（避免每帧重复分配）
+    struct GpuInstanceBuffer {
+        nvrhi::BufferHandle buffer;
+        std::uint32_t instanceCount = 0;
+        std::size_t capacity = 0;
+        AABB localBounds;
+    };
+    struct RetiredBuffer {
+        std::uint64_t retireFrame = 0;
+        nvrhi::BufferHandle handle;
+    };
+    struct RetiredTexture {
+        std::uint64_t retireFrame = 0;
+        nvrhi::TextureHandle handle;
+    };
+    struct RetiredBindingSet {
+        std::uint64_t retireFrame = 0;
+        nvrhi::BindingSetHandle handle;
+    };
+
+    struct MorphMeshCacheEntry {
+        GpuMesh mesh;
+        std::uint64_t sourceRevision = 0;
+        std::vector<float> lastWeights;
+    };
+
     std::unordered_map<std::string, GpuMesh> m_meshCache;
-    std::unordered_map<std::string, nvrhi::TextureHandle> m_textureCache;
+    std::unordered_map<std::string, MorphMeshCacheEntry> m_morphMeshCache;
+    std::unordered_map<std::uint64_t, GpuInstanceBuffer> m_instanceBufferCache;
+    std::unordered_map<TextureCacheKey, CachedTextureEntry, TextureCacheKeyHash> m_textureCache;
+    std::size_t m_totalTextureBytes = 0;
     std::unordered_map<MaterialTexKey, nvrhi::BindingSetHandle, MaterialTexKeyHash> m_objectBsCache;
     std::unordered_map<MaterialTexKey, nvrhi::BindingSetHandle, MaterialTexKeyHash> m_terrainBsCache;
     std::unordered_map<nvrhi::ITexture*, nvrhi::BindingSetHandle> m_particleBsCache;
     std::unordered_map<nvrhi::ITexture*, nvrhi::BindingSetHandle> m_uiBsCache;
     std::unordered_map<nvrhi::ITexture*, nvrhi::FramebufferHandle> m_backBufferFbs;
 
+    std::vector<RetiredBuffer> m_retiredBuffers;
+    std::vector<RetiredTexture> m_retiredTextures;
+    std::vector<RetiredBindingSet> m_retiredBindingSets;
+    std::uint64_t m_renderFrameIndex = 0;
+
+    // 级联 2/3 远景跳帧缓存状态
+    std::array<Mat4, 4> m_cachedCascadeViewProj{Mat4(1.0f), Mat4(1.0f), Mat4(1.0f), Mat4(1.0f)};
+    std::array<Vec3, 4> m_cachedShadowCamPos{};
+    std::array<Vec3, 4> m_cachedShadowCamFwd{};
+    std::array<std::uint64_t, 4> m_shadowCascadeLastRenderFrame{};
+    std::array<bool, 4> m_shadowCascadeValid{};
+    Vec3 m_cachedShadowLightDir{0.0f, -1.0f, 0.0f};
+
+    // 可复用每帧收集容器（稳态零堆分配）
+    std::vector<GpuVertex> m_vertexPackScratch;
+    std::vector<ObjectGpuData> m_frameObjects;
+    std::vector<Mat4> m_frameBones;
+    std::vector<InstanceGpuData> m_frameAutoInstances;
+    std::vector<DrawItem> m_opaqueDraws;
+    std::vector<DrawItem> m_blendDraws;
+    std::vector<DrawItem> m_autoInstCandidates;
+    std::vector<InstancedDrawItem> m_instancedDraws;
+    std::vector<TerrainDrawItem> m_terrainDraws;
+    std::vector<ParticleVertex> m_frameParticleVerts;
+    std::vector<ParticleDrawRange> m_frameParticleRanges;
+
+    struct GpuTimerFrame {
+        nvrhi::TimerQueryHandle total;
+        nvrhi::TimerQueryHandle shadow;
+        nvrhi::TimerQueryHandle depth;
+        nvrhi::TimerQueryHandle ssao;
+        nvrhi::TimerQueryHandle mainPbr;
+        nvrhi::TimerQueryHandle post;
+        nvrhi::TimerQueryHandle ui;
+        bool active = false;
+    };
+    struct GpuTimingsMs {
+        float total = 0.0f;
+        float shadow = 0.0f;
+        float depth = 0.0f;
+        float ssao = 0.0f;
+        float mainPbr = 0.0f;
+        float post = 0.0f;
+        float ui = 0.0f;
+    };
+    std::array<GpuTimerFrame, 3> m_gpuTimerRing;
+    GpuTimingsMs m_lastGpuTimings;
+
+    nvrhi::CommandListHandle m_uploadCmd;
+    bool m_uploadCmdOpen = false;
+    bool m_recordingMainCmd = false;
     nvrhi::CommandListHandle m_renderCmd;
     nvrhi::CommandListHandle m_blitCmd;
     nvrhi::BindingSetHandle m_shadowBs;
@@ -169,7 +429,7 @@ private:
 
     // 离屏渲染目标
     nvrhi::TextureHandle m_shadowDepthTex;
-    nvrhi::FramebufferHandle m_shadowFb;
+    std::array<nvrhi::FramebufferHandle, 4> m_shadowCascadeFbs;
 
     nvrhi::TextureHandle m_viewNormalTex;
     nvrhi::TextureHandle m_mainDepthTex;
@@ -195,6 +455,7 @@ private:
 
     // 顶点布局与管线状态对象
     nvrhi::InputLayoutHandle m_meshInputLayout;
+    nvrhi::InputLayoutHandle m_instancedInputLayout;
     nvrhi::InputLayoutHandle m_posOnlyInputLayout;
     nvrhi::InputLayoutHandle m_debugInputLayout;
     nvrhi::InputLayoutHandle m_particleInputLayout;
@@ -202,9 +463,17 @@ private:
 
     nvrhi::BindingLayoutHandle m_shadowLayout;
     nvrhi::GraphicsPipelineHandle m_shadowPipeline;
+    nvrhi::GraphicsPipelineHandle m_instancedShadowPipeline;
+    nvrhi::ShaderHandle m_shadowVS;
+    nvrhi::ShaderHandle m_shadowPS;
+    nvrhi::ShaderHandle m_instancedShadowVS;
 
     nvrhi::BindingLayoutHandle m_depthNormalLayout;
     nvrhi::GraphicsPipelineHandle m_depthNormalPipeline;
+    nvrhi::GraphicsPipelineHandle m_instancedDepthNormalPipeline;
+    nvrhi::ShaderHandle m_depthNormalVS;
+    nvrhi::ShaderHandle m_depthNormalPS;
+    nvrhi::ShaderHandle m_instancedDepthNormalVS;
 
     nvrhi::BindingLayoutHandle m_ssaoLayout;
     nvrhi::GraphicsPipelineHandle m_ssaoPipeline;
@@ -215,9 +484,14 @@ private:
     nvrhi::BindingLayoutHandle m_pbrSceneLayout;
     nvrhi::BindingLayoutHandle m_pbrObjectLayout;
     nvrhi::BindingLayoutHandle m_terrainObjectLayout;
-    nvrhi::GraphicsPipelineHandle m_pbrOpaquePipeline;
-    nvrhi::GraphicsPipelineHandle m_pbrBlendPipeline;
-    nvrhi::GraphicsPipelineHandle m_pbrDoubleSidedPipeline;
+
+    nvrhi::ShaderHandle m_pbrVS;
+    nvrhi::ShaderHandle m_instancedPbrVS;
+    std::array<nvrhi::ShaderHandle, 4> m_pbrFragShaders;
+    // [shadingModel 0..3][bucket 0=Opaque, 1=DoubleSided, 2=Blend]
+    std::array<std::array<nvrhi::GraphicsPipelineHandle, 3>, 4> m_pbrPipelines;
+    std::array<std::array<nvrhi::GraphicsPipelineHandle, 3>, 4> m_instancedPbrPipelines;
+    nvrhi::GraphicsPipelineHandle m_outlinePipeline;
     nvrhi::GraphicsPipelineHandle m_terrainPipeline;
 
     nvrhi::BindingLayoutHandle m_skyboxLayout;
@@ -246,12 +520,10 @@ private:
     nvrhi::GraphicsPipelineHandle m_debugDepthPipeline;
     nvrhi::GraphicsPipelineHandle m_debugOverlayPipeline;
 
-    // 常量缓冲区（持久化 volatile UBO，避免单帧反复创建缓冲）
+    // 常量缓冲区与可扩容 GPU SSBO / 动态实例与瞬态顶点缓冲
     nvrhi::BufferHandle m_shadowUbo;
     nvrhi::BufferHandle m_depthNormalUbo;
-    nvrhi::BufferHandle m_objectUbo;
     nvrhi::BufferHandle m_terrainUbo;
-    nvrhi::BufferHandle m_boneUbo;
     nvrhi::BufferHandle m_sceneUbo;
     nvrhi::BufferHandle m_ssaoUbo;
     nvrhi::BufferHandle m_blurUbo;
@@ -261,6 +533,14 @@ private:
     nvrhi::BufferHandle m_particleUbo;
     nvrhi::BufferHandle m_uiUbo;
     nvrhi::BufferHandle m_debugUbo;
+
+    nvrhi::BufferHandle m_objectSsbo;
+    std::size_t m_objectSsboCapacity = 0;
+    nvrhi::BufferHandle m_boneSsbo;
+    std::size_t m_boneSsboCapacity = 0;
+    nvrhi::BufferHandle m_autoInstanceBuffer;
+    std::size_t m_autoInstanceCapacity = 0;
+
     nvrhi::BufferHandle m_debugVertexBuffer;
     std::size_t m_debugVertexCapacity = 0;
     nvrhi::BufferHandle m_particleVertexBuffer;
@@ -268,6 +548,7 @@ private:
     nvrhi::BufferHandle m_uiVertexBuffer;
     std::size_t m_uiVertexCapacity = 0;
 
+    float m_elapsedTime = 0.0f;
     bool m_initialized = false;
 };
 

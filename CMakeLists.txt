@@ -19,6 +19,25 @@ set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 # 构建开关
 option(VIPTERRA_BUILD_EDITOR "构建编辑器模块与独立编辑器可执行文件" ON)
 option(VIPTERRA_BUILD_TESTS  "构建单元测试与全功能集成测试" ON)
+option(VIPTERRA_RELEASE_PDB  "为 MSVC Release 生成独立 PDB 调试符号（零运行时开销）" ON)
+option(VIPTERRA_ENABLE_LTO   "启用发布态链接时优化（LTO / LTCG）" OFF)
+option(VIPTERRA_ENABLE_AVX2  "启用 AVX2 指令集优化（透传至 JoltPhysics）" ON)
+
+# 提取当前 Git 短哈希供启动日志与性能基线归档使用
+set(VIPTERRA_GIT_HASH "unknown")
+find_package(Git QUIET)
+if(GIT_FOUND)
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE _vipterra_git_hash
+        ERROR_QUIET
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+    )
+    if(_vipterra_git_hash)
+        set(VIPTERRA_GIT_HASH "${_vipterra_git_hash}")
+    endif()
+endif()
 
 # 统一运行时输出路径，便于调试与资源相对定位
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")

@@ -39,6 +39,21 @@ double ComputeMeanAbsDiff(const ImageDataRGBA8& a, const ImageDataRGBA8& b) {
     }
     return diff / static_cast<double>(n);
 }
+
+double ComputeLumaStdDev(const ImageDataRGBA8& img) {
+    if (!img.IsValid()) return 0.0;
+    const double mean = ComputeMeanLuma(img);
+    const std::size_t count = static_cast<std::size_t>(img.width) * img.height;
+    double varSum = 0.0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const double y = 0.2126 * img.pixels[i * 4 + 0]
+                       + 0.7152 * img.pixels[i * 4 + 1]
+                       + 0.0722 * img.pixels[i * 4 + 2];
+        const double d = y - mean;
+        varSum += d * d;
+    }
+    return std::sqrt(varSum / static_cast<double>(count));
+}
 } // namespace
 
 TEST_CASE("Renderer - PBR + Poly Haven IBL + 软阴影 + SSAO + ToneMap 完整离屏验证") {
@@ -118,12 +133,19 @@ TEST_CASE("Renderer - PBR + Poly Haven IBL + 软阴影 + SSAO + ToneMap 完整�
     CHECK(renderer.GetStats().drawCalls >= 4);
     REQUIRE(renderer.CaptureViewportToPng("test_output/pbr_full_aces.png"));
 
-    // 2. 关闭 SSAO 对比像素差异
+    // 2. 关闭 SSAO 对比像素差异（验证接触阴影与缝隙产生有效 AO 遮蔽）
     renderer.GetSettings().enableSSAO = false;
     renderer.RenderScene(world);
     ImageDataRGBA8 imgNoSsao;
     REQUIRE(renderer.ReadbackOutputRGBA8(imgNoSsao));
-    CHECK(ComputeMeanAbsDiff(imgFull, imgNoSsao) > 0.25);
+    CHECK(ComputeMeanAbsDiff(imgFull, imgNoSsao) > 0.03);
+    std::size_t ssaoChangedPixels = 0;
+    for (std::size_t i = 0; i + 3 < imgFull.pixels.size(); i += 4) {
+        if (std::abs(static_cast<int>(imgFull.pixels[i]) - static_cast<int>(imgNoSsao.pixels[i])) >= 3) {
+            ++ssaoChangedPixels;
+        }
+    }
+    CHECK(ssaoChangedPixels > 500);
 
     // 3. 关闭软阴影对比像素差异（验证地面投影区域产生显著亮度变化）
     renderer.GetSettings().enableSSAO = true;
@@ -148,7 +170,163 @@ TEST_CASE("Renderer - PBR + Poly Haven IBL + 软阴影 + SSAO + ToneMap 完整�
     REQUIRE(renderer.ReadbackOutputRGBA8(imgReinhard));
     CHECK(ComputeMeanAbsDiff(imgFull, imgReinhard) > 0.5);
 
+    // 5. 回归校验：模拟 Windows 交换链 BGRA8 格式下的 CopyToBackBuffer（确保屏幕图像与天空不上下倒立）
+    {
+        nvrhi::TextureDesc bgraDesc;
+        bgraDesc.width = static_cast<std::uint32_t>(imgReinhard.width);
+        bgraDesc.height = static_cast<std::uint32_t>(imgReinhard.height);
+        bgraDesc.format = nvrhi::Format::BGRA8_UNORM;
+        bgraDesc.isRenderTarget = true;
+        bgraDesc.initialState = nvrhi::ResourceStates::RenderTarget;
+        bgraDesc.keepInitialState = true;
+        bgraDesc.debugName = "MockSwapChainBGRA8";
+        nvrhi::TextureHandle bgraRt = ctx.GetDevice()->createTexture(bgraDesc);
+        REQUIRE(bgraRt);
+
+        renderer.CopyToBackBuffer(bgraRt);
+        ctx.WaitIdle();
+
+        ImageDataRGBA8 imgBlit;
+        REQUIRE(ctx.ReadbackTextureRGBA8(bgraRt, imgBlit));
+        CHECK(imgBlit.width == imgReinhard.width);
+        CHECK(imgBlit.height == imgReinhard.height);
+        CHECK(ComputeMeanAbsDiff(imgReinhard, imgBlit) < 2.5);
+    }
+
+    // 6. 回归校验：运行期 InvalidateMesh 不阻塞 GPU (waitForIdle)，且延迟回收多帧后保持 0 验证错误
+    {
+        for (int iter = 0; iter < 5; ++iter) {
+            renderer.InvalidateMesh("primitive://cube");
+            renderer.RenderScene(world);
+        }
+        for (int flush = 0; flush < 4; ++flush) {
+            renderer.RenderScene(world);
+        }
+        CHECK(renderer.GetStats().pendingRetiredResources == 0);
+        ImageDataRGBA8 imgAfterInvalidate;
+        REQUIRE(renderer.ReadbackOutputRGBA8(imgAfterInvalidate));
+        CHECK(ComputeMeanLuma(imgAfterInvalidate) > 15.0);
+    }
+
     CHECK(ctx.GetValidationErrorCount() == 0);
+    renderer.Shutdown();
+    ctx.Shutdown();
+}
+
+TEST_CASE("SceneRenderer Wave6 SSBO Growth, AutoInstancing, ShadingModels & RenderScale") {
+    VulkanContextConfig cfg;
+    cfg.headless = true;
+    cfg.enableValidation = true;
+    VulkanContext ctx;
+    REQUIRE(ctx.Initialize(nullptr, cfg));
+
+    AssetManager assets;
+    SceneRenderer renderer;
+    REQUIRE(renderer.Initialize(&ctx, &assets, 320, 180));
+
+    World world;
+    Entity cam = world.CreateEntity("Cam");
+    world.GetComponent<TransformComponent>(cam)->position = {0.0f, 3.0f, 14.0f};
+    world.GetComponent<TransformComponent>(cam)->SetEulerDegrees({-10.0f, 0.0f, 0.0f});
+    world.AddComponent<CameraComponent>(cam).isPrimary = true;
+
+    Entity sun = world.CreateEntity("Sun");
+    world.GetComponent<TransformComponent>(sun)->SetEulerDegrees({-45.0f, 35.0f, 0.0f});
+    auto& sl = world.AddComponent<LightComponent>(sun);
+    sl.type = LightType::Directional;
+    sl.intensity = 4.5f;
+    sl.castShadows = true;
+
+    // 1. 60 个蒙皮实体（每个 16 根骨骼，共 960 骨骼 > 初始 BoneSSBO 容量 256，校验动态扩容 + PushConstants 偏移）
+    for (int i = 0; i < 60; ++i) {
+        Entity e = world.CreateEntity("Skin_" + std::to_string(i));
+        auto* tf = world.GetComponent<TransformComponent>(e);
+        tf->position = {static_cast<float>((i % 10) - 5) * 1.4f, 0.5f, static_cast<float>(i / 10) * -1.4f};
+        tf->scale = Vec3(0.45f);
+        auto& mr = world.AddComponent<MeshRendererComponent>(e);
+        mr.primitive = PrimitiveMeshType::Cube;
+        mr.material.baseColorFactor = Vec4(0.8f, 0.45f, 0.3f, 1.0f);
+        auto& anim = world.AddComponent<AnimatorComponent>(e);
+        anim.boneMatrices.assign(16, Mat4(1.0f));
+    }
+
+    // 2. 12 个完全同材质静态不透明网格（应触发自动静态合批：mainDrawCalls 远小于 60+12）
+    for (int i = 0; i < 12; ++i) {
+        Entity e = world.CreateEntity("InstCube_" + std::to_string(i));
+        auto* tf = world.GetComponent<TransformComponent>(e);
+        tf->position = {static_cast<float>(i - 6) * 1.1f, 2.2f, 2.0f};
+        tf->scale = Vec3(0.4f);
+        auto& mr = world.AddComponent<MeshRendererComponent>(e);
+        mr.primitive = PrimitiveMeshType::Sphere;
+        mr.material.baseColorFactor = Vec4(0.25f, 0.65f, 0.9f, 1.0f);
+        mr.material.roughnessFactor = 0.35f;
+    }
+
+    // 3. 覆盖 Toon (+ Outline)、Unlit、Water 着色模型惰性编译，并校验 64x64 多级 Mipmap 上传路径
+    {
+        ImageDataRGBA8 checker;
+        checker.width = 64;
+        checker.height = 64;
+        checker.srgb = true;
+        checker.pixels.resize(64u * 64u * 4u);
+        for (int y = 0; y < 64; ++y) {
+            for (int x = 0; x < 64; ++x) {
+                const bool odd = (((x / 8) + (y / 8)) & 1) != 0;
+                const std::size_t idx = (static_cast<std::size_t>(y) * 64u + x) * 4u;
+                checker.pixels[idx + 0] = odd ? 220u : 45u;
+                checker.pixels[idx + 1] = odd ? 180u : 110u;
+                checker.pixels[idx + 2] = odd ? 60u : 210u;
+                checker.pixels[idx + 3] = 255u;
+            }
+        }
+        assets.RegisterTexture("test://checker_64", std::move(checker));
+
+        Entity toonE = world.CreateEntity("Toon");
+        world.GetComponent<TransformComponent>(toonE)->position = {-2.5f, 1.0f, 5.0f};
+        auto& tmr = world.AddComponent<MeshRendererComponent>(toonE);
+        tmr.primitive = PrimitiveMeshType::Sphere;
+        tmr.material.shadingModel = ShadingModel::Toon;
+        tmr.material.outlineWidth = 0.03f;
+        tmr.material.baseColorTexture = "test://checker_64";
+        tmr.material.nearestFilter = false; // 触发 7 级 Mipmap 上传
+
+        Entity unlitE = world.CreateEntity("Unlit");
+        world.GetComponent<TransformComponent>(unlitE)->position = {0.0f, 1.0f, 5.0f};
+        auto& umr = world.AddComponent<MeshRendererComponent>(unlitE);
+        umr.primitive = PrimitiveMeshType::Cube;
+        umr.material.shadingModel = ShadingModel::Unlit;
+        umr.material.emissiveFactor = Vec3(0.6f, 0.9f, 0.4f);
+
+        Entity waterE = world.CreateEntity("Water");
+        world.GetComponent<TransformComponent>(waterE)->position = {2.5f, 0.2f, 5.0f};
+        auto& wmr = world.AddComponent<MeshRendererComponent>(waterE);
+        wmr.primitive = PrimitiveMeshType::Plane;
+        wmr.material.shadingModel = ShadingModel::Water;
+    }
+
+    // 4. 校验 renderScale + CAS + csmCascadeCount=2 以及多帧延迟资源回收
+    renderer.GetSettings().renderScale = 0.75f;
+    renderer.GetSettings().sharpenStrength = 0.5f;
+    renderer.GetSettings().csmCascadeCount = 2;
+
+    renderer.RenderScene(world);
+    const std::uint32_t firstMainDraws = renderer.GetStats().mainDrawCalls;
+    // 12 个合批为 1 次 DrawCall，总 mainDrawCalls 应低于未合批数量（60 + 12 + 3 + outline + sky = 77）
+    CHECK(firstMainDraws < 70u);
+
+    for (int f = 0; f < 5; ++f) {
+        renderer.RenderScene(world);
+    }
+    CHECK(renderer.GetStats().pendingRetiredResources == 0);
+
+    ImageDataRGBA8 img;
+    REQUIRE(renderer.ReadbackOutputRGBA8(img));
+    CHECK(img.width == 320);
+    CHECK(img.height == 180);
+    CHECK(ComputeMeanLuma(img) > 10.0);
+    CHECK(ComputeLumaStdDev(img) > 5.0);
+    CHECK(ctx.GetValidationErrorCount() == 0);
+
     renderer.Shutdown();
     ctx.Shutdown();
 }

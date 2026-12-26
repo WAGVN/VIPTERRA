@@ -84,3 +84,79 @@ TEST_CASE("Script - 生命周期回调、实体组件读写、物理控制与预
     std::error_code ec;
     fs::remove_all("test_output", ec);
 }
+
+TEST_CASE("Script - Vec2/Vec3/Vec4/Quat 算术元方法与安全除法") {
+    World world;
+    PhysicsWorld physics;
+    AudioEngine audio;
+    Input input;
+    Clock clock;
+    REQUIRE(physics.Initialize());
+    REQUIRE(audio.Initialize(true));
+
+    ScriptEngine scripts;
+    REQUIRE(scripts.Initialize({ &world, &physics, &audio, &input, &clock, nullptr, nullptr }));
+
+    const Result res = scripts.ExecuteString(R"(
+        -- 同时验证 Vec3.new 与 Math.vec2/3/4 构造方式
+        local v3a = Vec3.new(4, 6, 8)
+        local Vec2, Vec3, Vec4 = Math.vec2, Math.vec3, Math.vec4
+
+        -- 复现 MiniCraft trySwordAttack 表达式：Vec3 / float 与点乘
+        local toPig = Vec3(3, 0, 4)
+        local dist = toPig:length()
+        local dir = toPig / dist
+        g_dir_dot = dir:dot(Vec3(0.6, 0.0, 0.8))
+
+        -- Vec3 完整运算符（+ - 一元- 标量* 分量* 标量/ 分量/ 除零保护 ==）
+        local v3b = Vec3(2, 3, 4)
+        local v3divScalar = v3a / 2.0
+        local v3divVec = v3a / v3b
+        local v3mulVec = v3b * Vec3(2, 2, 2)
+        local v3neg = -v3b
+        local v3zero = v3a / 0.0
+        g_v3_ops_ok = (v3divScalar == Vec3(2, 3, 4))
+            and (v3divVec == Vec3(2, 2, 2))
+            and (v3mulVec == Vec3(4, 6, 8))
+            and (v3neg == Vec3(-2, -3, -4))
+            and (v3zero == Vec3(0, 0, 0))
+            and (2.0 * v3b == Vec3(4, 6, 8))
+            and (Vec3(0, 0, 0):normalize() == Vec3(0, 0, 0))
+
+        -- Vec2 完整运算符
+        local v2a = Vec2(6, 8)
+        local v2b = (v2a / 2.0) + Vec2(1, -1)
+        g_v2_ops_ok = (v2b == Vec2(4, 3))
+            and (v2a:length() == 10.0)
+            and ((-Vec2(1, 2)) == Vec2(-1, -2))
+            and ((Vec2(4, 9) / Vec2(2, 3)) == Vec2(2, 3))
+            and ((Vec2(1, 2) / 0.0) == Vec2(0, 0))
+            and (Vec2(3, 4):dot(Vec2(1, 2)) == 11.0)
+
+        -- Vec4 完整运算符
+        local v4a = Vec4(2, 4, 6, 8)
+        local v4b = v4a / 2.0
+        g_v4_ops_ok = (v4b == Vec4(1, 2, 3, 4))
+            and ((v4b * 2.0 - v4a) == Vec4(0, 0, 0, 0))
+            and ((v4a / Vec4(2, 2, 3, 4)) == Vec4(1, 2, 2, 2))
+            and ((v4a / 0.0) == Vec4(0, 0, 0, 0))
+
+        -- Quat 旋转与乘法
+        local q = Quat.from_euler_deg(0, 90, 0):normalize()
+        local rotated = q * Vec3(0, 0, -1)
+        g_quat_x = rotated.x
+        g_quat_z = rotated.z
+    )");
+    CHECK(res.ok);
+    CHECK(scripts.GetErrorCount() == 0);
+    CHECK(scripts.GetGlobalNumber("g_dir_dot") == doctest::Approx(1.0));
+    CHECK(scripts.GetGlobalBool("g_v3_ops_ok"));
+    CHECK(scripts.GetGlobalBool("g_v2_ops_ok"));
+    CHECK(scripts.GetGlobalBool("g_v4_ops_ok"));
+    CHECK(scripts.GetGlobalNumber("g_quat_x") == doctest::Approx(-1.0).epsilon(0.001));
+    CHECK(scripts.GetGlobalNumber("g_quat_z") == doctest::Approx(0.0).epsilon(0.001));
+
+    scripts.Shutdown();
+    audio.Shutdown();
+    physics.Shutdown();
+}

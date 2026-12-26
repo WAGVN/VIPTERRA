@@ -12,6 +12,7 @@
 namespace vipterra {
 
 struct ProjectConfig {
+    int configVersion = 2;
     std::string name = "VIPTERRA Project";
     std::string version = "1.0.0";
     std::string entryScene = "scenes/main.vscene";
@@ -19,6 +20,7 @@ struct ProjectConfig {
     int windowWidth = 1280;
     int windowHeight = 720;
     bool vsync = true;
+    int maxFps = 0; // <=0 表示不限制帧率
     RenderSettings renderDefaults;
 
     static Result LoadFromFile(const std::string& path, ProjectConfig& outConfig);

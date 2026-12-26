@@ -33,13 +33,19 @@ constexpr nvrhi::VulkanBindingOffsets ZeroVulkanBindingOffsets() noexcept {
 
 struct VulkanContextConfig {
     bool headless = false;
+#ifdef NDEBUG
+    bool enableValidation = false;
+#else
     bool enableValidation = true;
+#endif
     bool vsync = true;
     std::string appName = "VIPTERRA";
 };
 
 class VulkanContext {
 public:
+    static constexpr std::uint32_t kMaxFramesInFlight = 2;
+
     VulkanContext() = default;
     ~VulkanContext();
 
@@ -115,8 +121,8 @@ private:
     std::vector<VkImage> m_swapChainImages;
     std::vector<nvrhi::TextureHandle> m_swapChainTextures;
 
-    static constexpr std::uint32_t kMaxFramesInFlight = 2;
     std::uint32_t m_frameIndex = 0;
+    std::vector<const char*> m_enabledInstanceExtensions;
     VkSemaphore m_acquireSemaphores[kMaxFramesInFlight]{};
     // 每张交换链图像对应独立的 present 信号量，避免与未完成呈现的图像冲突引发闪烁抖动
     std::vector<VkSemaphore> m_presentSemaphores;

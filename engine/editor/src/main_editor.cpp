@@ -16,11 +16,33 @@
 #include "vipterra/runtime/EngineApp.h"
 #include "vipterra/runtime/ProjectConfig.h"
 
+#include <algorithm>
 #include <cstdlib>
+#include <iostream>
 #include <string>
+
+#if defined(_MSC_VER) && defined(__AVX2__)
+#include <intrin.h>
+namespace {
+bool CpuSupportsAvx2() noexcept {
+    int info[4]{};
+    __cpuid(info, 0);
+    if (info[0] < 7) return false;
+    __cpuidex(info, 7, 0);
+    return (info[1] & (1 << 5)) != 0;
+}
+} // namespace
+#endif
 
 int main(int argc, char** argv) {
     using namespace vipterra;
+
+#if defined(_MSC_VER) && defined(__AVX2__)
+    if (!CpuSupportsAvx2()) {
+        std::cerr << "[VIPTERRA] Fatal: CPU does not support AVX2 instructions required by this build.\n";
+        return 1;
+    }
+#endif
 
     EngineConfig cfg;
     cfg.project.name = "VIPTERRA Editor";
@@ -30,6 +52,8 @@ int main(int argc, char** argv) {
     std::string aiBatchOut;
     bool aiStdio = false;
     int aiPort = 0;
+    std::string qualityOverride;
+    float renderScaleOverride = -1.0f;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -40,6 +64,10 @@ int main(int argc, char** argv) {
         } else if (arg == "--headless") {
             cfg.headless = true;
             cfg.enableAudioNullFallback = true;
+        } else if (arg == "--validation") {
+            cfg.enableValidation = true;
+        } else if (arg == "--no-validation") {
+            cfg.enableValidation = false;
         } else if (arg == "--ai-batch" && i + 1 < argc) {
             aiBatchIn = argv[++i];
             cfg.headless = true;
@@ -52,6 +80,12 @@ int main(int argc, char** argv) {
             cfg.enableAudioNullFallback = true;
         } else if (arg == "--ai-port" && i + 1 < argc) {
             aiPort = std::atoi(argv[++i]);
+        } else if (arg == "--max-fps" && i + 1 < argc) {
+            cfg.maxFps = std::atoi(argv[++i]);
+        } else if (arg == "--quality" && i + 1 < argc) {
+            qualityOverride = argv[++i];
+        } else if (arg == "--render-scale" && i + 1 < argc) {
+            renderScaleOverride = static_cast<float>(std::atof(argv[++i]));
         }
     }
 
@@ -62,6 +96,17 @@ int main(int argc, char** argv) {
             FileSystem::SetProjectRoot(projParent.u8string());
         }
         ProjectConfig::LoadFromFile(resolvedProj, cfg.project);
+    }
+
+    if (!qualityOverride.empty()) {
+        if (qualityOverride == "low") ApplyQualityPreset(cfg.project.renderDefaults, RenderQualityPreset::Low);
+        else if (qualityOverride == "medium") ApplyQualityPreset(cfg.project.renderDefaults, RenderQualityPreset::Medium);
+        else if (qualityOverride == "high") ApplyQualityPreset(cfg.project.renderDefaults, RenderQualityPreset::High);
+        else if (qualityOverride == "ultra") ApplyQualityPreset(cfg.project.renderDefaults, RenderQualityPreset::Ultra);
+    }
+    if (renderScaleOverride > 0.0f) {
+        cfg.project.renderDefaults.qualityPreset = RenderQualityPreset::Custom;
+        cfg.project.renderDefaults.renderScale = std::clamp(renderScaleOverride, 0.5f, 1.0f);
     }
 
     EngineApp app;

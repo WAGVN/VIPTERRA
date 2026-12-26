@@ -7,6 +7,7 @@
 
 #include "vipterra/asset/SceneSerializer.h"
 #include "vipterra/core/FileSystem.h"
+#include "vipterra/runtime/ProjectConfig.h"
 
 using namespace vipterra;
 
@@ -61,6 +62,57 @@ TEST_CASE("Serialization - 全组件场景往返与父子 UUID 还原") {
     fs::remove_all("test_output", ec);
 }
 
+TEST_CASE("Serialization - 预制体模板缓存重保存失效与 ProjectConfig v2 往返") {
+    SceneSerializer::ClearPrefabCache();
+    const std::string prefabPath = "test_output/cached_prefab.vprefab";
+    {
+        World w;
+        Entity e = w.CreateEntity("V1Prefab");
+        w.AddComponent<LightComponent>(e).intensity = 2.5f;
+        REQUIRE(SceneSerializer::SavePrefab(w, e, prefabPath).ok);
+    }
+
+    World dst;
+    const Entity i1 = SceneSerializer::InstantiatePrefab(dst, prefabPath);
+    REQUIRE(dst.IsAlive(i1));
+    CHECK(dst.GetComponent<LightComponent>(i1)->intensity == doctest::Approx(2.5f));
+
+    // 修改并重保存预制体，必须立即失效原型缓存
+    {
+        World w2;
+        Entity e2 = w2.CreateEntity("V2Prefab");
+        w2.AddComponent<LightComponent>(e2).intensity = 9.0f;
+        REQUIRE(SceneSerializer::SavePrefab(w2, e2, prefabPath).ok);
+    }
+    const Entity i2 = SceneSerializer::InstantiatePrefab(dst, prefabPath);
+    REQUIRE(dst.IsAlive(i2));
+    CHECK(dst.GetComponent<TagComponent>(i2)->name == "V2Prefab");
+    CHECK(dst.GetComponent<LightComponent>(i2)->intensity == doctest::Approx(9.0f));
+
+    // ProjectConfig v2 渲染参数完整往返
+    ProjectConfig cfg;
+    cfg.name = "PresetGame";
+    cfg.maxFps = 120;
+    ApplyQualityPreset(cfg.renderDefaults, RenderQualityPreset::Medium);
+    cfg.renderDefaults.sharpenStrength = 0.4f;
+    cfg.renderDefaults.enableDynamicResolution = true;
+    const std::string projPath = "test_output/v2_check.vipproj";
+    REQUIRE(ProjectConfig::SaveToFile(projPath, cfg).ok);
+
+    ProjectConfig loaded;
+    REQUIRE(ProjectConfig::LoadFromFile(projPath, loaded).ok);
+    CHECK(loaded.configVersion == 2);
+    CHECK(loaded.maxFps == 120);
+    CHECK(loaded.renderDefaults.qualityPreset == RenderQualityPreset::Medium);
+    CHECK(loaded.renderDefaults.csmCascadeCount == 3);
+    CHECK(loaded.renderDefaults.renderScale == doctest::Approx(0.85f));
+    CHECK(loaded.renderDefaults.sharpenStrength == doctest::Approx(0.4f));
+    CHECK(loaded.renderDefaults.enableDynamicResolution == true);
+
+    std::error_code ec;
+    fs::remove_all("test_output", ec);
+}
+
 TEST_CASE("Serialization - 预制体保存与多次实例化 UUID 独立性") {
     World world;
     Entity proto = world.CreateEntity("CratePrefab");
@@ -83,6 +135,57 @@ TEST_CASE("Serialization - 预制体保存与多次实例化 UUID 独立性") {
     CHECK(world.GetChildren(instB).size() == 1);
     CHECK(world.GetComponent<TransformComponent>(instA)->position.x == doctest::Approx(-2.0f));
     CHECK(world.GetComponent<TransformComponent>(instB)->position.x == doctest::Approx(2.0f));
+
+    std::error_code ec;
+    fs::remove_all("test_output", ec);
+}
+
+TEST_CASE("Serialization - 预制体模板缓存重保存失效与 ProjectConfig v2 往返") {
+    SceneSerializer::ClearPrefabCache();
+    const std::string prefabPath = "test_output/cached_prefab.vprefab";
+    {
+        World w;
+        Entity e = w.CreateEntity("V1Prefab");
+        w.AddComponent<LightComponent>(e).intensity = 2.5f;
+        REQUIRE(SceneSerializer::SavePrefab(w, e, prefabPath).ok);
+    }
+
+    World dst;
+    const Entity i1 = SceneSerializer::InstantiatePrefab(dst, prefabPath);
+    REQUIRE(dst.IsAlive(i1));
+    CHECK(dst.GetComponent<LightComponent>(i1)->intensity == doctest::Approx(2.5f));
+
+    // 修改并重保存预制体，必须立即失效原型缓存
+    {
+        World w2;
+        Entity e2 = w2.CreateEntity("V2Prefab");
+        w2.AddComponent<LightComponent>(e2).intensity = 9.0f;
+        REQUIRE(SceneSerializer::SavePrefab(w2, e2, prefabPath).ok);
+    }
+    const Entity i2 = SceneSerializer::InstantiatePrefab(dst, prefabPath);
+    REQUIRE(dst.IsAlive(i2));
+    CHECK(dst.GetComponent<TagComponent>(i2)->name == "V2Prefab");
+    CHECK(dst.GetComponent<LightComponent>(i2)->intensity == doctest::Approx(9.0f));
+
+    // ProjectConfig v2 渲染参数完整往返
+    ProjectConfig cfg;
+    cfg.name = "PresetGame";
+    cfg.maxFps = 120;
+    ApplyQualityPreset(cfg.renderDefaults, RenderQualityPreset::Medium);
+    cfg.renderDefaults.sharpenStrength = 0.4f;
+    cfg.renderDefaults.enableDynamicResolution = true;
+    const std::string projPath = "test_output/v2_check.vipproj";
+    REQUIRE(ProjectConfig::SaveToFile(projPath, cfg).ok);
+
+    ProjectConfig loaded;
+    REQUIRE(ProjectConfig::LoadFromFile(projPath, loaded).ok);
+    CHECK(loaded.configVersion == 2);
+    CHECK(loaded.maxFps == 120);
+    CHECK(loaded.renderDefaults.qualityPreset == RenderQualityPreset::Medium);
+    CHECK(loaded.renderDefaults.csmCascadeCount == 3);
+    CHECK(loaded.renderDefaults.renderScale == doctest::Approx(0.85f));
+    CHECK(loaded.renderDefaults.sharpenStrength == doctest::Approx(0.4f));
+    CHECK(loaded.renderDefaults.enableDynamicResolution == true);
 
     std::error_code ec;
     fs::remove_all("test_output", ec);

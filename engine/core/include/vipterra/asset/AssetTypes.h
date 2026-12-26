@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace vipterra {
@@ -39,6 +40,7 @@ struct MeshData {
     std::vector<std::uint32_t> indices;
     std::vector<MorphTargetDelta> morphTargets;
     AABB bounds;
+    std::uint64_t revision = 1;
 
     void RecomputeBounds() {
         bounds = AABB{};
@@ -122,8 +124,35 @@ struct GltfAsset {
     std::vector<GltfNode> nodes;
     std::vector<Skeleton> skeletons;
     std::vector<AnimationClip> animations;
+    std::unordered_map<std::string, std::size_t> clipNameToIndex;
     std::unordered_map<std::string, ImageDataRGBA8> embeddedTextures;
     AABB totalBounds;
+
+    void BuildClipIndex() {
+        clipNameToIndex.clear();
+        clipNameToIndex.reserve(animations.size());
+        for (std::size_t i = 0; i < animations.size(); ++i) {
+            clipNameToIndex[animations[i].name] = i;
+        }
+    }
+
+    int FindClipIndex(const std::string& name) const {
+        if (animations.empty()) return -1;
+        if (name.empty()) return 0;
+        if (!clipNameToIndex.empty()) {
+            auto it = clipNameToIndex.find(name);
+            return (it != clipNameToIndex.end()) ? static_cast<int>(it->second) : -1;
+        }
+        for (std::size_t i = 0; i < animations.size(); ++i) {
+            if (animations[i].name == name) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    const AnimationClip* FindClip(const std::string& name) const {
+        const int idx = FindClipIndex(name);
+        return (idx >= 0 && static_cast<std::size_t>(idx) < animations.size()) ? &animations[static_cast<std::size_t>(idx)] : nullptr;
+    }
 };
 
 } // namespace vipterra

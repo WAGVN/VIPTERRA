@@ -16,6 +16,7 @@
 #include "vipterra/physics/PhysicsWorld.h"
 
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -94,11 +95,13 @@ public:
     /// 推进全部活跃弹丸与安全区收缩（每帧或每物理步调用）
     void Update(World& world, PhysicsWorld& physics, EventBus* eventBus, float deltaTime);
 
-    /// 清空所有在飞弹丸
+    /// 清空或平移在飞弹丸、轨迹与安全区中心（配合大世界浮点原点漂移）
     void Clear();
+    void ShiftOrigin(const Vec3& shiftDelta);
 
     std::size_t GetActiveProjectileCount() const noexcept { return m_projectiles.size(); }
     std::vector<ProjectileHitEvent> DrainHitEvents();
+    std::size_t GetDroppedHitCount() const noexcept { return m_droppedHitCount; }
 
     PlayZoneState& GetPlayZone() noexcept { return m_playZone; }
     const PlayZoneState& GetPlayZone() const noexcept { return m_playZone; }
@@ -124,11 +127,14 @@ private:
     };
 
     void TriggerExplosion(const ActiveProjectile& proj, const Vec3& center, World& world, PhysicsWorld& physics, EventBus* eventBus);
+    void PushHitEvent(ProjectileHitEvent ev, EventBus* eventBus);
 
+    static constexpr std::size_t kMaxPendingHits = 1024;
     std::uint32_t m_nextId = 1;
     std::vector<ActiveProjectile> m_projectiles;
     std::vector<ActiveTrace> m_traces;
-    std::vector<ProjectileHitEvent> m_pendingHits;
+    std::deque<ProjectileHitEvent> m_pendingHits;
+    std::size_t m_droppedHitCount = 0;
     std::unordered_map<std::string, float> m_hitboxMultipliers;
     PlayZoneState m_playZone;
 };

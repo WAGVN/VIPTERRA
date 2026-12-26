@@ -1,8 +1,11 @@
 #pragma once
 /**
  * @file TransformSystem.h
- * @brief 层级世界变换矩阵更新系统
- * @details 按父到子顺序递推计算 TransformComponent::worldMatrix，确保所有渲染/物理/音频读取到一致的世界位姿
+ * @brief 增量式层级世界变换矩阵更新系统
+ * @details
+ *  - UpdateAll 使用增量脏判定：静态无父子变更实体完全跳过矩阵计算；
+ *  - UpdateSubtree 仅更新新建预制体或局部子树，避免触发全场景刷新；
+ *  - 同时支持 C++/Lua 直接修改 position/rotation/scale 而未显式标 dirty 的自动检测。
  */
 
 #include "vipterra/ecs/World.h"
@@ -11,8 +14,11 @@ namespace vipterra {
 
 class TransformSystem {
 public:
-    /// 更新世界内所有实体的 worldMatrix
+    /// 增量更新世界内所有脏实体及其子树的 worldMatrix
     static void UpdateAll(World& world);
+
+    /// 仅更新指定根节点及其后代的世界矩阵
+    static void UpdateSubtree(World& world, Entity root);
 
     /// 计算单个实体的即时世界矩阵（即使本帧尚未调用 UpdateAll）
     static Mat4 ComputeWorldMatrix(const World& world, Entity entity);

@@ -4,6 +4,7 @@
  * @brief VIPTERRA 完整 3D 编辑器层（支持独立运行或以 F1 开关嵌入开发态运行时）
  */
 
+#include "vipterra/core/Log.h"
 #include "vipterra/editor/AiAutomationBridge.h"
 #include "vipterra/editor/EditorCommandRegistry.h"
 #include "vipterra/editor/ImGuiNvrhiBackend.h"
@@ -11,7 +12,10 @@
 #include "vipterra/editor/UndoRedo.h"
 #include "vipterra/runtime/EngineApp.h"
 
+#include <deque>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
 struct ImGuiContext;
 
@@ -34,13 +38,17 @@ public:
     void OnUpdate(float deltaTime) override;
     void OnBeforeSceneRender(CameraViewOverride& outCameraOverride, DebugDraw& outDebugDraw) override;
     void OnRenderUI(nvrhi::ITexture* backBuffer) override;
-    void OnBeforeSwapChainResize() override { m_imguiBackend.ClearFramebufferCache(); }
+    void OnBeforeSwapChainResize() override {
+        m_imguiBackend.ClearFramebufferCache();
+        m_imguiBackend.ClearTextureBindingCache();
+    }
     bool ShouldSimulateGame() const override { return m_isPlaying && !m_isPaused; }
     bool ShouldRenderDirectlyToBackBuffer() const override { return m_embeddedMode && !m_visible; }
 
     EditorCommandRegistry& GetCommandRegistry() noexcept { return m_commands; }
     TransformGizmo& GetGizmo() noexcept { return m_gizmo; }
     UndoRedoStack& GetUndoStack() noexcept { return m_undoStack; }
+    const ImGuiNvrhiBackend& GetImGuiBackend() const noexcept { return m_imguiBackend; }
 
     /// 跨平台查找可用中文字体（优先项目自定义 assets/fonts/，其次探测系统自带无衬线中文字体）
     static std::string FindChineseFontPath(const std::string& customFontPath = {});
@@ -110,7 +118,23 @@ private:
     bool m_viewportHovered = false;
     TransformComponent m_gizmoStartSnapshot;
 
-    // UI 输入缓冲
+    // UI 输入缓冲与面板增量缓存
+    struct HierarchyRow {
+        Entity entity = Entity::Null();
+        int depth = 0;
+        bool hasChildren = false;
+        bool expanded = false;
+    };
+    std::vector<HierarchyRow> m_hierarchyRows;
+    std::unordered_set<std::uint64_t> m_expandedEntities;
+    std::uint64_t m_hierarchyWorldVersion = 0;
+    bool m_hierarchyForceRebuild = true;
+
+    std::deque<LogEntry> m_consoleLogs;
+    std::uint64_t m_lastLogSeq = 0;
+    int m_consoleLevelFilter = 0; // 0=全部, 1=Info+, 2=Warn+, 3=Error
+    std::string m_imguiIniPath;
+
     char m_scenePathBuf[256] = "scenes/main.vscene";
     char m_gltfPathBuf[256] = "assets/models/character.glb";
     char m_hdriPathBuf[256] = "";
