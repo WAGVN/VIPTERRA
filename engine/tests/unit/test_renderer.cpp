@@ -448,3 +448,63 @@ TEST_CASE("REN-01 - CSM 远景级联在修改 FOV、分割距离或移动投射�
     renderer.Shutdown();
     ctx.Shutdown();
 }
+
+TEST_CASE("REN-03 - 蒙皮网格骨骼大幅位移超出绑定姿态包围盒时主通道与阴影仍正常绘制") {
+    VulkanContextConfig cfg;
+    cfg.headless = true;
+    cfg.enableValidation = true;
+    VulkanContext ctx;
+    REQUIRE(ctx.Initialize(nullptr, cfg));
+
+    AssetManager assets;
+    SceneRenderer renderer;
+    REQUIRE(renderer.Initialize(&ctx, &assets, 320, 180));
+
+    MeshData skinnedBox = ProceduralMesh::CreateCube(1.5f);
+    for (auto& v : skinnedBox.vertices) {
+        v.joints = UVec4(0u, 0u, 0u, 0u);
+        v.weights = Vec4(1.0f, 0.0f, 0.0f, 0.0f);
+    }
+    skinnedBox.RecomputeBounds();
+    REQUIRE(skinnedBox.boneLocalBounds.size() == 1);
+    assets.RegisterMesh("test://ren03_skinned_box", std::move(skinnedBox));
+
+    World world;
+    // 相机只观察 (40, 0, 0) 附近，绑定原点 (0, 0, 0) 完全在视锥之外
+    Entity cam = world.CreateEntity("Cam");
+    world.GetComponent<TransformComponent>(cam)->position = {40.0f, 1.5f, 5.0f};
+    world.GetComponent<TransformComponent>(cam)->SetEulerDegrees({-10.0f, 0.0f, 0.0f});
+    world.AddComponent<CameraComponent>(cam).isPrimary = true;
+
+    Entity sun = world.CreateEntity("Sun");
+    world.GetComponent<TransformComponent>(sun)->SetEulerDegrees({-45.0f, 30.0f, 0.0f});
+    auto& sl = world.AddComponent<LightComponent>(sun);
+    sl.type = LightType::Directional;
+    sl.intensity = 4.0f;
+    sl.castShadows = true;
+
+    Entity actor = world.CreateEntity("RemoteSkinnedActor");
+    auto& mr = world.AddComponent<MeshRendererComponent>(actor);
+    mr.meshPath = "test://ren03_skinned_box";
+    mr.material.baseColorFactor = Vec4(0.95f, 0.25f, 0.15f, 1.0f);
+    mr.castShadows = true;
+    auto& anim = world.AddComponent<AnimatorComponent>(actor);
+    anim.boneMatrices = { glm::translate(Mat4(1.0f), Vec3(40.0f, 0.5f, 0.0f)) };
+
+    renderer.RenderScene(world);
+    CHECK(renderer.GetStats().skinnedMeshCount == 1u);
+    CHECK(renderer.GetStats().skinnedVisibleCount == 1u);
+    CHECK(renderer.GetStats().skinnedMainDrawCalls >= 1u);
+    CHECK(renderer.GetStats().skinnedShadowDrawCalls >= 1u);
+    CHECK(renderer.GetStats().triangleCount >= 12u);
+
+    ImageDataRGBA8 img;
+    REQUIRE(renderer.ReadbackOutputRGBA8(img));
+    // 屏幕中心像素必须呈现红色盒子而非深蓝背景
+    const std::size_t centerIdx = ((90u * 320u) + 160u) * 4u;
+    CHECK(img.pixels[centerIdx + 0] > img.pixels[centerIdx + 2]);
+    CHECK(ctx.GetValidationErrorCount() == 0);
+
+    renderer.Shutdown();
+    ctx.Shutdown();
+}

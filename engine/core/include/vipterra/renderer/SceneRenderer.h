@@ -155,6 +155,7 @@ private:
         std::uint32_t vertexCount = 0;
         std::uint64_t cpuRevision = 0;
         AABB bounds;
+        std::vector<AABB> boneLocalBounds;
     };
 
     struct MaterialTexKey {
@@ -210,6 +211,7 @@ private:
         bool voxelDynamic = false;
         bool isMorph = false;
         bool isAlphaMask = false;
+        bool inMainView = true;
         float camDistSq = 0.0f;
         Vec3 worldCenter{0.0f};
         float worldRadius = 1.0f;

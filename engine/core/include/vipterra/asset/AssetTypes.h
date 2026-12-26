@@ -40,12 +40,33 @@ struct MeshData {
     std::vector<std::uint32_t> indices;
     std::vector<MorphTargetDelta> morphTargets;
     AABB bounds;
+    std::vector<AABB> boneLocalBounds; // 每根骨骼影响的顶点局部保守包围盒（用于蒙皮视锥与阴影剔除）
     std::uint64_t revision = 1;
 
     void RecomputeBounds() {
         bounds = AABB{};
+        boneLocalBounds.clear();
+        std::uint32_t maxJoint = 0;
+        bool hasSkinWeights = false;
         for (const auto& v : vertices) {
             bounds.Expand(v.position);
+            for (int k = 0; k < 4; ++k) {
+                if (v.weights[k] > 1e-4f) {
+                    hasSkinWeights = true;
+                    maxJoint = std::max(maxJoint, std::min(v.joints[k], 127u));
+                }
+            }
+        }
+        if (hasSkinWeights) {
+            boneLocalBounds.resize(static_cast<std::size_t>(maxJoint) + 1u);
+            for (const auto& v : vertices) {
+                for (int k = 0; k < 4; ++k) {
+                    if (v.weights[k] > 1e-4f) {
+                        const std::uint32_t j = std::min(v.joints[k], 127u);
+                        boneLocalBounds[j].Expand(v.position);
+                    }
+                }
+            }
         }
     }
 

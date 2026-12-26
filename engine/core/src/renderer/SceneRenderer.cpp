@@ -1540,6 +1540,7 @@ const SceneRenderer::GpuMesh* SceneRenderer::GetOrUploadMesh(const std::string& 
     gpu.vertexCount = static_cast<std::uint32_t>(cpuMesh->vertices.size());
     gpu.cpuRevision = cpuMesh->revision;
     gpu.bounds = cpuMesh->bounds;
+    gpu.boneLocalBounds = cpuMesh->boneLocalBounds;
 
     nvrhi::BufferDesc vbd;
     vbd.byteSize = m_vertexPackScratch.size() * sizeof(GpuVertex);
@@ -1590,6 +1591,7 @@ const SceneRenderer::GpuMesh* SceneRenderer::GetOrUploadMorphedMesh(
         it->second.sourceRevision = cpuMesh.revision;
         it->second.lastWeights = weights;
         it->second.mesh.bounds = morphed.bounds;
+        it->second.mesh.boneLocalBounds = morphed.boneLocalBounds;
         EnsureUploadCmdOpen();
         m_uploadCmd->writeBuffer(
             it->second.mesh.vertexBuffer,
@@ -1612,6 +1614,7 @@ const SceneRenderer::GpuMesh* SceneRenderer::GetOrUploadMorphedMesh(
     entry.mesh.indexCount = static_cast<std::uint32_t>(morphed.indices.size());
     entry.mesh.cpuRevision = cpuMesh.revision;
     entry.mesh.bounds = morphed.bounds;
+    entry.mesh.boneLocalBounds = morphed.boneLocalBounds;
 
     nvrhi::BufferDesc vbd;
     vbd.byteSize = m_vertexPackScratch.size() * sizeof(GpuVertex);
@@ -2187,7 +2190,34 @@ void SceneRenderer::RenderScene(
         }
         if (!gpuMesh || gpuMesh->indexCount == 0) continue;
 
-        const AABB worldBounds = TransformAabb(gpuMesh->bounds, tf->worldMatrix);
+        // 按骨骼矩阵求保守蒙皮包围盒（若无局部骨骼包围盒则对网格 bounds 取全骨骼矩阵变换并集）
+        AABB localBounds = gpuMesh->bounds;
+        if (anim && !anim->boneMatrices.empty()) {
+            AABB skinnedLocal;
+            const std::size_t boneCount = std::min<std::size_t>(anim->boneMatrices.size(), 128u);
+            if (!gpuMesh->boneLocalBounds.empty()) {
+                const std::size_t n = std::min(boneCount, gpuMesh->boneLocalBounds.size());
+                for (std::size_t b = 0; b < n; ++b) {
+                    if (gpuMesh->boneLocalBounds[b].valid) {
+                        skinnedLocal.Expand(TransformAabb(gpuMesh->boneLocalBounds[b], anim->boneMatrices[b]));
+                    }
+                }
+            } else if (localBounds.valid) {
+                for (std::size_t b = 0; b < boneCount; ++b) {
+                    skinnedLocal.Expand(TransformAabb(localBounds, anim->boneMatrices[b]));
+                }
+            }
+            if (skinnedLocal.valid) {
+                localBounds = skinnedLocal;
+            }
+        }
+
+        AABB worldBounds = TransformAabb(localBounds, tf->worldMatrix);
+        if (mr->material.windStrength > 0.0001f && worldBounds.valid) {
+            const float pad = mr->material.windStrength * 4.0f;
+            worldBounds.min.x -= pad; worldBounds.min.z -= pad;
+            worldBounds.max.x += pad; worldBounds.max.z += pad;
+        }
         const bool inMainView = AabbInFrustum(viewFrustum, worldBounds);
         if (!inMainView && !mr->castShadows) continue;
 
@@ -2232,6 +2262,7 @@ void SceneRenderer::RenderScene(
         item.voxelDynamic = mr->material.voxelDynamicLighting;
         item.isMorph = isMorph;
         item.isAlphaMask = (mr->material.alphaMode == AlphaMode::Mask);
+        item.inMainView = inMainView;
         item.camDistSq = distSq;
         item.worldCenter = worldBounds.valid ? worldBounds.Center() : tf->GetWorldPosition();
         item.worldRadius = worldBounds.valid ? glm::length(worldBounds.Extents()) : 1.0f;
@@ -2905,7 +2936,7 @@ void SceneRenderer::RenderScene(
         const float sh = static_cast<float>(m_sceneHeight);
 
         for (const auto& item : m_opaqueDraws) {
-            if (item.isAlphaMask || !AabbInFrustum(viewFrustum, item.worldBounds)) continue;
+            if (item.isAlphaMask || !item.inMainView) continue;
             nvrhi::GraphicsState state;
             state.pipeline = m_depthNormalPipeline;
             state.framebuffer = m_depthNormalFb;
@@ -3136,7 +3167,7 @@ void SceneRenderer::RenderScene(
 
         // 4B. 不透明与双面网格（按着色模型特化管线）
         for (const auto& item : m_opaqueDraws) {
-            if (!AabbInFrustum(viewFrustum, item.worldBounds)) continue;
+            if (!item.inMainView) continue;
 
             if (item.hasOutline && EnsureOutlinePipeline()) {
                 nvrhi::GraphicsState oState;
@@ -3241,7 +3272,7 @@ void SceneRenderer::RenderScene(
 
         // 4E. 透明与水面网格（按距相机由远及近绘制）
         for (const auto& item : m_blendDraws) {
-            if (!AabbInFrustum(viewFrustum, item.worldBounds)) continue;
+            if (!item.inMainView) continue;
             auto pso = GetOrCreatePbrPipeline(item.shadingModel, 2, false);
             if (!pso) continue;
             auto obs = GetOrCreateMaterialBindingSet(item.matKey);
