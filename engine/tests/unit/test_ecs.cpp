@@ -145,3 +145,28 @@ TEST_CASE("ECS - 内存快照还原、增量 Transform 改写检测与 CopyEntit
     });
     CHECK(lightCount == 2);
 }
+
+TEST_CASE("ECS-01 - 非递归销毁父实体后子孙 Transform 缓存标脏并恢复独立世界坐标") {
+    World world;
+    Entity parent = world.CreateEntity("Parent");
+    world.GetComponent<TransformComponent>(parent)->position = Vec3(10.0f, 0.0f, 0.0f);
+
+    Entity child = world.CreateEntity("Child");
+    world.GetComponent<TransformComponent>(child)->position = Vec3(1.0f, 2.0f, 3.0f);
+    world.SetParent(child, parent);
+
+    Entity grandChild = world.CreateEntity("GrandChild");
+    world.GetComponent<TransformComponent>(grandChild)->position = Vec3(0.0f, 5.0f, 0.0f);
+    world.SetParent(grandChild, child);
+
+    TransformSystem::UpdateAll(world);
+    CHECK(glm::length(world.GetComponent<TransformComponent>(child)->GetWorldPosition() - Vec3(11.0f, 2.0f, 3.0f)) < 1e-4f);
+    CHECK(glm::length(world.GetComponent<TransformComponent>(grandChild)->GetWorldPosition() - Vec3(11.0f, 7.0f, 3.0f)) < 1e-4f);
+
+    world.DestroyEntity(parent, false);
+    TransformSystem::UpdateAll(world);
+
+    CHECK(world.GetParent(child).IsNull());
+    CHECK(glm::length(world.GetComponent<TransformComponent>(child)->GetWorldPosition() - Vec3(1.0f, 2.0f, 3.0f)) < 1e-4f);
+    CHECK(glm::length(world.GetComponent<TransformComponent>(grandChild)->GetWorldPosition() - Vec3(1.0f, 7.0f, 3.0f)) < 1e-4f);
+}

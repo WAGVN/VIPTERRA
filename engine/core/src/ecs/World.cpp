@@ -81,6 +81,9 @@ void World::DestroyEntity(Entity entity, bool recursive) {
                     if (auto* childHier = GetComponent<HierarchyComponent>(child)) {
                         childHier->parent = Entity::Null();
                     }
+                    if (auto* childTf = GetComponent<TransformComponent>(child)) {
+                        childTf->InvalidateLocalCache();
+                    }
                 }
             }
         } else {
