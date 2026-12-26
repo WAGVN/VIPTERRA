@@ -26,6 +26,9 @@ public:
         Mat4& outWorldMatrix
     );
 
+    /// 从根节点或其子孙中查找第一个带 AnimatorComponent 的实体
+    static Entity FindFirstAnimator(const World& world, Entity root);
+
 private:
     std::vector<PoseTrs> m_poseScratch;
     std::vector<PoseTrs> m_blendScratch;

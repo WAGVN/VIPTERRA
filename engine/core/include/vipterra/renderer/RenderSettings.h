@@ -148,18 +148,30 @@ inline void ApplyQualityPreset(RenderSettings& s, RenderQualityPreset preset) {
 }
 
 struct RenderStats {
-    std::uint32_t drawCalls = 0;       // 全管线总绘制调用（含阴影/深度/主通道/后处理/UI）
+    std::uint32_t drawCalls = 0;       // 全管线总绘制调用（含阴影/深度/SSAO/主通道/后处理/UI）
     std::uint32_t shadowDrawCalls = 0;
     std::uint32_t depthDrawCalls = 0;
+    std::uint32_t ssaoDrawCalls = 0;
     std::uint32_t mainDrawCalls = 0;
     std::uint32_t postUiDrawCalls = 0;
+    std::uint32_t skinnedDrawCalls = 0;
+    std::uint32_t skinnedMainDrawCalls = 0;
+    std::uint32_t skinnedShadowDrawCalls = 0;
+    std::uint32_t skinnedMeshCount = 0;
+    std::uint32_t skinnedVisibleCount = 0;
+    std::uint32_t autoInstancedDrawCalls = 0;
+    std::uint32_t autoInstancedInstances = 0;
+    std::uint32_t occludedMeshCount = 0;
+    std::uint32_t dynamicResRebuildCount = 0;
     std::uint32_t triangleCount = 0;
     std::uint32_t visibleMeshCount = 0;
     std::uint32_t lightCount = 0;
     std::uint32_t viewportWidth = 0;
     std::uint32_t viewportHeight = 0;
     std::uint32_t gpuUploadsThisFrame = 0;
+    std::uint64_t ssboUploadBytesThisFrame = 0;
     std::uint32_t pendingRetiredResources = 0;
+    float effectiveRenderScale = 1.0f;
     float cpuRenderMs = 0.0f;
     float gpuTotalMs = 0.0f;
     float gpuShadowMs = 0.0f;

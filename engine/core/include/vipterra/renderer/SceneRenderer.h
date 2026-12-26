@@ -224,6 +224,7 @@ private:
         std::uint8_t bucket = 0;
         bool castShadows = false;
         bool isAlphaMask = false;
+        bool isAutoInstanced = false;
         AABB worldBounds;
     };
 
@@ -365,6 +366,7 @@ private:
     std::vector<RetiredTexture> m_retiredTextures;
     std::vector<RetiredBindingSet> m_retiredBindingSets;
     std::uint64_t m_renderFrameIndex = 0;
+    std::uint32_t m_pendingExternalGpuUploads = 0;
 
     // 级联 2/3 远景跳帧缓存状态
     std::array<Mat4, 4> m_cachedCascadeViewProj{Mat4(1.0f), Mat4(1.0f), Mat4(1.0f), Mat4(1.0f)};

@@ -616,4 +616,21 @@ bool AnimationSystem::GetBoneWorldMatrix(
     return false;
 }
 
+Entity AnimationSystem::FindFirstAnimator(const World& world, Entity root) {
+    if (!world.IsAlive(root)) return Entity::Null();
+    if (world.HasComponent<AnimatorComponent>(root)) return root;
+
+    std::vector<Entity> queue;
+    queue.push_back(root);
+    for (std::size_t head = 0; head < queue.size(); ++head) {
+        const Entity cur = queue[head];
+        for (Entity child : world.GetChildrenRaw(cur)) {
+            if (!world.IsAlive(child)) continue;
+            if (world.HasComponent<AnimatorComponent>(child)) return child;
+            queue.push_back(child);
+        }
+    }
+    return Entity::Null();
+}
+
 } // namespace vipterra

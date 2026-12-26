@@ -1165,7 +1165,7 @@ void SceneRenderer::UpdateTextureInPlace(const std::string& key, const ImageData
         m_uploadCmd->writeTexture(it->second.texture, 0, 0, img.pixels.data(),
                                   static_cast<std::size_t>(img.width) * 4u);
         it->second.lastUsedFrame = m_renderFrameIndex;
-        ++m_stats.gpuUploadsThisFrame;
+        ++m_pendingExternalGpuUploads;
         return;
     }
 
@@ -1191,7 +1191,7 @@ void SceneRenderer::UpdateAlpha8TextureInPlace(
         EnsureUploadCmdOpen();
         m_uploadCmd->writeTexture(it->second.texture, 0, 0, alphaPixels, static_cast<std::size_t>(width));
         it->second.lastUsedFrame = m_renderFrameIndex;
-        ++m_stats.gpuUploadsThisFrame;
+        ++m_pendingExternalGpuUploads;
         return;
     }
 
@@ -1218,7 +1218,7 @@ void SceneRenderer::UpdateAlpha8TextureInPlace(
 
     EnsureUploadCmdOpen();
     m_uploadCmd->writeTexture(tex, 0, 0, alphaPixels, static_cast<std::size_t>(width));
-    ++m_stats.gpuUploadsThisFrame;
+    ++m_pendingExternalGpuUploads;
 
     const std::size_t approxBytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
     m_totalTextureBytes += approxBytes;
@@ -1818,6 +1818,9 @@ void SceneRenderer::RenderScene(
     }
 
     m_stats = {};
+    m_stats.gpuUploadsThisFrame = m_pendingExternalGpuUploads;
+    m_pendingExternalGpuUploads = 0;
+    m_stats.effectiveRenderScale = m_effectiveRenderScale;
     m_stats.viewportWidth = m_outputWidth;
     m_stats.viewportHeight = m_outputHeight;
     m_stats.pendingRetiredResources = static_cast<std::uint32_t>(
@@ -2172,6 +2175,8 @@ void SceneRenderer::RenderScene(
             boneBase = static_cast<std::uint32_t>(m_frameBones.size());
             const std::size_t count = std::min<std::size_t>(anim->boneMatrices.size(), 128u);
             m_frameBones.insert(m_frameBones.end(), anim->boneMatrices.begin(), anim->boneMatrices.begin() + count);
+            ++m_stats.skinnedMeshCount;
+            if (inMainView) ++m_stats.skinnedVisibleCount;
         }
 
         const bool isBlend = (mr->material.alphaMode == AlphaMode::Blend) ||
@@ -2282,7 +2287,9 @@ void SceneRenderer::RenderScene(
                 idi.bucket = k0.bucket;
                 idi.castShadows = anyCastShadow;
                 idi.isAlphaMask = m_autoInstCandidates[keys[runBegin].second].isAlphaMask;
+                idi.isAutoInstanced = true;
                 idi.worldBounds = mergedBounds;
+                m_stats.autoInstancedInstances += static_cast<std::uint32_t>(runLen);
                 m_instancedDraws.push_back(idi);
             } else {
                 for (std::size_t r = runBegin; r < runEnd; ++r) {
@@ -2616,38 +2623,65 @@ void SceneRenderer::RenderScene(
 
     // 10. Pass 1 前集中上传全部帧缓冲（ObjectSSBO / BoneSSBO / AutoInstVB / DebugVB / ParticleVB / UiVB）
     if (!m_frameObjects.empty()) {
-        m_renderCmd->writeBuffer(m_objectSsbo, m_frameObjects.data(), m_frameObjects.size() * sizeof(ObjectGpuData));
+        const std::size_t bytes = m_frameObjects.size() * sizeof(ObjectGpuData);
+        m_renderCmd->writeBuffer(m_objectSsbo, m_frameObjects.data(), bytes);
+        ++m_stats.gpuUploadsThisFrame;
+        m_stats.ssboUploadBytesThisFrame += bytes;
     }
-    m_renderCmd->writeBuffer(m_boneSsbo, m_frameBones.data(), m_frameBones.size() * sizeof(Mat4));
+    {
+        const std::size_t bytes = m_frameBones.size() * sizeof(Mat4);
+        m_renderCmd->writeBuffer(m_boneSsbo, m_frameBones.data(), bytes);
+        ++m_stats.gpuUploadsThisFrame;
+        m_stats.ssboUploadBytesThisFrame += bytes;
+    }
     if (!m_frameAutoInstances.empty()) {
-        m_renderCmd->writeBuffer(m_autoInstanceBuffer, m_frameAutoInstances.data(),
-                                 m_frameAutoInstances.size() * sizeof(InstanceGpuData));
+        const std::size_t bytes = m_frameAutoInstances.size() * sizeof(InstanceGpuData);
+        m_renderCmd->writeBuffer(m_autoInstanceBuffer, m_frameAutoInstances.data(), bytes);
+        ++m_stats.gpuUploadsThisFrame;
+        m_stats.ssboUploadBytesThisFrame += bytes;
     }
     if (totalDebugVerts > 0 && m_debugVertexBuffer) {
         if (debugDepthVerts > 0) {
-            m_renderCmd->writeBuffer(m_debugVertexBuffer, debugDraw->GetDepthLines().data(),
-                                     debugDepthVerts * sizeof(DebugVertex), 0);
+            const std::size_t bytes = debugDepthVerts * sizeof(DebugVertex);
+            m_renderCmd->writeBuffer(m_debugVertexBuffer, debugDraw->GetDepthLines().data(), bytes, 0);
+            ++m_stats.gpuUploadsThisFrame;
+            m_stats.ssboUploadBytesThisFrame += bytes;
         }
         if (debugOverlayVerts > 0) {
+            const std::size_t bytes = debugOverlayVerts * sizeof(DebugVertex);
             m_renderCmd->writeBuffer(m_debugVertexBuffer, debugDraw->GetOverlayLines().data(),
-                                     debugOverlayVerts * sizeof(DebugVertex),
-                                     debugDepthVerts * sizeof(DebugVertex));
+                                     bytes, debugDepthVerts * sizeof(DebugVertex));
+            ++m_stats.gpuUploadsThisFrame;
+            m_stats.ssboUploadBytesThisFrame += bytes;
         }
     }
     if (!m_frameParticleVerts.empty() && m_particleVertexBuffer) {
-        m_renderCmd->writeBuffer(m_particleVertexBuffer, m_frameParticleVerts.data(),
-                                 m_frameParticleVerts.size() * sizeof(ParticleVertex));
+        const std::size_t bytes = m_frameParticleVerts.size() * sizeof(ParticleVertex);
+        m_renderCmd->writeBuffer(m_particleVertexBuffer, m_frameParticleVerts.data(), bytes);
+        ++m_stats.gpuUploadsThisFrame;
+        m_stats.ssboUploadBytesThisFrame += bytes;
     }
     if (uiCanvas && !uiCanvas->GetFlatVertices().empty() && m_uiVertexBuffer) {
-        m_renderCmd->writeBuffer(m_uiVertexBuffer, uiCanvas->GetFlatVertices().data(),
-                                 uiCanvas->GetFlatVertices().size() * sizeof(UiVertex));
+        const std::size_t bytes = uiCanvas->GetFlatVertices().size() * sizeof(UiVertex);
+        m_renderCmd->writeBuffer(m_uiVertexBuffer, uiCanvas->GetFlatVertices().data(), bytes);
+        ++m_stats.gpuUploadsThisFrame;
+        m_stats.ssboUploadBytesThisFrame += bytes;
     }
 
-    auto recordDraw = [&](const nvrhi::DrawArguments& args, bool isShadow, bool isDepth) {
+    auto recordDraw = [&](const nvrhi::DrawArguments& args, bool isShadow, bool isDepth,
+                          bool isSkinned = false, bool isAutoInstanced = false) {
         ++m_stats.drawCalls;
         if (isShadow) ++m_stats.shadowDrawCalls;
         else if (isDepth) ++m_stats.depthDrawCalls;
         else ++m_stats.mainDrawCalls;
+        if (isSkinned) {
+            ++m_stats.skinnedDrawCalls;
+            if (isShadow) ++m_stats.skinnedShadowDrawCalls;
+            else if (!isDepth) ++m_stats.skinnedMainDrawCalls;
+        }
+        if (isAutoInstanced && !isShadow && !isDepth) {
+            ++m_stats.autoInstancedDrawCalls;
+        }
         m_stats.triangleCount += (args.vertexCount / 3u) * std::max(1u, args.instanceCount);
     };
 
@@ -2683,7 +2717,7 @@ void SceneRenderer::RenderScene(
                 nvrhi::DrawArguments args;
                 args.vertexCount = item.mesh->indexCount;
                 m_renderCmd->drawIndexed(args);
-                recordDraw(args, true, false);
+                recordDraw(args, true, false, item.boneBase != kNoSkinBoneBase, false);
             }
 
             if (!m_instancedDraws.empty()) {
@@ -2729,7 +2763,7 @@ void SceneRenderer::RenderScene(
                         args.instanceCount = idi.instanceCount;
                         args.startInstanceLocation = idi.firstInstance;
                         m_renderCmd->drawIndexed(args);
-                        recordDraw(args, true, false);
+                        recordDraw(args, true, false, false, idi.isAutoInstanced);
                     }
                 }
             }
@@ -2798,7 +2832,7 @@ void SceneRenderer::RenderScene(
             nvrhi::DrawArguments args;
             args.vertexCount = item.mesh->indexCount;
             m_renderCmd->drawIndexed(args);
-            recordDraw(args, false, true);
+            recordDraw(args, false, true, item.boneBase != kNoSkinBoneBase, false);
         }
 
         if (!m_instancedDraws.empty()) {
@@ -2842,7 +2876,7 @@ void SceneRenderer::RenderScene(
                     args.instanceCount = idi.instanceCount;
                     args.startInstanceLocation = idi.firstInstance;
                     m_renderCmd->drawIndexed(args);
-                    recordDraw(args, false, true);
+                    recordDraw(args, false, true, false, idi.isAutoInstanced);
                 }
             }
         }
@@ -2918,6 +2952,7 @@ void SceneRenderer::RenderScene(
         m_renderCmd->setGraphicsState(ssaoState);
         m_renderCmd->draw(nvrhi::DrawArguments().setVertexCount(3));
         ++m_stats.drawCalls;
+        ++m_stats.ssaoDrawCalls;
 
         BlurUboData blurData;
         blurData.texelSize = Vec4(1.0f / static_cast<float>(m_ssaoWidth), 1.0f / static_cast<float>(m_ssaoHeight), 0.0f, 0.0f);
@@ -2931,6 +2966,7 @@ void SceneRenderer::RenderScene(
         m_renderCmd->setGraphicsState(blurState);
         m_renderCmd->draw(nvrhi::DrawArguments().setVertexCount(3));
         ++m_stats.drawCalls;
+        ++m_stats.ssaoDrawCalls;
     }
     m_renderCmd->endTimerQuery(tfSlot.ssao);
 
@@ -3029,7 +3065,7 @@ void SceneRenderer::RenderScene(
                 nvrhi::DrawArguments oArgs;
                 oArgs.vertexCount = item.mesh->indexCount;
                 m_renderCmd->drawIndexed(oArgs);
-                recordDraw(oArgs, false, false);
+                recordDraw(oArgs, false, false, item.boneBase != kNoSkinBoneBase, false);
             }
 
             auto pso = GetOrCreatePbrPipeline(item.shadingModel, item.bucket, false);
@@ -3051,7 +3087,7 @@ void SceneRenderer::RenderScene(
             nvrhi::DrawArguments args;
             args.vertexCount = item.mesh->indexCount;
             m_renderCmd->drawIndexed(args);
-            recordDraw(args, false, false);
+            recordDraw(args, false, false, item.boneBase != kNoSkinBoneBase, false);
         }
 
         // 4C. 硬件实例化网格（自动静态合批 + 显式 InstancedMeshComponent）
@@ -3079,7 +3115,7 @@ void SceneRenderer::RenderScene(
             args.instanceCount = idi.instanceCount;
             args.startInstanceLocation = idi.firstInstance;
             m_renderCmd->drawIndexed(args);
-            recordDraw(args, false, false);
+            recordDraw(args, false, false, false, idi.isAutoInstanced);
         }
 
         // 4D. 天空盒
@@ -3136,7 +3172,7 @@ void SceneRenderer::RenderScene(
             nvrhi::DrawArguments args;
             args.vertexCount = item.mesh->indexCount;
             m_renderCmd->drawIndexed(args);
-            recordDraw(args, false, false);
+            recordDraw(args, false, false, item.boneBase != kNoSkinBoneBase, false);
         }
 
         // 4F. 公告牌粒子与刀光拖尾（复用单帧 ParticleVB）

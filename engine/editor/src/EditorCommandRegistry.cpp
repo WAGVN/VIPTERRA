@@ -193,6 +193,8 @@ void EditorCommandRegistry::RegisterDefaults(const EditorStateRefs& refs) {
                 {"physicsBodies", app->GetPhysics().GetBodyCount()},
                 {"activeHdri", app->GetRenderer().GetActiveHdriPath()},
                 {"drawCalls", stats.drawCalls},
+                {"skinnedDrawCalls", stats.skinnedDrawCalls},
+                {"skinnedMeshCount", stats.skinnedMeshCount},
                 {"triangles", stats.triangleCount},
                 {"viewportWidth", stats.viewportWidth},
                 {"viewportHeight", stats.viewportHeight}

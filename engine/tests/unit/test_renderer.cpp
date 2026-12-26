@@ -6,6 +6,7 @@
 #include <doctest/doctest.h>
 
 #include "vipterra/asset/AssetManager.h"
+#include "vipterra/asset/ProceduralMesh.h"
 #include "vipterra/asset/GltfLoader.h"
 #include "vipterra/core/FileSystem.h"
 #include "vipterra/renderer/SceneRenderer.h"
@@ -238,13 +239,20 @@ TEST_CASE("SceneRenderer Wave6 SSBO Growth, AutoInstancing, ShadingModels & Rend
     sl.castShadows = true;
 
     // 1. 60 个蒙皮实体（每个 16 根骨骼，共 960 骨骼 > 初始 BoneSSBO 容量 256，校验动态扩容 + PushConstants 偏移）
+    MeshData skinnedCube = ProceduralMesh::CreateCube(1.0f);
+    for (auto& v : skinnedCube.vertices) {
+        v.joints = UVec4(0u, 15u, 0u, 0u);
+        v.weights = Vec4(0.5f, 0.5f, 0.0f, 0.0f);
+    }
+    assets.RegisterMesh("test://skinned_cube", std::move(skinnedCube));
+
     for (int i = 0; i < 60; ++i) {
         Entity e = world.CreateEntity("Skin_" + std::to_string(i));
         auto* tf = world.GetComponent<TransformComponent>(e);
         tf->position = {static_cast<float>((i % 10) - 5) * 1.4f, 0.5f, static_cast<float>(i / 10) * -1.4f};
         tf->scale = Vec3(0.45f);
         auto& mr = world.AddComponent<MeshRendererComponent>(e);
-        mr.primitive = PrimitiveMeshType::Cube;
+        mr.meshPath = "test://skinned_cube";
         mr.material.baseColorFactor = Vec4(0.8f, 0.45f, 0.3f, 1.0f);
         auto& anim = world.AddComponent<AnimatorComponent>(e);
         anim.boneMatrices.assign(16, Mat4(1.0f));
@@ -311,8 +319,23 @@ TEST_CASE("SceneRenderer Wave6 SSBO Growth, AutoInstancing, ShadingModels & Rend
 
     renderer.RenderScene(world);
     const std::uint32_t firstMainDraws = renderer.GetStats().mainDrawCalls;
+    CHECK(renderer.GetStats().skinnedMeshCount == 60u);
+    CHECK(renderer.GetStats().skinnedDrawCalls >= 60u);
+    CHECK(renderer.GetStats().autoInstancedDrawCalls >= 1u);
     // 12 个合批为 1 次 DrawCall，总 mainDrawCalls 应低于未合批数量（60 + 12 + 3 + outline + sky = 77）
     CHECK(firstMainDraws < 70u);
+
+    ImageDataRGBA8 imgIdentity;
+    REQUIRE(renderer.ReadbackOutputRGBA8(imgIdentity));
+
+    // 对 60 个蒙皮实体施加非单位骨骼变换，验证 GPU 蒙皮矩阵真实生效且改变渲染结果
+    const Mat4 posedMat = glm::translate(Mat4(1.0f), Vec3(0.0f, 1.5f, 0.0f))
+                        * glm::rotate(Mat4(1.0f), glm::radians(35.0f), Vec3(0.0f, 0.0f, 1.0f));
+    if (auto* animPool = world.GetPool<AnimatorComponent>()) {
+        for (auto& anim : animPool->Data()) {
+            std::fill(anim.boneMatrices.begin(), anim.boneMatrices.end(), posedMat);
+        }
+    }
 
     for (int f = 0; f < 5; ++f) {
         renderer.RenderScene(world);
@@ -325,6 +348,15 @@ TEST_CASE("SceneRenderer Wave6 SSBO Growth, AutoInstancing, ShadingModels & Rend
     CHECK(img.height == 180);
     CHECK(ComputeMeanLuma(img) > 10.0);
     CHECK(ComputeLumaStdDev(img) > 5.0);
+
+    double meanAbsDiff = 0.0;
+    for (std::size_t i = 0; i < img.pixels.size(); i += 4) {
+        meanAbsDiff += std::abs(static_cast<int>(img.pixels[i + 0]) - static_cast<int>(imgIdentity.pixels[i + 0]));
+        meanAbsDiff += std::abs(static_cast<int>(img.pixels[i + 1]) - static_cast<int>(imgIdentity.pixels[i + 1]));
+        meanAbsDiff += std::abs(static_cast<int>(img.pixels[i + 2]) - static_cast<int>(imgIdentity.pixels[i + 2]));
+    }
+    meanAbsDiff /= static_cast<double>((img.pixels.size() / 4) * 3);
+    CHECK(meanAbsDiff > 0.2);
     CHECK(ctx.GetValidationErrorCount() == 0);
 
     renderer.Shutdown();

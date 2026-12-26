@@ -146,6 +146,7 @@ public:
 
     bool HasBody(Entity entity) const;
     std::size_t GetBodyCount() const;
+    std::size_t GetActiveBodyCount() const;
 
 private:
     struct Impl;

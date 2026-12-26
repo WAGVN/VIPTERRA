@@ -161,9 +161,11 @@ TEST_CASE("Integration - 全引擎能力闭环验证与三幅视觉截图生成"
     const Entity soldier = app.GetAssets().ImportGltfIntoWorld(world, actorPath, "SkinnedSoldier");
     REQUIRE(world.IsAlive(soldier));
     world.GetComponent<TransformComponent>(soldier)->position = Vec3(-1.8f, 0.4f, 4.5f);
-    if (auto* anim = world.GetComponent<AnimatorComponent>(soldier)) {
-        anim->CrossFade("Tilt", 0.25f, true);
-    }
+    const Entity soldierAnimEnt = AnimationSystem::FindFirstAnimator(world, soldier);
+    REQUIRE(world.IsAlive(soldierAnimEnt));
+    auto* soldierAnim = world.GetComponent<AnimatorComponent>(soldierAnimEnt);
+    REQUIRE(soldierAnim != nullptr);
+    soldierAnim->CrossFade("Action", 0.25f, true);
 
     Entity rifle = world.CreateEntity("BoneAttachedRifle");
     auto& rifleMr = world.AddComponent<MeshRendererComponent>(rifle);
@@ -171,9 +173,9 @@ TEST_CASE("Integration - 全引擎能力闭环验证与三幅视觉截图生成"
     rifleMr.material.baseColorFactor = Vec4(0.18f, 0.20f, 0.22f, 1.0f);
     rifleMr.material.metallicFactor = 0.85f;
     auto& ba = world.AddComponent<BoneAttachmentComponent>(rifle);
-    ba.targetEntity = soldier;
-    ba.targetUuid = world.GetComponent<TagComponent>(soldier)->uuid;
-    ba.boneName = "Mid";
+    ba.targetEntity = soldierAnimEnt;
+    ba.targetUuid = world.GetComponent<TagComponent>(soldierAnimEnt)->uuid;
+    ba.boneName = "Arm";
     ba.localPosition = Vec3(0.45f, 0.1f, 0.0f);
     world.GetComponent<TransformComponent>(rifle)->scale = Vec3(0.85f, 0.14f, 0.18f);
 
@@ -242,6 +244,13 @@ TEST_CASE("Integration - 全引擎能力闭环验证与三幅视觉截图生成"
     for (int i = 0; i < 20; ++i) {
         REQUIRE(app.TickFrame(1.0f / 60.0f));
     }
+    CHECK(world.GetComponent<AnimatorComponent>(soldierAnimEnt)->currentClip == "Action");
+    Mat4 armWorld{1.0f};
+    REQUIRE(AnimationSystem::GetBoneWorldMatrix(world, soldierAnimEnt, "Arm", armWorld));
+    const Vec3 expectedRiflePos = Vec3(armWorld * Vec4(0.45f, 0.1f, 0.0f, 1.0f));
+    CHECK(glm::distance(world.GetComponent<TransformComponent>(rifle)->GetWorldPosition(), expectedRiflePos) < 0.05f);
+    CHECK(app.GetRenderer().GetStats().skinnedMeshCount >= 1u);
+    CHECK(app.GetRenderer().GetStats().skinnedDrawCalls >= 1u);
     REQUIRE(app.GetRenderer().CaptureViewportToPng("test_output/engine_world_skinned_terrain_voxel.png"));
 
     // 开启雾效 + 强 Bloom + 发射 880m/s 子弹爆头 + 截帧 2

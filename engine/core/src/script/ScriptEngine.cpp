@@ -983,10 +983,18 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
         if (!m_ctx.renderer) return t;
         const auto& st = m_ctx.renderer->GetStats();
         t["draw_calls"] = st.drawCalls;
+        t["shadow_draw_calls"] = st.shadowDrawCalls;
+        t["depth_draw_calls"] = st.depthDrawCalls;
+        t["ssao_draw_calls"] = st.ssaoDrawCalls;
+        t["main_draw_calls"] = st.mainDrawCalls;
+        t["skinned_draw_calls"] = st.skinnedDrawCalls;
+        t["skinned_meshes"] = st.skinnedMeshCount;
+        t["auto_instanced_draws"] = st.autoInstancedDrawCalls;
         t["triangles"] = st.triangleCount;
         t["visible_meshes"] = st.visibleMeshCount;
         t["lights"] = st.lightCount;
         t["gpu_uploads"] = st.gpuUploadsThisFrame;
+        t["ssbo_upload_bytes"] = st.ssboUploadBytesThisFrame;
         t["retired_resources"] = st.pendingRetiredResources;
         t["cpu_render_ms"] = st.cpuRenderMs;
         return t;

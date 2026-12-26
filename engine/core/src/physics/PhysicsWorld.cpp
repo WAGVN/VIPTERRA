@@ -1876,6 +1876,11 @@ std::size_t PhysicsWorld::GetBodyCount() const {
     return m_impl->entityToBody.size() + m_impl->characters.size() + m_impl->vehicles.size();
 }
 
+std::size_t PhysicsWorld::GetActiveBodyCount() const {
+    if (!m_impl->initialized || !m_impl->physicsSystem) return 0;
+    return static_cast<std::size_t>(m_impl->physicsSystem->GetNumActiveBodies(JPH::EBodyType::RigidBody));
+}
+
 void PhysicsWorld::Shutdown() {
     if (!m_impl->initialized) return;
     ResetBodies();

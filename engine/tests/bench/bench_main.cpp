@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -41,6 +42,14 @@ struct BenchMetric {
     double p95Ms = 0.0;
     double p99Ms = 0.0;
     std::uint64_t rssBytes = 0;
+    std::uint32_t iterations = 1;
+    std::vector<double> samples;
+    std::uint32_t draws = 0;
+    std::uint32_t skinnedDraws = 0;
+    std::uint32_t skinnedMeshes = 0;
+    std::uint32_t activeBodies = 0;
+    std::uint64_t uploadBytes = 0;
+    double gpuMs = 0.0;
     std::string note;
 };
 
@@ -70,162 +79,233 @@ void ComputePercentiles(std::vector<double> samples, double& outP50, double& out
     outP99 = pick(0.99);
 }
 
+BenchMetric MakeMetricFromSamples(
+    const std::string& name,
+    const std::vector<double>& samples,
+    std::uint64_t rssBytes,
+    const std::string& note = {}
+) {
+    BenchMetric m;
+    m.name = name;
+    m.samples = samples;
+    m.iterations = static_cast<std::uint32_t>(samples.size());
+    m.rssBytes = rssBytes;
+    m.note = note;
+    ComputePercentiles(samples, m.valueMs, m.p95Ms, m.p99Ms);
+    return m;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     std::string jsonOutPath;
+    int repeats = 5;
+    bool cpuOnly = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--json-out" && i + 1 < argc) {
             jsonOutPath = argv[++i];
+        } else if (arg == "--repeats" && i + 1 < argc) {
+            repeats = std::max(1, std::atoi(argv[++i]));
+        } else if (arg == "--cpu-only") {
+            cpuOnly = true;
         }
     }
 
     Logger::Instance().SetMinLevel(LogLevel::Warn);
     std::vector<BenchMetric> metrics;
 
-    // 1. ECS 10k 实体基准
+    // 1. ECS 10k 实体基准（repeats 次独立世界测量）
     {
-        World world;
-        std::vector<Entity> entities;
-        entities.reserve(10000);
-        std::vector<Uuid> uuids;
-        uuids.reserve(10000);
-
-        const double createMs = MeasureMs([&]() {
-            for (int i = 0; i < 10000; ++i) {
-                Entity e = world.CreateEntity("E_" + std::to_string(i));
-                auto* tf = world.GetComponent<TransformComponent>(e);
-                tf->position = Vec3(static_cast<float>(i % 100), 0.0f, static_cast<float>(i / 100));
-                if ((i % 2) == 0) {
-                    auto& mr = world.AddComponent<MeshRendererComponent>(e);
-                    mr.primitive = PrimitiveMeshType::Cube;
-                }
-                entities.push_back(e);
-                uuids.push_back(world.GetComponent<TagComponent>(e)->uuid);
-            }
-        });
-        metrics.push_back({"ECS.Create10k", createMs, createMs, createMs, FrameProfiler::GetProcessRssBytes(), ""});
-
-        std::vector<double> tfSamples;
-        for (int it = 0; it < 20; ++it) {
-            if (it == 10) {
-                // 仅修改 100 个脏实体，检验增量传播差异
-                for (int k = 0; k < 100; ++k) {
-                    world.GetComponent<TransformComponent>(entities[k])->position.y += 0.1f;
-                }
-            }
-            tfSamples.push_back(MeasureMs([&]() {
-                TransformSystem::UpdateAll(world);
-            }));
-        }
-        double p50 = 0, p95 = 0, p99 = 0;
-        ComputePercentiles(tfSamples, p50, p95, p99);
-        metrics.push_back({"ECS.TransformUpdate10k", p50, p95, p99, FrameProfiler::GetProcessRssBytes(), "20 iters"});
-
+        std::vector<double> createSamples, tfSamples, viewSamples, uuidSamples, destroySamples;
+        std::uint64_t rss = 0;
         std::size_t viewCount = 0;
-        const double viewMs = MeasureMs([&]() {
-            for (int it = 0; it < 20; ++it) {
+        for (int r = 0; r < repeats; ++r) {
+            World world;
+            std::vector<Entity> entities;
+            entities.reserve(10000);
+            std::vector<Uuid> uuids;
+            uuids.reserve(10000);
+
+            createSamples.push_back(MeasureMs([&]() {
+                for (int i = 0; i < 10000; ++i) {
+                    Entity e = world.CreateEntity("E_" + std::to_string(i));
+                    auto* tf = world.GetComponent<TransformComponent>(e);
+                    tf->position = Vec3(static_cast<float>(i % 100), 0.0f, static_cast<float>(i / 100));
+                    if ((i % 2) == 0) {
+                        auto& mr = world.AddComponent<MeshRendererComponent>(e);
+                        mr.primitive = PrimitiveMeshType::Cube;
+                    }
+                    entities.push_back(e);
+                    uuids.push_back(world.GetComponent<TagComponent>(e)->uuid);
+                }
+            }));
+
+            for (int it = 0; it < 10; ++it) {
+                if (it == 5) {
+                    for (int k = 0; k < 100; ++k) {
+                        world.GetComponent<TransformComponent>(entities[k])->position.y += 0.1f;
+                    }
+                }
+                tfSamples.push_back(MeasureMs([&]() {
+                    TransformSystem::UpdateAll(world);
+                }));
+            }
+
+            viewSamples.push_back(MeasureMs([&]() {
                 const auto v = world.View<TransformComponent, MeshRendererComponent>();
                 viewCount += v.size();
-            }
-        });
-        metrics.push_back({"ECS.View20x10k", viewMs / 20.0, viewMs / 20.0, viewMs / 20.0, FrameProfiler::GetProcessRssBytes(), "count=" + std::to_string(viewCount)});
+            }));
 
-        const double uuidMs = MeasureMs([&]() {
-            for (int it = 0; it < 500; ++it) {
-                Entity found = world.FindEntityByUuid(uuids[static_cast<std::size_t>(it * 17) % uuids.size()]);
-                if (found.IsNull()) std::abort();
-            }
-        });
-        metrics.push_back({"ECS.FindUuid500", uuidMs, uuidMs, uuidMs, FrameProfiler::GetProcessRssBytes(), ""});
+            uuidSamples.push_back(MeasureMs([&]() {
+                for (int it = 0; it < 500; ++it) {
+                    Entity found = world.FindEntityByUuid(uuids[static_cast<std::size_t>(it * 17) % uuids.size()]);
+                    if (found.IsNull()) std::abort();
+                }
+            }));
 
-        const double destroyMs = MeasureMs([&]() {
-            for (int i = 0; i < 2000; ++i) {
-                world.DestroyEntity(entities[static_cast<std::size_t>(i)]);
-            }
-        });
-        metrics.push_back({"ECS.Destroy2k", destroyMs, destroyMs, destroyMs, FrameProfiler::GetProcessRssBytes(), ""});
+            destroySamples.push_back(MeasureMs([&]() {
+                for (int i = 0; i < 2000; ++i) {
+                    world.DestroyEntity(entities[static_cast<std::size_t>(i)]);
+                }
+            }));
+            rss = FrameProfiler::GetProcessRssBytes();
+        }
+
+        metrics.push_back(MakeMetricFromSamples("ECS.Create10k", createSamples, rss));
+        metrics.push_back(MakeMetricFromSamples("ECS.TransformUpdate10k", tfSamples, rss, "10 iters/repeat"));
+        metrics.push_back(MakeMetricFromSamples("ECS.View10k", viewSamples, rss, "total=" + std::to_string(viewCount)));
+        metrics.push_back(MakeMetricFromSamples("ECS.FindUuid500", uuidSamples, rss));
+        metrics.push_back(MakeMetricFromSamples("ECS.Destroy2k", destroySamples, rss));
     }
 
     // 2. EventBus & Logger 吞吐基准
     {
         struct DummyEvent { int value = 0; };
-        EventBus bus;
+        std::vector<double> busSamples, logSamples;
         std::uint64_t sum = 0;
-        bus.Subscribe<DummyEvent>([&](const DummyEvent& ev) { sum += static_cast<std::uint64_t>(ev.value); });
-        const double busMs = MeasureMs([&]() {
-            for (int i = 0; i < 10000; ++i) {
-                bus.Publish(DummyEvent{i});
-            }
-        });
-        metrics.push_back({"EventBus.Publish10k", busMs, busMs, busMs, FrameProfiler::GetProcessRssBytes(), "sum=" + std::to_string(sum)});
+        for (int r = 0; r < repeats; ++r) {
+            EventBus bus;
+            bus.Subscribe<DummyEvent>([&](const DummyEvent& ev) { sum += static_cast<std::uint64_t>(ev.value); });
+            busSamples.push_back(MeasureMs([&]() {
+                for (int i = 0; i < 10000; ++i) {
+                    bus.Publish(DummyEvent{i});
+                }
+            }));
+        }
+        metrics.push_back(MakeMetricFromSamples("EventBus.Publish10k", busSamples, FrameProfiler::GetProcessRssBytes(), "sum=" + std::to_string(sum)));
 
         Logger::Instance().SetConsoleEnabled(false);
         Logger::Instance().SetMinLevel(LogLevel::Info);
-        Logger::Instance().ClearHistory();
-        const double logMs = MeasureMs([&]() {
-            for (int i = 0; i < 2500; ++i) {
-                VIPTERRA_LOG_INFO("Bench", "Log message payload #", i);
-            }
-        });
+        for (int r = 0; r < repeats; ++r) {
+            Logger::Instance().ClearHistory();
+            logSamples.push_back(MeasureMs([&]() {
+                for (int i = 0; i < 2500; ++i) {
+                    VIPTERRA_LOG_INFO("Bench", "Log message payload #", i);
+                }
+            }));
+        }
         Logger::Instance().ClearHistory();
         Logger::Instance().SetMinLevel(LogLevel::Warn);
         Logger::Instance().SetConsoleEnabled(true);
-        metrics.push_back({"Logger.Log2500", logMs, logMs, logMs, FrameProfiler::GetProcessRssBytes(), ""});
+        metrics.push_back(MakeMetricFromSamples("Logger.Log2500", logSamples, FrameProfiler::GetProcessRssBytes()));
     }
 
-    // 3. Voxel 6x6 生成 / 光照 / 网格同步 / 单格编辑 / 射线基准
+    // 3. Voxel 6x6 生成 / 光照 / 网格同步（CPU-only 与 Full Renderer+Jolt 对照）
     {
-        VoxelWorld voxels;
-        AssetManager assets;
-        World ecsWorld;
-        voxels.BuildDefaultAtlas(assets, nullptr);
+        std::vector<double> genSamples, lightSamples, syncCpuSamples, editCpuSamples, raySamples;
+        std::uint64_t rssCpu = 0;
+        int hits = 0;
+        for (int r = 0; r < repeats; ++r) {
+            VoxelWorld voxels;
+            AssetManager assets;
+            World ecsWorld;
+            voxels.BuildDefaultAtlas(assets, nullptr);
 
-        const double genMs = MeasureMs([&]() {
-            for (int cz = -3; cz < 3; ++cz) {
-                for (int cx = -3; cx < 3; ++cx) {
-                    voxels.GenerateChunkTerrain(cx, cz, 2026u);
+            genSamples.push_back(MeasureMs([&]() {
+                for (int cz = -3; cz < 3; ++cz) {
+                    for (int cx = -3; cx < 3; ++cx) {
+                        voxels.GenerateChunkTerrain(cx, cz, 2026u);
+                    }
                 }
-            }
-        });
-        metrics.push_back({"Voxel.Gen36Chunks", genMs, genMs, genMs, FrameProfiler::GetProcessRssBytes(), ""});
-
-        const double lightMs = MeasureMs([&]() {
-            voxels.RecomputeAllLighting();
-        });
-        metrics.push_back({"Voxel.Relight36Chunks", lightMs, lightMs, lightMs, FrameProfiler::GetProcessRssBytes(), ""});
-
-        const double syncMs = MeasureMs([&]() {
-            voxels.SyncToWorld(ecsWorld, assets, nullptr, nullptr);
-        });
-        metrics.push_back({"Voxel.Sync36Chunks", syncMs, syncMs, syncMs, FrameProfiler::GetProcessRssBytes(), ""});
-
-        std::vector<double> editSamples;
-        for (int i = 0; i < 20; ++i) {
-            const int wx = (i % 8) - 4;
-            const int wz = (i / 8) - 1;
-            const BlockId id = (i % 2 == 0) ? 16 : 1; // 交替放置火把与石头
-            editSamples.push_back(MeasureMs([&]() {
-                voxels.SetBlock(wx, 45, wz, id);
+            }));
+            lightSamples.push_back(MeasureMs([&]() {
+                voxels.RecomputeAllLighting();
+            }));
+            syncCpuSamples.push_back(MeasureMs([&]() {
                 voxels.SyncToWorld(ecsWorld, assets, nullptr, nullptr);
             }));
-        }
-        double ep50 = 0, ep95 = 0, ep99 = 0;
-        ComputePercentiles(editSamples, ep50, ep95, ep99);
-        metrics.push_back({"Voxel.SingleEditSync", ep50, ep95, ep99, FrameProfiler::GetProcessRssBytes(), "20 edits"});
 
-        int hits = 0;
-        const double rayMs = MeasureMs([&]() {
-            for (int i = 0; i < 1000; ++i) {
-                const auto h = voxels.Raycast(Vec3(0.5f, 80.0f, 0.5f), Vec3(0.1f, -1.0f, 0.05f), 96.0f);
-                if (h.hit) ++hits;
+            for (int i = 0; i < 5; ++i) {
+                const int wx = (i % 8) - 4;
+                const int wz = (i / 8) - 1;
+                const BlockId id = ((i + r) % 2 == 0) ? 16 : 1;
+                editCpuSamples.push_back(MeasureMs([&]() {
+                    voxels.SetBlock(wx, 45, wz, id);
+                    voxels.SyncToWorld(ecsWorld, assets, nullptr, nullptr);
+                }));
             }
-        });
-        metrics.push_back({"Voxel.Raycast1k", rayMs, rayMs, rayMs, FrameProfiler::GetProcessRssBytes(), "hits=" + std::to_string(hits)});
+            if (r == 0) {
+                raySamples.push_back(MeasureMs([&]() {
+                    for (int i = 0; i < 1000; ++i) {
+                        const auto h = voxels.Raycast(Vec3(0.5f, 80.0f, 0.5f), Vec3(0.1f, -1.0f, 0.05f), 96.0f);
+                        if (h.hit) ++hits;
+                    }
+                }));
+            }
+            rssCpu = FrameProfiler::GetProcessRssBytes();
+        }
+        metrics.push_back(MakeMetricFromSamples("Voxel.Gen36Chunks", genSamples, rssCpu));
+        metrics.push_back(MakeMetricFromSamples("Voxel.Relight36Chunks", lightSamples, rssCpu));
+        metrics.push_back(MakeMetricFromSamples("Voxel.Sync36Chunks_CpuOnly", syncCpuSamples, rssCpu, "renderer=nullptr, physics=nullptr"));
+        metrics.push_back(MakeMetricFromSamples("Voxel.SingleEditSync_CpuOnly", editCpuSamples, rssCpu, "renderer=nullptr, physics=nullptr"));
+        metrics.push_back(MakeMetricFromSamples("Voxel.Raycast1k", raySamples, rssCpu, "hits=" + std::to_string(hits)));
+
+        if (!cpuOnly) {
+            VulkanContext vk;
+            VulkanContextConfig vcfg;
+            vcfg.headless = true;
+            vcfg.enableValidation = false;
+            if (vk.Initialize(nullptr, vcfg)) {
+                AssetManager assets;
+                SceneRenderer renderer;
+                PhysicsWorld physics;
+                if (renderer.Initialize(&vk, &assets, 1280, 720) && physics.Initialize(nullptr, &assets)) {
+                    std::vector<double> syncFullSamples, editFullSamples;
+                    std::uint64_t rssFull = 0;
+                    for (int r = 0; r < repeats; ++r) {
+                        VoxelWorld voxels;
+                        World ecsWorld;
+                        voxels.BuildDefaultAtlas(assets, &renderer);
+                        for (int cz = -3; cz < 3; ++cz) {
+                            for (int cx = -3; cx < 3; ++cx) {
+                                voxels.GenerateChunkTerrain(cx, cz, 2026u);
+                            }
+                        }
+                        voxels.RecomputeAllLighting();
+                        syncFullSamples.push_back(MeasureMs([&]() {
+                            voxels.SyncToWorld(ecsWorld, assets, &renderer, &physics);
+                        }));
+                        for (int i = 0; i < 4; ++i) {
+                            editFullSamples.push_back(MeasureMs([&]() {
+                                voxels.SetBlock(i - 2, 45, 0, (i % 2 == 0) ? 16 : 1);
+                                voxels.SyncToWorld(ecsWorld, assets, &renderer, &physics);
+                            }));
+                        }
+                        rssFull = FrameProfiler::GetProcessRssBytes();
+                        physics.ResetBodies();
+                    }
+                    metrics.push_back(MakeMetricFromSamples("Voxel.Sync36Chunks_FullRendererJolt", syncFullSamples, rssFull, "CPU+Jolt BVH+Mesh upload"));
+                    metrics.push_back(MakeMetricFromSamples("Voxel.SingleEditSync_FullRendererJolt", editFullSamples, rssFull, "CPU+Jolt BVH+Mesh upload"));
+                    physics.Shutdown();
+                    renderer.Shutdown();
+                }
+                vk.Shutdown();
+            }
+        }
     }
 
-    // 4. Physics 500 动态刚体 + 60 步 + 射线基准
+    // 4. Physics 500 刚体 + 2k 持续活跃刚体基准
     {
         World world;
         AssetManager assets;
@@ -235,9 +315,8 @@ int main(int argc, char** argv) {
 
         Entity ground = world.CreateEntity("Ground");
         auto& gCol = world.AddComponent<ColliderComponent>(ground);
-        gCol.boxHalfExtents = Vec3(100.0f, 1.0f, 100.0f);
-        auto& gRb = world.AddComponent<RigidBodyComponent>(ground);
-        gRb.motionType = BodyMotionType::Static;
+        gCol.boxHalfExtents = Vec3(200.0f, 1.0f, 200.0f);
+        world.AddComponent<RigidBodyComponent>(ground).motionType = BodyMotionType::Static;
 
         for (int i = 0; i < 500; ++i) {
             Entity b = world.CreateEntity("Body_" + std::to_string(i));
@@ -250,7 +329,9 @@ int main(int argc, char** argv) {
             world.AddComponent<RigidBodyComponent>(b).motionType = BodyMotionType::Dynamic;
         }
         const double syncMs = MeasureMs([&]() { physics.SyncBodies(world); });
-        metrics.push_back({"Physics.Sync500Bodies", syncMs, syncMs, syncMs, FrameProfiler::GetProcessRssBytes(), ""});
+        BenchMetric syncM = MakeMetricFromSamples("Physics.Sync500Bodies", {syncMs}, FrameProfiler::GetProcessRssBytes());
+        syncM.activeBodies = static_cast<std::uint32_t>(physics.GetActiveBodyCount());
+        metrics.push_back(syncM);
 
         std::vector<double> stepSamples;
         for (int f = 0; f < 60; ++f) {
@@ -259,40 +340,80 @@ int main(int argc, char** argv) {
                 (void)physics.DrainEvents();
             }));
         }
-        double sp50 = 0, sp95 = 0, sp99 = 0;
-        ComputePercentiles(stepSamples, sp50, sp95, sp99);
-        metrics.push_back({"Physics.Step500Bodies", sp50, sp95, sp99, FrameProfiler::GetProcessRssBytes(), "60 steps"});
+        BenchMetric stepM = MakeMetricFromSamples("Physics.Step500Bodies", stepSamples, FrameProfiler::GetProcessRssBytes(),
+                                                "60 steps, active=" + std::to_string(physics.GetActiveBodyCount()));
+        stepM.activeBodies = static_cast<std::uint32_t>(physics.GetActiveBodyCount());
+        metrics.push_back(stepM);
         physics.Shutdown();
+
+        // 2000 持续活跃动态刚体（allowSleep=false）
+        World activeWorld;
+        PhysicsWorld activePhys;
+        activePhys.Initialize(&bus, &assets);
+        Entity aGround = activeWorld.CreateEntity("AGround");
+        activeWorld.AddComponent<ColliderComponent>(aGround).boxHalfExtents = Vec3(300.0f, 1.0f, 300.0f);
+        activeWorld.AddComponent<RigidBodyComponent>(aGround).motionType = BodyMotionType::Static;
+        for (int i = 0; i < 2000; ++i) {
+            Entity b = activeWorld.CreateEntity("ABody_" + std::to_string(i));
+            activeWorld.GetComponent<TransformComponent>(b)->position = Vec3(
+                static_cast<float>((i % 40) - 20) * 2.2f,
+                2.5f + static_cast<float>((i / 40) % 10) * 1.4f,
+                static_cast<float>((i / 400)) * 2.2f
+            );
+            activeWorld.AddComponent<ColliderComponent>(b).boxHalfExtents = Vec3(0.4f);
+            auto& rb = activeWorld.AddComponent<RigidBodyComponent>(b);
+            rb.motionType = BodyMotionType::Dynamic;
+            rb.allowSleep = false;
+        }
+        activePhys.SyncBodies(activeWorld);
+        std::vector<double> activeStepSamples;
+        for (int f = 0; f < 30; ++f) {
+            activeStepSamples.push_back(MeasureMs([&]() {
+                activePhys.Step(activeWorld, 1.0f / 60.0f);
+                (void)activePhys.DrainEvents();
+            }));
+        }
+        BenchMetric aStepM = MakeMetricFromSamples("Physics.Step2kActive", activeStepSamples, FrameProfiler::GetProcessRssBytes(),
+                                                 "30 steps, allowSleep=false, active=" + std::to_string(activePhys.GetActiveBodyCount()));
+        aStepM.activeBodies = static_cast<std::uint32_t>(activePhys.GetActiveBodyCount());
+        metrics.push_back(aStepM);
+        activePhys.Shutdown();
     }
 
-    // 5. Network 64 KiB 可靠传输基准
+    // 5. Network 64 KiB 可靠传输基准（本机回环零丢包）
     {
-        NetworkManager srv, cli;
-        if (srv.StartServer(0, 8) && cli.Connect("127.0.0.1", srv.GetBoundPort())) {
-            for (int i = 0; i < 20; ++i) {
-                srv.Poll(0.016f);
-                cli.Poll(0.016f);
-                if (srv.GetConnectedPeerCount() == 1 && cli.GetConnectedPeerCount() == 1) break;
-            }
-            (void)srv.DrainEvents();
-            (void)cli.DrainEvents();
-            std::vector<std::uint8_t> payload(65536u, 0x5Au);
-            bool done = false;
-            const double netMs = MeasureMs([&]() {
-                cli.SendToServer(NetChannel::ReliableOrdered, payload.data(), payload.size());
-                for (int i = 0; i < 60; ++i) {
+        std::vector<double> netSamples;
+        bool allOk = true;
+        for (int r = 0; r < repeats; ++r) {
+            NetworkManager srv, cli;
+            if (srv.StartServer(0, 8) && cli.Connect("127.0.0.1", srv.GetBoundPort())) {
+                for (int i = 0; i < 20; ++i) {
                     srv.Poll(0.016f);
                     cli.Poll(0.016f);
-                    for (const auto& ev : srv.DrainEvents()) {
-                        if (ev.type == NetEventType::Packet && ev.payload.size() == payload.size()) {
-                            done = true;
-                        }
-                    }
-                    if (done && cli.GetUnackedCount(0) == 0) break;
+                    if (srv.GetConnectedPeerCount() == 1 && cli.GetConnectedPeerCount() == 1) break;
                 }
-            });
-            metrics.push_back({"Net.Reliable64KiB", netMs, netMs, netMs, FrameProfiler::GetProcessRssBytes(), done ? "ok" : "incomplete"});
+                (void)srv.DrainEvents();
+                (void)cli.DrainEvents();
+                std::vector<std::uint8_t> payload(65536u, 0x5Au);
+                bool done = false;
+                netSamples.push_back(MeasureMs([&]() {
+                    cli.SendToServer(NetChannel::ReliableOrdered, payload.data(), payload.size());
+                    for (int i = 0; i < 60; ++i) {
+                        srv.Poll(0.016f);
+                        cli.Poll(0.016f);
+                        for (const auto& ev : srv.DrainEvents()) {
+                            if (ev.type == NetEventType::Packet && ev.payload.size() == payload.size()) {
+                                done = true;
+                            }
+                        }
+                        if (done && cli.GetUnackedCount(0) == 0) break;
+                    }
+                }));
+                if (!done) allOk = false;
+            }
         }
+        metrics.push_back(MakeMetricFromSamples("Net.Reliable64KiB", netSamples, FrameProfiler::GetProcessRssBytes(),
+                                                std::string("loopback zero-loss ") + (allOk ? "ok" : "incomplete")));
     }
 
     // 6. SceneSerializer 保存/加载 & Prefab 实例化基准
@@ -305,27 +426,32 @@ int main(int argc, char** argv) {
             world.AddComponent<MeshRendererComponent>(e).primitive = PrimitiveMeshType::Cube;
         }
         const std::string scenePath = "test_output/bench/bench_scene.vscene";
-        const double saveMs = MeasureMs([&]() { SceneSerializer::SaveScene(world, scenePath); });
-        World loaded;
-        const double loadMs = MeasureMs([&]() { SceneSerializer::LoadScene(loaded, scenePath); });
-        metrics.push_back({"Serializer.Save500", saveMs, saveMs, saveMs, FrameProfiler::GetProcessRssBytes(), ""});
-        metrics.push_back({"Serializer.Load500", loadMs, loadMs, loadMs, FrameProfiler::GetProcessRssBytes(), ""});
+        std::vector<double> saveSamples, loadSamples, prefabSamples;
+        for (int r = 0; r < repeats; ++r) {
+            saveSamples.push_back(MeasureMs([&]() { SceneSerializer::SaveScene(world, scenePath); }));
+            World loaded;
+            loadSamples.push_back(MeasureMs([&]() { SceneSerializer::LoadScene(loaded, scenePath); }));
+        }
+        metrics.push_back(MakeMetricFromSamples("Serializer.Save500", saveSamples, FrameProfiler::GetProcessRssBytes()));
+        metrics.push_back(MakeMetricFromSamples("Serializer.Load500", loadSamples, FrameProfiler::GetProcessRssBytes()));
 
         Entity prefabRoot = world.CreateEntity("PrefabRoot");
         world.AddComponent<MeshRendererComponent>(prefabRoot).primitive = PrimitiveMeshType::Sphere;
         const std::string prefabPath = "test_output/bench/bench_item.vprefab";
         SceneSerializer::SavePrefab(world, prefabRoot, prefabPath);
-        World spawnWorld;
-        const double prefabMs = MeasureMs([&]() {
-            for (int i = 0; i < 50; ++i) {
-                SceneSerializer::InstantiatePrefab(spawnWorld, prefabPath);
-            }
-        });
-        metrics.push_back({"Serializer.InstantiatePrefab50", prefabMs, prefabMs, prefabMs, FrameProfiler::GetProcessRssBytes(), ""});
+        for (int r = 0; r < repeats; ++r) {
+            World spawnWorld;
+            prefabSamples.push_back(MeasureMs([&]() {
+                for (int i = 0; i < 50; ++i) {
+                    SceneSerializer::InstantiatePrefab(spawnWorld, prefabPath);
+                }
+            }));
+        }
+        metrics.push_back(MakeMetricFromSamples("Serializer.InstantiatePrefab50", prefabSamples, FrameProfiler::GetProcessRssBytes()));
     }
 
-    // 7. 无头渲染压力基准（500 网格 + 60 蒙皮 + 16 光源）
-    {
+    // 7. 无头渲染压力基准（500 静态网格 + 60 真实骨骼蒙皮 + 16 光源 + 10k 静态收集）
+    if (!cpuOnly) {
         VulkanContext vk;
         VulkanContextConfig vcfg;
         vcfg.headless = true;
@@ -335,7 +461,10 @@ int main(int argc, char** argv) {
             SceneRenderer renderer;
             if (renderer.Initialize(&vk, &assets, 1280, 720)) {
                 const std::string skinnedGlb = "test_output/bench/bench_skinned.glb";
-                GltfLoader::WriteProceduralShowcaseGlb(skinnedGlb, true);
+                if (!GltfLoader::WriteProceduralSkinnedGlb(skinnedGlb)) {
+                    std::cerr << "[BENCH ERROR] Failed to write procedural skinned GLB\n";
+                    return 2;
+                }
 
                 World world;
                 Entity cam = world.CreateEntity("Cam");
@@ -372,30 +501,96 @@ int main(int argc, char** argv) {
                         0.0f,
                         static_cast<float>((i / 10) - 3) * 3.0f
                     );
+                    const Entity animEnt = AnimationSystem::FindFirstAnimator(world, sk);
+                    if (auto* anim = world.GetComponent<AnimatorComponent>(animEnt)) {
+                        anim->CrossFade((i % 2 == 0) ? "Action" : "Idle", 0.1f, true);
+                    }
                 }
 
                 AnimationSystem animSys;
                 // 预热首帧资源上传
+                TransformSystem::UpdateAll(world);
                 animSys.Update(world, assets, 0.016f);
                 renderer.RenderScene(world);
                 vk.EndFrame();
 
+                const RenderStats& warmStats = renderer.GetStats();
+                if (warmStats.skinnedMeshCount < 60u || warmStats.skinnedDrawCalls == 0u) {
+                    std::cerr << "[BENCH ERROR] Render.Stress500M60Skin16L sanity check failed: skinnedMeshCount="
+                              << warmStats.skinnedMeshCount << " skinnedDrawCalls=" << warmStats.skinnedDrawCalls << "\n";
+                    return 3;
+                }
+
                 std::vector<double> renderSamples;
-                std::uint32_t lastDraws = 0;
+                RenderStats lastStats{};
                 for (int f = 0; f < 25; ++f) {
                     renderSamples.push_back(MeasureMs([&]() {
+                        TransformSystem::UpdateAll(world);
                         animSys.Update(world, assets, 0.016f);
                         renderer.RenderScene(world);
                         vk.EndFrame();
                     }));
-                    lastDraws = renderer.GetStats().drawCalls;
+                    lastStats = renderer.GetStats();
                 }
-                double rp50 = 0, rp95 = 0, rp99 = 0;
-                ComputePercentiles(renderSamples, rp50, rp95, rp99);
-                metrics.push_back({
-                    "Render.Stress500M60Skin16L", rp50, rp95, rp99, FrameProfiler::GetProcessRssBytes(),
-                    "draws=" + std::to_string(lastDraws) + " gpuMs=" + std::to_string(renderer.GetStats().gpuTotalMs)
-                });
+                BenchMetric rm = MakeMetricFromSamples(
+                    "Render.Stress500M60Skin16L",
+                    renderSamples,
+                    FrameProfiler::GetProcessRssBytes(),
+                    "1280x720, 500 static + 60 real skinned + 16 lights, includes vk.EndFrame GPU wait, draws=" +
+                    std::to_string(lastStats.drawCalls) +
+                    " skinnedDraws=" + std::to_string(lastStats.skinnedDrawCalls) +
+                    " skinnedMeshes=" + std::to_string(lastStats.skinnedMeshCount) +
+                    " gpuMs=" + std::to_string(lastStats.gpuTotalMs)
+                );
+                rm.draws = lastStats.drawCalls;
+                rm.skinnedDraws = lastStats.skinnedDrawCalls;
+                rm.skinnedMeshes = lastStats.skinnedMeshCount;
+                rm.uploadBytes = lastStats.ssboUploadBytesThisFrame;
+                rm.gpuMs = lastStats.gpuTotalMs;
+                metrics.push_back(rm);
+
+                // 10k 静态渲染收集基线
+                World static10k;
+                Entity sCam = static10k.CreateEntity("SCam");
+                static10k.GetComponent<TransformComponent>(sCam)->position = Vec3(0.0f, 35.0f, 120.0f);
+                static10k.GetComponent<TransformComponent>(sCam)->SetEulerDegrees(Vec3(-18.0f, 0.0f, 0.0f));
+                static10k.AddComponent<CameraComponent>(sCam).isPrimary = true;
+                for (int i = 0; i < 10000; ++i) {
+                    Entity e = static10k.CreateEntity("S_" + std::to_string(i));
+                    static10k.GetComponent<TransformComponent>(e)->position = Vec3(
+                        static_cast<float>((i % 100) - 50) * 2.0f,
+                        0.0f,
+                        static_cast<float>((i / 100) - 50) * 2.0f
+                    );
+                    auto& mr = static10k.AddComponent<MeshRendererComponent>(e);
+                    mr.primitive = PrimitiveMeshType::Cube;
+                    mr.castShadows = false;
+                }
+                TransformSystem::UpdateAll(static10k);
+                renderer.RenderScene(static10k);
+                vk.EndFrame();
+
+                std::vector<double> collect10kSamples;
+                RenderStats s10kStats{};
+                for (int f = 0; f < 10; ++f) {
+                    collect10kSamples.push_back(MeasureMs([&]() {
+                        renderer.RenderScene(static10k);
+                        vk.EndFrame();
+                    }));
+                    s10kStats = renderer.GetStats();
+                }
+                BenchMetric s10kM = MakeMetricFromSamples(
+                    "Render.Collect10k_Static",
+                    collect10kSamples,
+                    FrameProfiler::GetProcessRssBytes(),
+                    "1280x720, 10k static cubes, includes vk.EndFrame, draws=" + std::to_string(s10kStats.drawCalls) +
+                    " uploadBytes=" + std::to_string(s10kStats.ssboUploadBytesThisFrame)
+                );
+                s10kM.draws = s10kStats.drawCalls;
+                s10kM.uploadBytes = s10kStats.ssboUploadBytesThisFrame;
+                s10kM.gpuMs = s10kStats.gpuTotalMs;
+                metrics.push_back(s10kM);
+
                 renderer.Shutdown();
             }
             vk.Shutdown();
@@ -407,7 +602,7 @@ int main(int argc, char** argv) {
 
     std::cout << "=== VIPTERRA Benchmarks (" << VIPTERRA_VERSION_STRING << " / " << VIPTERRA_BUILD_CONFIG << " / " << VIPTERRA_GIT_HASH << ") ===\n";
     for (const auto& m : metrics) {
-        std::cout << std::left << std::setw(32) << m.name
+        std::cout << std::left << std::setw(36) << m.name
                   << " p50=" << std::fixed << std::setprecision(3) << std::setw(9) << m.valueMs
                   << " p95=" << std::setw(9) << m.p95Ms
                   << " p99=" << std::setw(9) << m.p99Ms
@@ -425,6 +620,14 @@ int main(int argc, char** argv) {
                 {"p95_ms", m.p95Ms},
                 {"p99_ms", m.p99Ms},
                 {"rss_bytes", m.rssBytes},
+                {"iterations", m.iterations},
+                {"samples", m.samples},
+                {"draws", m.draws},
+                {"skinned_draws", m.skinnedDraws},
+                {"skinned_meshes", m.skinnedMeshes},
+                {"active_bodies", m.activeBodies},
+                {"upload_bytes", m.uploadBytes},
+                {"gpu_ms", m.gpuMs},
                 {"note", m.note}
             });
         }
