@@ -9,6 +9,7 @@
 #include "vipterra/asset/SceneSerializer.h"
 #include "vipterra/core/EventBus.h"
 #include "vipterra/core/FileSystem.h"
+#include "vipterra/core/JobSystem.h"
 #include "vipterra/core/Log.h"
 #include "vipterra/core/Profiler.h"
 #include "vipterra/ecs/TransformSystem.h"
@@ -560,6 +561,32 @@ int main(int argc, char** argv) {
             terSamples,
             rssTer,
             "16 tiles (4x4 km), 4 LODs + skirts + async Jolt HeightField"
+        ));
+    }
+
+    // 6d. JobSystem 零 future DispatchBatch 100k 任务吞吐基准
+    if (wantsBench("Jobs")) {
+        auto& js = JobSystem::Instance();
+        js.Initialize(0);
+        std::vector<double> jobSamples;
+        for (int r = 0; r < repeats; ++r) {
+            std::atomic<int> counter{0};
+            std::atomic<std::uint64_t> acc{0};
+            std::vector<std::function<void()>> batch;
+            batch.reserve(20000u);
+            for (int i = 0; i < 20000; ++i) {
+                batch.emplace_back([&acc]() { acc.fetch_add(1u, std::memory_order_relaxed); });
+            }
+            jobSamples.push_back(MeasureMs([&]() {
+                js.DispatchBatch(JobPriority::Normal, batch, &counter);
+                js.WaitCounter(counter);
+            }));
+        }
+        metrics.push_back(MakeMetricFromSamples(
+            "Jobs.Dispatch20kBatch",
+            jobSamples,
+            FrameProfiler::GetProcessRssBytes(),
+            "zero-future DispatchBatch + WaitCounter"
         ));
     }
 

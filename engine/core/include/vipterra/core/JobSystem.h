@@ -9,20 +9,28 @@
  *   - ParallelFor 让调用线程同步参与分块计算，降低延迟并天然支持零工作线程回退。
  */
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <future>
 #include <mutex>
-#include <queue>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <vector>
 
 namespace vipterra {
+
+enum class JobPriority : std::uint8_t {
+    High   = 0,
+    Normal = 1,
+    Low    = 2
+};
 
 class JobSystem {
 public:
@@ -37,19 +45,28 @@ public:
     bool IsInitialized() const noexcept { return m_initialized.load(std::memory_order_acquire); }
     std::uint32_t GetWorkerCount() const noexcept { return m_workerCount.load(std::memory_order_acquire); }
 
-    /// 向全局队列提交任务并返回 future
+    /// 零 future 分配的无锁计数器派发（支持 High / Normal / Low 三级优先级）
+    void Dispatch(JobPriority priority, std::function<void()> fn, std::atomic<int>* counter = nullptr);
+
+    /// 单锁批量派发多个任务（消除 Jolt 等高频物理作业的逐个加锁与 future 分配）
+    void DispatchBatch(JobPriority priority, std::vector<std::function<void()>>& tasks, std::atomic<int>* counter = nullptr);
+
+    /// 协同等待计数器归零（等待期间调用线程协助消费队列，杜绝嵌套等待死锁）
+    void WaitCounter(std::atomic<int>& counter);
+
+    /// 向全局队列提交任务并返回 future（默认 Normal 优先级）
     template <typename Fn>
-    auto Submit(Fn&& fn) -> std::future<std::invoke_result_t<std::decay_t<Fn>>> {
+    auto Submit(Fn&& fn, JobPriority priority = JobPriority::Normal) -> std::future<std::invoke_result_t<std::decay_t<Fn>>> {
         using R = std::invoke_result_t<std::decay_t<Fn>>;
         EnsureStarted();
 
         auto task = std::make_shared<std::packaged_task<R()>>(std::forward<Fn>(fn));
         std::future<R> fut = task->get_future();
-        Enqueue([task = std::move(task)]() { (*task)(); });
+        Enqueue(priority, [task = std::move(task)]() { (*task)(); });
         return fut;
     }
 
-    /// 协助从队列弹出并执行一个任务（若队列空立即返回 false）
+    /// 协助从高到低优先级队列弹出并执行一个任务（若全空立即返回 false）
     bool HelpExecuteOne();
 
     /// 调用线程协同执行 [0, count) 区间并按 grainSize 分块；捕获并重抛工作线程首个异常
@@ -67,7 +84,8 @@ private:
     JobSystem& operator=(const JobSystem&) = delete;
 
     void EnsureStarted();
-    void Enqueue(std::function<void()> task);
+    void Enqueue(JobPriority priority, std::function<void()> task);
+    bool PopNextTaskLocked(std::function<void()>& outTask);
     void WorkerLoop();
 
     std::atomic<bool> m_initialized{false};
@@ -76,8 +94,31 @@ private:
 
     std::mutex m_mutex;
     std::condition_variable m_cv;
-    std::queue<std::function<void()>> m_tasks;
+    std::mutex m_waitMutex;
+    std::condition_variable m_waitCv;
+    std::array<std::deque<std::function<void()>>, 3> m_priorityQueues;
     std::vector<std::thread> m_workers;
+};
+
+/// 显式有向无环图（DAG）作业调度器：保证依赖拓扑序的同时最大化并发执行
+class JobGraph {
+public:
+    using NodeId = std::uint32_t;
+
+    NodeId AddNode(std::string name, std::function<void()> task, JobPriority priority = JobPriority::Normal);
+    bool AddDependency(NodeId before, NodeId after);
+    bool Execute(JobSystem& js = JobSystem::Instance());
+    void Clear();
+
+private:
+    struct Node {
+        std::string name;
+        std::function<void()> task;
+        JobPriority priority = JobPriority::Normal;
+        std::uint32_t inDegree = 0;
+        std::vector<NodeId> dependents;
+    };
+    std::vector<Node> m_nodes;
 };
 
 } // namespace vipterra

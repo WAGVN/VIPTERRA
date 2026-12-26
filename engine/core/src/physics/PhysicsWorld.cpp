@@ -140,16 +140,25 @@ public:
 protected:
     void QueueJob(Job* inJob) override {
         inJob->AddRef();
-        ::vipterra::JobSystem::Instance().Submit([inJob]() {
+        ::vipterra::JobSystem::Instance().Dispatch(::vipterra::JobPriority::High, [inJob]() {
             inJob->Execute();
             inJob->Release();
         });
     }
 
     void QueueJobs(Job** inJobs, JPH::uint inNumJobs) override {
+        if (inNumJobs == 0) return;
+        std::vector<std::function<void()>> batch;
+        batch.reserve(inNumJobs);
         for (JPH::uint i = 0; i < inNumJobs; ++i) {
-            QueueJob(inJobs[i]);
+            Job* j = inJobs[i];
+            j->AddRef();
+            batch.emplace_back([j]() {
+                j->Execute();
+                j->Release();
+            });
         }
+        ::vipterra::JobSystem::Instance().DispatchBatch(::vipterra::JobPriority::High, batch);
     }
 
     void FreeJob(Job* inJob) override {

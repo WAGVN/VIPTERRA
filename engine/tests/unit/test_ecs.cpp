@@ -5,8 +5,12 @@
 
 #include <doctest/doctest.h>
 
+#include "vipterra/core/JobSystem.h"
 #include "vipterra/ecs/TransformSystem.h"
 #include "vipterra/ecs/World.h"
+
+#include <atomic>
+#include <vector>
 
 using namespace vipterra;
 
@@ -234,4 +238,70 @@ TEST_CASE("PERS-02: 20k 实体 PlayMode 快照移动恢复免二次深拷贝") {
     CHECK(world.GetAliveEntities().size() == 20000u);
     CHECK(world.IsAlive(ents[12345]));
     CHECK(world.GetComponent<TransformComponent>(ents[42])->position.x == doctest::Approx(42.0f));
+}
+
+TEST_CASE("T3-05: JobSystem 三级优先级、零 future Dispatch/WaitCounter 与 JobGraph DAG") {
+    using namespace vipterra;
+    auto& js = JobSystem::Instance();
+    js.Initialize(4);
+
+    // 1. Dispatch + WaitCounter 10k 任务零丢包并发压测
+    {
+        std::atomic<int> counter{0};
+        std::atomic<int> sum{0};
+        for (int i = 0; i < 10000; ++i) {
+            js.Dispatch(JobPriority::Normal, [&sum]() {
+                sum.fetch_add(1, std::memory_order_relaxed);
+            }, &counter);
+        }
+        js.WaitCounter(counter);
+        CHECK(counter.load() == 0);
+        CHECK(sum.load() == 10000);
+    }
+
+    // 2. 嵌套 WaitCounter 协同调度无死锁
+    {
+        std::atomic<int> outerCounter{0};
+        std::atomic<int> innerSum{0};
+        for (int i = 0; i < 8; ++i) {
+            js.Dispatch(JobPriority::High, [&js, &innerSum]() {
+                std::atomic<int> innerCounter{0};
+                for (int k = 0; k < 16; ++k) {
+                    js.Dispatch(JobPriority::Low, [&innerSum]() {
+                        innerSum.fetch_add(1, std::memory_order_relaxed);
+                    }, &innerCounter);
+                }
+                js.WaitCounter(innerCounter);
+            }, &outerCounter);
+        }
+        js.WaitCounter(outerCounter);
+        CHECK(innerSum.load() == 128);
+    }
+
+    // 3. JobGraph 菱形 DAG 拓扑执行顺序 + 环检测
+    {
+        JobGraph graph;
+        std::vector<int> order;
+        std::mutex orderMtx;
+        auto pushOrder = [&](int v) {
+            std::lock_guard<std::mutex> lk(orderMtx);
+            order.push_back(v);
+        };
+        const auto n0 = graph.AddNode("Root", [&]() { pushOrder(0); }, JobPriority::High);
+        const auto n1 = graph.AddNode("BranchA", [&]() { pushOrder(1); });
+        const auto n2 = graph.AddNode("BranchB", [&]() { pushOrder(2); });
+        const auto n3 = graph.AddNode("Join", [&]() { pushOrder(3); }, JobPriority::High);
+        CHECK(graph.AddDependency(n0, n1));
+        CHECK(graph.AddDependency(n0, n2));
+        CHECK(graph.AddDependency(n1, n3));
+        CHECK(graph.AddDependency(n2, n3));
+        REQUIRE(graph.Execute(js));
+        REQUIRE(order.size() == 4u);
+        CHECK(order.front() == 0);
+        CHECK(order.back() == 3);
+
+        // 构造环应被安全拒绝
+        CHECK(graph.AddDependency(n3, n0));
+        CHECK(!graph.Execute(js));
+    }
 }
