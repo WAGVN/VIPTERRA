@@ -6,14 +6,17 @@
 #include "vipterra/world/WorldStreamer.h"
 #include "vipterra/ai/AiSystem.h"
 #include "vipterra/ai/NavigationSystem.h"
+#include "vipterra/asset/AssetManager.h"
 #include "vipterra/asset/SceneSerializer.h"
 #include "vipterra/core/FileSystem.h"
 #include "vipterra/core/SaveSystem.h"
+#include "vipterra/ecs/Components.h"
 #include "vipterra/ecs/TransformSystem.h"
 #include "vipterra/gameplay/BallisticsSystem.h"
 #include "vipterra/gameplay/CameraSystem.h"
 #include "vipterra/physics/PhysicsWorld.h"
 #include "vipterra/renderer/ParticleSystem.h"
+#include "vipterra/renderer/SceneRenderer.h"
 #include "vipterra/voxel/VoxelWorld.h"
 
 #include <nlohmann/json.hpp>
@@ -22,6 +25,7 @@
 #include <cmath>
 #include <future>
 #include <mutex>
+#include <unordered_set>
 
 namespace vipterra {
 
@@ -228,6 +232,66 @@ void WorldStreamer::BindCellPrefab(int cx, int cz, const std::string& prefabPath
     m_enabled = true;
 }
 
+void WorldStreamer::BindCellPrefetchAssets(int cx, int cz, std::vector<std::string> gltfPaths, std::vector<std::string> texPaths) {
+    m_cellPrefetch[PackCellKey(cx, cz)] = CellPrefetchEntry{std::move(gltfPaths), std::move(texPaths)};
+}
+
+void WorldStreamer::CleanupUnloadedCellResources(
+    World& world,
+    const std::vector<std::string>& candidateMeshes,
+    const std::vector<std::string>& candidateTextures
+) {
+    if ((!m_assets && !m_renderer) || (candidateMeshes.empty() && candidateTextures.empty())) return;
+
+    std::unordered_set<std::string> activeMeshes;
+    std::unordered_set<std::string> activeTextures;
+    auto recordMaterial = [&](const PbrMaterialData& mat) {
+        if (!mat.baseColorTexture.empty()) activeTextures.insert(mat.baseColorTexture);
+        if (!mat.normalTexture.empty()) activeTextures.insert(mat.normalTexture);
+        if (!mat.metallicRoughnessTexture.empty()) activeTextures.insert(mat.metallicRoughnessTexture);
+        if (!mat.occlusionTexture.empty()) activeTextures.insert(mat.occlusionTexture);
+        if (!mat.emissiveTexture.empty()) activeTextures.insert(mat.emissiveTexture);
+    };
+    world.ForEach<MeshRendererComponent>([&](Entity, const MeshRendererComponent& mr) {
+        if (!mr.meshPath.empty()) activeMeshes.insert(mr.meshPath);
+        recordMaterial(mr.material);
+    });
+    world.ForEach<InstancedMeshComponent>([&](Entity, const InstancedMeshComponent& ic) {
+        if (!ic.meshPath.empty()) activeMeshes.insert(ic.meshPath);
+        recordMaterial(ic.material);
+    });
+
+    for (const std::string& m : candidateMeshes) {
+        if (m.empty() || m.rfind("builtin://", 0) == 0 || activeMeshes.count(m) > 0) continue;
+        if (m_renderer) m_renderer->InvalidateMesh(m);
+        if (m_assets) m_assets->UnregisterMesh(m);
+    }
+    for (const std::string& t : candidateTextures) {
+        if (t.empty() || t.rfind("ui://", 0) == 0 || t.rfind("voxel://", 0) == 0 || activeTextures.count(t) > 0) continue;
+        if (m_renderer) m_renderer->InvalidateTexture(t);
+        if (m_assets) m_assets->UnregisterTexture(t);
+    }
+    if (m_assets && m_assets->GetTotalCpuBytes() > (192ull * 1024ull * 1024ull)) {
+        m_assets->EvictUnused(192ull * 1024ull * 1024ull);
+    }
+}
+
+void WorldStreamer::PrefetchNextQueuedCells() {
+    if (!m_assets) return;
+    const std::size_t limit = std::min<std::size_t>(m_pendingQueue.size(), m_queueCursor + 2u);
+    for (std::size_t i = m_queueCursor; i < limit; ++i) {
+        const auto& cell = m_pendingQueue[i];
+        auto it = m_cellPrefetch.find(PackCellKey(cell.cx, cell.cz));
+        if (it == m_cellPrefetch.end()) continue;
+        for (const auto& gp : it->second.gltfPaths) {
+            if (!gp.empty()) (void)m_assets->PrefetchGltfAsync(gp);
+        }
+        for (const auto& tp : it->second.texPaths) {
+            if (!tp.empty()) (void)m_assets->PrefetchTextureAsync(tp, true);
+        }
+    }
+}
+
 void WorldStreamer::SetCellCallbacks(CellLoadCallback onLoad, CellUnloadCallback onUnload) {
     m_onLoad = std::move(onLoad);
     m_onUnload = std::move(onUnload);
@@ -277,7 +341,28 @@ void WorldStreamer::Update(World& world, const Vec3& viewerPos) {
         m_lastCenter = center;
         m_hasLastCenter = true;
 
-        // 1. 卸载超出滞回半径的区块及其托管实体
+        // 1. 卸载超出滞回半径的区块及其托管实体，并回收不再被引用的渲染/资产缓存
+        std::vector<std::string> unloadedMeshes;
+        std::vector<std::string> unloadedTextures;
+        auto collectEntityResources = [&](Entity root) {
+            std::function<void(Entity)> walk = [&](Entity cur) {
+                if (!world.IsAlive(cur)) return;
+                if (const auto* mr = world.GetComponent<MeshRendererComponent>(cur)) {
+                    if (!mr->meshPath.empty()) unloadedMeshes.push_back(mr->meshPath);
+                    if (!mr->material.baseColorTexture.empty()) unloadedTextures.push_back(mr->material.baseColorTexture);
+                    if (!mr->material.normalTexture.empty()) unloadedTextures.push_back(mr->material.normalTexture);
+                    if (!mr->material.metallicRoughnessTexture.empty()) unloadedTextures.push_back(mr->material.metallicRoughnessTexture);
+                    if (!mr->material.occlusionTexture.empty()) unloadedTextures.push_back(mr->material.occlusionTexture);
+                    if (!mr->material.emissiveTexture.empty()) unloadedTextures.push_back(mr->material.emissiveTexture);
+                }
+                if (const auto* ic = world.GetComponent<InstancedMeshComponent>(cur)) {
+                    if (!ic->meshPath.empty()) unloadedMeshes.push_back(ic->meshPath);
+                }
+                for (Entity child : world.GetChildrenRaw(cur)) walk(child);
+            };
+            walk(root);
+        };
+
         for (auto it = m_loadedCells.begin(); it != m_loadedCells.end(); ) {
             const int dx = std::abs(it->second.cx - center.x);
             const int dz = std::abs(it->second.cz - center.y);
@@ -293,6 +378,7 @@ void WorldStreamer::Update(World& world, const Vec3& viewerPos) {
                 }
                 if (m_onUnload) m_onUnload(it->second.cx, it->second.cz);
                 for (Entity e : it->second.entities) {
+                    collectEntityResources(e);
                     if (world.IsAlive(e)) world.DestroyEntity(e, true);
                 }
                 it = m_loadedCells.erase(it);
@@ -300,6 +386,7 @@ void WorldStreamer::Update(World& world, const Vec3& viewerPos) {
                 ++it;
             }
         }
+        CleanupUnloadedCellResources(world, unloadedMeshes, unloadedTextures);
 
         // 2. 重建待加载分区队列并按距离排序
         m_pendingQueue.clear();
@@ -361,17 +448,25 @@ void WorldStreamer::Update(World& world, const Vec3& viewerPos) {
     if (spawnedPrefab) {
         TransformSystem::UpdateAll(world);
     }
+    PrefetchNextQueuedCells();
 }
 
 void WorldStreamer::Clear(World* world) {
     if (world) {
         FlushPersistence(world);
+        std::vector<std::string> unloadedMeshes;
+        std::vector<std::string> unloadedTextures;
         for (auto& kv : m_loadedCells) {
             if (m_onUnload) m_onUnload(kv.second.cx, kv.second.cz);
             for (Entity e : kv.second.entities) {
+                if (const auto* mr = world->GetComponent<MeshRendererComponent>(e)) {
+                    if (!mr->meshPath.empty()) unloadedMeshes.push_back(mr->meshPath);
+                    if (!mr->material.baseColorTexture.empty()) unloadedTextures.push_back(mr->material.baseColorTexture);
+                }
                 if (world->IsAlive(e)) world->DestroyEntity(e, true);
             }
         }
+        CleanupUnloadedCellResources(*world, unloadedMeshes, unloadedTextures);
     }
     m_loadedCells.clear();
     m_pendingQueue.clear();

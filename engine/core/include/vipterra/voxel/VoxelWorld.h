@@ -86,17 +86,28 @@ struct VoxelSection {
     }
 };
 
+/// 单个体素 Section 紧凑渲染顶点（32 字节，相比 80 字节通用 Vertex 节省 60% 常驻内存）
+struct VoxelSectionVertex {
+    float px = 0.0f, py = 0.0f, pz = 0.0f;
+    std::int8_t nx = 0, ny = 0, nz = 0, _pad0 = 0;
+    std::int8_t tx = 0, ty = 0, tz = 0, _pad1 = 0;
+    std::uint16_t u = 0, v = 0;
+    std::uint8_t r = 255, g = 255, b = 255, a = 255;
+    std::uint8_t sun = 15, blk = 0, tintType = 0, _pad2 = 0;
+};
+static_assert(sizeof(VoxelSectionVertex) == 32, "VoxelSectionVertex must be 32 bytes");
+
 /// 单个 16×16×16 Section 的缓存渲染网格切片（局部修改仅重建受影响切片）
 struct SectionMeshSlice {
-    std::vector<Vertex> opaqueVerts;
+    std::vector<VoxelSectionVertex> opaqueVerts;
     std::vector<std::uint32_t> opaqueIndices;
-    std::vector<Vertex> cutoutVerts;
+    std::vector<VoxelSectionVertex> cutoutVerts;
     std::vector<std::uint32_t> cutoutIndices;
-    std::vector<Vertex> liquidVerts;
+    std::vector<VoxelSectionVertex> liquidVerts;
     std::vector<std::uint32_t> liquidIndices;
-    std::vector<Vertex> emissiveVerts;
+    std::vector<VoxelSectionVertex> emissiveVerts;
     std::vector<std::uint32_t> emissiveIndices;
-    std::vector<Vertex> collisionExtraVerts;
+    std::vector<Vec3> collisionExtraVerts;
     std::vector<std::uint32_t> collisionExtraIndices;
     std::uint8_t minY = 255;
     std::uint8_t maxY = 0;
@@ -539,6 +550,12 @@ public:
 
     std::size_t GetChunkCount() const noexcept;
 
+    /// 注册资源管理器与渲染器，确保区块卸载或清空时同步释放 CPU/GPU 网格缓存
+    void SetCleanupTargets(AssetManager* assets, SceneRenderer* renderer) noexcept {
+        m_cleanupAssets = assets;
+        m_cleanupRenderer = renderer;
+    }
+
     static IVec2 WorldToChunk(int wx, int wz) noexcept;
 
 private:
@@ -601,6 +618,8 @@ private:
     bool m_realisticWater = false;
     Vec3 m_grassTint{1.0f, 1.0f, 1.0f};
     Vec3 m_leavesTint{1.0f, 1.0f, 1.0f};
+    AssetManager* m_cleanupAssets = nullptr;
+    SceneRenderer* m_cleanupRenderer = nullptr;
     int m_atlasCols = 4;
     int m_atlasRows = 4;
 };

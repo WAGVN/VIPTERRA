@@ -1087,6 +1087,40 @@ void SceneRenderer::RetireGpuMesh(GpuMesh& gpu) {
     const std::uint64_t retireAt = m_renderFrameIndex + VulkanContext::kMaxFramesInFlight + 1u;
     if (gpu.vertexBuffer) m_retiredBuffers.push_back({retireAt, std::move(gpu.vertexBuffer)});
     if (gpu.indexBuffer) m_retiredBuffers.push_back({retireAt, std::move(gpu.indexBuffer)});
+    m_totalMeshBytes = (m_totalMeshBytes >= gpu.approxBytes) ? (m_totalMeshBytes - gpu.approxBytes) : 0;
+    gpu.approxBytes = 0;
+}
+
+void SceneRenderer::RetireBindingSetsUsingTexture(nvrhi::ITexture* tex) {
+    if (!tex) return;
+    const std::uint64_t retireAt = m_renderFrameIndex + VulkanContext::kMaxFramesInFlight + 1u;
+    auto retireMapIfMatches = [&](auto& map) {
+        for (auto it = map.begin(); it != map.end();) {
+            bool matches = false;
+            for (nvrhi::ITexture* slot : it->first.tex) {
+                if (slot == tex) {
+                    matches = true;
+                    break;
+                }
+            }
+            if (matches) {
+                if (it->second) m_retiredBindingSets.push_back({retireAt, std::move(it->second)});
+                it = map.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+    retireMapIfMatches(m_objectBsCache);
+    retireMapIfMatches(m_terrainBsCache);
+    if (auto it = m_particleBsCache.find(tex); it != m_particleBsCache.end()) {
+        if (it->second) m_retiredBindingSets.push_back({retireAt, std::move(it->second)});
+        m_particleBsCache.erase(it);
+    }
+    if (auto it = m_uiBsCache.find(tex); it != m_uiBsCache.end()) {
+        if (it->second) m_retiredBindingSets.push_back({retireAt, std::move(it->second)});
+        m_uiBsCache.erase(it);
+    }
 }
 
 void SceneRenderer::RetireBindingSetsForCacheReset() {
@@ -1128,6 +1162,15 @@ void SceneRenderer::InvalidateMesh(const std::string& key) {
     if (auto it = m_meshCache.find(key); it != m_meshCache.end()) {
         RetireGpuMesh(it->second);
         m_meshCache.erase(it);
+    }
+    const std::string morphPrefix = key + "#morph:";
+    for (auto it = m_morphMeshCache.begin(); it != m_morphMeshCache.end();) {
+        if (it->first.rfind(morphPrefix, 0) == 0) {
+            RetireGpuMesh(it->second.mesh);
+            it = m_morphMeshCache.erase(it);
+        } else {
+            ++it;
+        }
     }
 }
 
@@ -1224,6 +1267,7 @@ void SceneRenderer::UpdateAlpha8TextureInPlace(
     const std::size_t approxBytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
     m_totalTextureBytes += approxBytes;
     m_textureCache.emplace(ck, CachedTextureEntry{tex, nvrhi::Format::R8_UNORM, td.width, td.height, approxBytes, m_renderFrameIndex});
+    EvictTexturesIfNeeded();
 }
 
 void SceneRenderer::InvalidateShadowCascades() {
@@ -1525,6 +1569,7 @@ const SceneRenderer::GpuMesh* SceneRenderer::GetOrUploadMesh(const std::string& 
 
     auto it = m_meshCache.find(resolvedKey);
     if (it != m_meshCache.end() && it->second.cpuRevision == cpuMesh->revision) {
+        it->second.lastUsedFrame = m_renderFrameIndex;
         return &it->second;
     }
 
@@ -1560,6 +1605,10 @@ const SceneRenderer::GpuMesh* SceneRenderer::GetOrUploadMesh(const std::string& 
 
     if (!gpu.vertexBuffer || !gpu.indexBuffer) return nullptr;
 
+    gpu.approxBytes = vbd.byteSize + ibd.byteSize;
+    gpu.lastUsedFrame = m_renderFrameIndex;
+    m_totalMeshBytes += gpu.approxBytes;
+
     EnsureUploadCmdOpen();
     m_uploadCmd->writeBuffer(gpu.vertexBuffer, m_vertexPackScratch.data(), vbd.byteSize);
     m_uploadCmd->writeBuffer(gpu.indexBuffer, cpuMesh->indices.data(), ibd.byteSize);
@@ -1578,6 +1627,8 @@ const SceneRenderer::GpuMesh* SceneRenderer::GetOrUploadMorphedMesh(
     if (it != m_morphMeshCache.end() &&
         it->second.sourceRevision == cpuMesh.revision &&
         it->second.lastWeights == weights) {
+        it->second.lastUsedFrame = m_renderFrameIndex;
+        it->second.mesh.lastUsedFrame = m_renderFrameIndex;
         return &it->second.mesh;
     }
 
@@ -1590,6 +1641,8 @@ const SceneRenderer::GpuMesh* SceneRenderer::GetOrUploadMorphedMesh(
         // 拓扑相同：直接覆写既有顶点缓冲，零重建零 Retire 开销
         it->second.sourceRevision = cpuMesh.revision;
         it->second.lastWeights = weights;
+        it->second.lastUsedFrame = m_renderFrameIndex;
+        it->second.mesh.lastUsedFrame = m_renderFrameIndex;
         it->second.mesh.bounds = morphed.bounds;
         it->second.mesh.boneLocalBounds = morphed.boneLocalBounds;
         EnsureUploadCmdOpen();
@@ -1633,6 +1686,12 @@ const SceneRenderer::GpuMesh* SceneRenderer::GetOrUploadMorphedMesh(
     entry.mesh.indexBuffer = m_device->createBuffer(ibd);
 
     if (!entry.mesh.vertexBuffer || !entry.mesh.indexBuffer) return nullptr;
+
+    entry.approxBytes = vbd.byteSize + ibd.byteSize;
+    entry.lastUsedFrame = m_renderFrameIndex;
+    entry.mesh.approxBytes = entry.approxBytes;
+    entry.mesh.lastUsedFrame = m_renderFrameIndex;
+    m_totalMeshBytes += entry.approxBytes;
 
     EnsureUploadCmdOpen();
     m_uploadCmd->writeBuffer(entry.mesh.vertexBuffer, m_vertexPackScratch.data(), vbd.byteSize);
@@ -1710,30 +1769,113 @@ nvrhi::TextureHandle SceneRenderer::GetOrUploadTexture(
 }
 
 void SceneRenderer::EvictTexturesIfNeeded() {
-    constexpr std::size_t kMaxTexCount = 512u;
-    constexpr std::size_t kMaxTexBytes = 512ull * 1024ull * 1024ull;
-    if (m_textureCache.size() <= kMaxTexCount && m_totalTextureBytes <= kMaxTexBytes) return;
+    if (m_textureCache.size() <= m_maxTextureCount && m_totalTextureBytes <= m_maxTextureBytes) return;
 
+    struct Candidate {
+        std::uint64_t lastUsedFrame = 0;
+        TextureCacheKey key{};
+    };
+    std::vector<Candidate> candidates;
+    candidates.reserve(m_textureCache.size());
+    for (const auto& kv : m_textureCache) {
+        const bool isUi = (kv.first.key.rfind("ui://", 0) == 0);
+        if (!isUi && kv.second.lastUsedFrame < m_renderFrameIndex) {
+            candidates.push_back({kv.second.lastUsedFrame, kv.first});
+        }
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+        return a.lastUsedFrame < b.lastUsedFrame;
+    });
+
+    const std::size_t targetCount = (m_maxTextureCount * 3u) / 4u;
+    const std::size_t targetBytes = (m_maxTextureBytes * 3u) / 4u;
     const std::uint64_t retireAt = m_renderFrameIndex + VulkanContext::kMaxFramesInFlight + 1u;
-    bool evictedAny = false;
-    for (auto it = m_textureCache.begin(); it != m_textureCache.end();) {
-        if (m_textureCache.size() <= (kMaxTexCount * 3u) / 4u &&
-            m_totalTextureBytes <= (kMaxTexBytes * 3u) / 4u) {
+
+    for (const auto& c : candidates) {
+        if (m_textureCache.size() <= targetCount && m_totalTextureBytes <= targetBytes) {
             break;
         }
-        const bool isUiOrBuiltin = (it->first.key.rfind("ui://", 0) == 0);
-        if (!isUiOrBuiltin && (m_renderFrameIndex - it->second.lastUsedFrame) > 120u) {
-            if (it->second.texture) m_retiredTextures.push_back({retireAt, std::move(it->second.texture)});
-            m_totalTextureBytes = (m_totalTextureBytes >= it->second.approxBytes)
-                ? (m_totalTextureBytes - it->second.approxBytes) : 0;
-            it = m_textureCache.erase(it);
-            evictedAny = true;
+        auto it = m_textureCache.find(c.key);
+        if (it == m_textureCache.end()) continue;
+        // 若仍在硬上限以下且最近 2 帧内使用过则保留；一旦超过硬上限则严格按 LRU 逐出
+        const bool overHardLimit = (m_textureCache.size() > m_maxTextureCount) || (m_totalTextureBytes > m_maxTextureBytes);
+        if (!overHardLimit && (m_renderFrameIndex - it->second.lastUsedFrame) <= 2u) {
+            break;
+        }
+        if (it->second.texture) {
+            RetireBindingSetsUsingTexture(it->second.texture.Get());
+            m_retiredTextures.push_back({retireAt, std::move(it->second.texture)});
+        }
+        m_totalTextureBytes = (m_totalTextureBytes >= it->second.approxBytes)
+            ? (m_totalTextureBytes - it->second.approxBytes) : 0;
+        m_textureCache.erase(it);
+    }
+}
+
+void SceneRenderer::EvictUnusedGpuResources(const World& world) {
+    const std::uint64_t retireAt = m_renderFrameIndex + VulkanContext::kMaxFramesInFlight + 1u;
+
+    // 1. 清理已销毁实体或久未使用的 Morph 网格缓存
+    for (auto it = m_morphMeshCache.begin(); it != m_morphMeshCache.end();) {
+        bool deadEntity = false;
+        const std::size_t tagPos = it->first.rfind("#morph:");
+        if (tagPos != std::string::npos) {
+            try {
+                const std::uint64_t packed = std::stoull(it->first.substr(tagPos + 7));
+                if (!world.IsAlive(Entity::Unpack(packed))) {
+                    deadEntity = true;
+                }
+            } catch (...) {
+            }
+        }
+        if (deadEntity || (m_renderFrameIndex - it->second.lastUsedFrame) > 60u) {
+            RetireGpuMesh(it->second.mesh);
+            it = m_morphMeshCache.erase(it);
         } else {
             ++it;
         }
     }
-    if (evictedAny) {
-        RetireBindingSetsForCacheReset();
+
+    // 2. 清理已销毁实体或久未使用的显式实例化缓冲
+    for (auto it = m_instanceBufferCache.begin(); it != m_instanceBufferCache.end();) {
+        const bool deadEntity = !world.IsAlive(Entity::Unpack(it->first));
+        if (deadEntity || (m_renderFrameIndex - it->second.lastUsedFrame) > 120u) {
+            if (it->second.buffer) {
+                m_retiredBuffers.push_back({retireAt, std::move(it->second.buffer)});
+            }
+            it = m_instanceBufferCache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    // 3. 若 GPU 网格显存超出预算，按 LRU 淘汰长期未用网格
+    if (m_totalMeshBytes > m_maxMeshBytes) {
+        struct MeshCand {
+            std::uint64_t lastUsedFrame = 0;
+            std::string key;
+        };
+        std::vector<MeshCand> cands;
+        cands.reserve(m_meshCache.size());
+        for (const auto& kv : m_meshCache) {
+            if (kv.second.lastUsedFrame < m_renderFrameIndex) {
+                cands.push_back({kv.second.lastUsedFrame, kv.first});
+            }
+        }
+        std::sort(cands.begin(), cands.end(), [](const MeshCand& a, const MeshCand& b) {
+            return a.lastUsedFrame < b.lastUsedFrame;
+        });
+        const std::size_t targetBytes = (m_maxMeshBytes * 3u) / 4u;
+        for (const auto& c : cands) {
+            if (m_totalMeshBytes <= targetBytes) break;
+            auto it = m_meshCache.find(c.key);
+            if (it == m_meshCache.end()) continue;
+            if ((m_renderFrameIndex - it->second.lastUsedFrame) <= 60u && m_totalMeshBytes <= m_maxMeshBytes) {
+                break;
+            }
+            RetireGpuMesh(it->second);
+            m_meshCache.erase(it);
+        }
     }
 }
 
@@ -1786,6 +1928,10 @@ void SceneRenderer::RenderScene(
     const auto cpuStart = std::chrono::steady_clock::now();
 
     ++m_renderFrameIndex;
+    if (m_context && m_context->IsHeadless() && (m_renderFrameIndex % 32u) == 0u) {
+        m_context->WaitIdle();
+        m_device->runGarbageCollection();
+    }
     FlushRetiredResources(false);
 
     // 1. 回读 3 帧环之前的 GPU 计时查询
@@ -2379,6 +2525,7 @@ void SceneRenderer::RenderScene(
         if (!gpuMesh || gpuMesh->indexCount == 0) continue;
 
         auto& ib = m_instanceBufferCache[e.Pack()];
+        ib.lastUsedFrame = m_renderFrameIndex;
         const std::uint32_t instCount = static_cast<std::uint32_t>(ic->transforms.size());
         if (ic->dirty || !ib.buffer || instCount != ib.instanceCount) {
             std::vector<InstanceGpuData> gpuInst(instCount);
@@ -3507,6 +3654,7 @@ void SceneRenderer::RenderScene(
     const auto cpuEnd = std::chrono::steady_clock::now();
     m_stats.cpuRenderMs = std::chrono::duration<float, std::milli>(cpuEnd - cpuStart).count();
     m_smoothedFrameMs = m_smoothedFrameMs * 0.85f + std::max(0.1f, m_stats.cpuRenderMs) * 0.15f;
+    EvictUnusedGpuResources(world);
 }
 
 void SceneRenderer::CopyToBackBuffer(nvrhi::ITexture* backBuffer) {
@@ -3585,6 +3733,7 @@ void SceneRenderer::Shutdown() {
     m_objectBsCache.clear();
     m_textureCache.clear();
     m_totalTextureBytes = 0;
+    m_totalMeshBytes = 0;
     m_instanceBufferCache.clear();
     m_morphMeshCache.clear();
     m_meshCache.clear();

@@ -99,6 +99,17 @@ public:
     const std::string& GetActiveHdriPath() const noexcept { return m_ibl.sourceHdriPath; }
     void SetElapsedTime(double elapsedSeconds) noexcept { m_elapsedTime = static_cast<float>(elapsedSeconds); }
 
+    /// 显存预算与缓存统计（用于流式卸载与自动化测试验证）
+    void SetTextureMemoryBudgetBytes(std::size_t bytes) noexcept { m_maxTextureBytes = bytes; }
+    void SetMaxCachedTextures(std::size_t count) noexcept { m_maxTextureCount = count; }
+    void SetMeshMemoryBudgetBytes(std::size_t bytes) noexcept { m_maxMeshBytes = bytes; }
+    std::size_t GetCachedMeshCount() const noexcept { return m_meshCache.size(); }
+    std::size_t GetCachedMorphMeshCount() const noexcept { return m_morphMeshCache.size(); }
+    std::size_t GetCachedInstanceBufferCount() const noexcept { return m_instanceBufferCache.size(); }
+    std::size_t GetCachedTextureCount() const noexcept { return m_textureCache.size(); }
+    std::size_t GetTotalTextureBytes() const noexcept { return m_totalTextureBytes; }
+    std::size_t GetTotalMeshBytes() const noexcept { return m_totalMeshBytes; }
+
     /// 生成 Vulkan 兼容的右手透视投影矩阵与正交投影矩阵
     static Mat4 BuildVulkanPerspective(float fovDegrees, float aspect, float nearPlane, float farPlane);
     static Mat4 BuildVulkanOrtho(float left, float right, float bottom, float top, float nearPlane, float farPlane);
@@ -154,6 +165,8 @@ private:
         std::uint32_t indexCount = 0;
         std::uint32_t vertexCount = 0;
         std::uint64_t cpuRevision = 0;
+        std::size_t approxBytes = 0;
+        std::uint64_t lastUsedFrame = 0;
         AABB bounds;
         std::vector<AABB> boneLocalBounds;
     };
@@ -272,8 +285,10 @@ private:
     void FlushUploadCmd();
     void RetireGpuMesh(GpuMesh& gpu);
     void RetireBindingSetsForCacheReset();
+    void RetireBindingSetsUsingTexture(nvrhi::ITexture* tex);
     void FlushRetiredResources(bool forceAll = false);
     void EvictTexturesIfNeeded();
+    void EvictUnusedGpuResources(const World& world);
 
     bool EnsureObjectSsboCapacity(std::size_t requiredCount);
     bool EnsureBoneSsboCapacity(std::size_t requiredCount);
@@ -335,6 +350,7 @@ private:
         nvrhi::BufferHandle buffer;
         std::uint32_t instanceCount = 0;
         std::size_t capacity = 0;
+        std::uint64_t lastUsedFrame = 0;
         AABB localBounds;
     };
     struct RetiredBuffer {
@@ -353,6 +369,8 @@ private:
     struct MorphMeshCacheEntry {
         GpuMesh mesh;
         std::uint64_t sourceRevision = 0;
+        std::size_t approxBytes = 0;
+        std::uint64_t lastUsedFrame = 0;
         std::vector<float> lastWeights;
     };
 
@@ -361,6 +379,10 @@ private:
     std::unordered_map<std::uint64_t, GpuInstanceBuffer> m_instanceBufferCache;
     std::unordered_map<TextureCacheKey, CachedTextureEntry, TextureCacheKeyHash> m_textureCache;
     std::size_t m_totalTextureBytes = 0;
+    std::size_t m_totalMeshBytes = 0;
+    std::size_t m_maxTextureCount = 512u;
+    std::size_t m_maxTextureBytes = 512ull * 1024ull * 1024ull;
+    std::size_t m_maxMeshBytes = 512ull * 1024ull * 1024ull;
     std::unordered_map<MaterialTexKey, nvrhi::BindingSetHandle, MaterialTexKeyHash> m_objectBsCache;
     std::unordered_map<MaterialTexKey, nvrhi::BindingSetHandle, MaterialTexKeyHash> m_terrainBsCache;
     std::unordered_map<nvrhi::ITexture*, nvrhi::BindingSetHandle> m_particleBsCache;

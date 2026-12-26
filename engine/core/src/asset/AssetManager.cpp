@@ -30,9 +30,29 @@ PrimitiveMeshType PrimitiveTypeFromKey(const std::string& key) noexcept {
 }
 
 std::size_t EstimateMeshBytes(const MeshData& m) noexcept {
-    return m.vertices.capacity() * sizeof(Vertex) + m.indices.capacity() * sizeof(std::uint32_t);
+    std::size_t bytes = m.vertices.capacity() * sizeof(Vertex)
+                      + m.indices.capacity() * sizeof(std::uint32_t)
+                      + m.boneLocalBounds.capacity() * sizeof(AABB);
+    for (const auto& mt : m.morphTargets) {
+        bytes += mt.positionDeltas.capacity() * sizeof(Vec3) + mt.normalDeltas.capacity() * sizeof(Vec3);
+    }
+    return bytes;
+}
+
+template <typename T>
+T WaitFutureHelping(const std::shared_future<T>& fut) {
+    while (fut.wait_for(std::chrono::microseconds(100)) != std::future_status::ready) {
+        (void)JobSystem::Instance().HelpExecuteOne();
+    }
+    return fut.get();
 }
 } // namespace
+
+AssetManager::~AssetManager() {
+    if (m_aliveFlag) {
+        m_aliveFlag->store(false, std::memory_order_release);
+    }
+}
 
 std::string AssetManager::PrimitiveKey(PrimitiveMeshType type) {
     switch (type) {
@@ -110,7 +130,16 @@ void AssetManager::RegisterMesh(const std::string& key, MeshData mesh) {
     }
     auto ptr = std::make_shared<MeshData>(std::move(mesh));
     ptr->revision = nextRev;
+    m_lruTicks["mesh:" + key] = m_accessClock.fetch_add(1, std::memory_order_relaxed);
     m_meshes[key] = std::move(ptr);
+}
+
+void AssetManager::UnregisterMesh(const std::string& key) {
+    if (key.empty()) return;
+    std::unique_lock<std::shared_mutex> wlock(m_mutex);
+    m_meshes.erase(key);
+    m_lruTicks.erase("mesh:" + key);
+    m_generation.fetch_add(1, std::memory_order_release);
 }
 
 std::shared_ptr<const MeshData> AssetManager::GetMesh(const std::string& key, PrimitiveMeshType primitive) {
@@ -183,25 +212,34 @@ std::shared_ptr<GltfAsset> AssetManager::LoadGltf(const std::string& path, std::
     }
 
     if (!isLoader) {
-        return waitFuture.get();
+        return WaitFutureHelping(waitFuture);
     }
 
-    auto asset = std::make_shared<GltfAsset>();
-    const bool ok = GltfLoader::LoadFromFile(resolved, *asset, outError);
+    std::shared_ptr<GltfAsset> asset;
+    try {
+        auto loaded = std::make_shared<GltfAsset>();
+        const bool ok = GltfLoader::LoadFromFile(resolved, *loaded, outError);
 
-    if (ok) {
-        std::unique_lock<std::shared_mutex> wlock(m_mutex);
-        m_negativeCache.erase(negKey);
-        for (const auto& prim : asset->primitives) {
-            m_meshes[prim.key] = std::shared_ptr<const MeshData>(asset, &prim.mesh);
+        if (ok) {
+            std::unique_lock<std::shared_mutex> wlock(m_mutex);
+            m_negativeCache.erase(negKey);
+            const std::uint64_t tick = m_accessClock.fetch_add(1, std::memory_order_relaxed);
+            for (const auto& prim : loaded->primitives) {
+                m_meshes[prim.key] = std::shared_ptr<const MeshData>(loaded, &prim.mesh);
+                m_lruTicks["mesh:" + prim.key] = tick;
+            }
+            for (const auto& kv : loaded->embeddedTextures) {
+                m_textures[kv.first] = std::shared_ptr<const ImageDataRGBA8>(loaded, &kv.second);
+                m_lruTicks["tex:" + kv.first] = tick;
+            }
+            m_lruTicks["gltf:" + resolved] = tick;
+            m_gltfAssets[resolved] = loaded;
+            asset = std::move(loaded);
+        } else {
+            std::unique_lock<std::shared_mutex> wlock(m_mutex);
+            m_negativeCache.insert(negKey);
         }
-        for (const auto& kv : asset->embeddedTextures) {
-            m_textures[kv.first] = std::shared_ptr<const ImageDataRGBA8>(asset, &kv.second);
-        }
-        m_gltfAssets[resolved] = asset;
-    } else {
-        std::unique_lock<std::shared_mutex> wlock(m_mutex);
-        m_negativeCache.insert(negKey);
+    } catch (...) {
         asset.reset();
     }
 
@@ -224,29 +262,42 @@ void AssetManager::RegisterTexture(const std::string& key, ImageDataRGBA8 image)
     auto ptr = std::make_shared<ImageDataRGBA8>(std::move(image));
     std::unique_lock<std::shared_mutex> wlock(m_mutex);
     m_negativeCache.erase("tex:" + key);
+    m_lruTicks["tex:" + key] = m_accessClock.fetch_add(1, std::memory_order_relaxed);
     m_textures[key] = std::move(ptr);
+}
+
+void AssetManager::UnregisterTexture(const std::string& key) {
+    if (key.empty()) return;
+    std::unique_lock<std::shared_mutex> wlock(m_mutex);
+    m_textures.erase(key);
+    m_lruTicks.erase("tex:" + key);
+    m_generation.fetch_add(1, std::memory_order_release);
 }
 
 std::shared_ptr<const ImageDataRGBA8> AssetManager::GetTexture(const std::string& key, bool srgb) {
     if (key.empty()) return nullptr;
+    const bool isVirtualKey = (key.rfind("gltf_tex://", 0) == 0) || (key.rfind("ui://", 0) == 0) ||
+                              (key.rfind("voxel://", 0) == 0) || (key.rfind("test://", 0) == 0) ||
+                              (key.rfind("builtin://", 0) == 0);
+    const std::string lookupKey = isVirtualKey ? key : ResolveCachedPath(key);
     {
         std::shared_lock<std::shared_mutex> rlock(m_mutex);
-        if (auto it = m_textures.find(key); it != m_textures.end()) {
+        if (auto it = m_textures.find(lookupKey); it != m_textures.end()) {
             return it->second;
         }
-        if (m_negativeCache.count("tex:" + key) > 0) {
+        if (m_negativeCache.count("tex:" + lookupKey) > 0) {
             return nullptr;
         }
     }
 
     constexpr const char* kTexPrefix = "gltf_tex://";
-    if (key.rfind(kTexPrefix, 0) == 0) {
+    if (lookupKey.rfind(kTexPrefix, 0) == 0) {
         const std::size_t start = std::strlen(kTexPrefix);
-        const std::size_t hashPos = key.find('#', start);
-        const std::string gltfPath = (hashPos != std::string::npos) ? key.substr(start, hashPos - start) : key.substr(start);
+        const std::size_t hashPos = lookupKey.find('#', start);
+        const std::string gltfPath = (hashPos != std::string::npos) ? lookupKey.substr(start, hashPos - start) : lookupKey.substr(start);
         if (!gltfPath.empty() && LoadGltf(gltfPath)) {
             std::shared_lock<std::shared_mutex> rlock(m_mutex);
-            if (auto it = m_textures.find(key); it != m_textures.end()) {
+            if (auto it = m_textures.find(lookupKey); it != m_textures.end()) {
                 return it->second;
             }
         }
@@ -258,35 +309,40 @@ std::shared_ptr<const ImageDataRGBA8> AssetManager::GetTexture(const std::string
     bool isLoader = false;
     {
         std::lock_guard<std::mutex> ilock(m_inFlightMutex);
-        auto it = m_inFlightTex.find(key);
+        auto it = m_inFlightTex.find(lookupKey);
         if (it != m_inFlightTex.end()) {
             waitFuture = it->second;
         } else {
             waitFuture = ownPromise.get_future().share();
-            m_inFlightTex.emplace(key, waitFuture);
+            m_inFlightTex.emplace(lookupKey, waitFuture);
             isLoader = true;
         }
     }
 
     if (!isLoader) {
-        return waitFuture.get();
+        return WaitFutureHelping(waitFuture);
     }
 
-    ImageDataRGBA8 img;
     std::shared_ptr<const ImageDataRGBA8> result;
-    if (ImageIO::LoadImageRGBA8(key, img, srgb)) {
-        auto ptr = std::make_shared<ImageDataRGBA8>(std::move(img));
-        std::unique_lock<std::shared_mutex> wlock(m_mutex);
-        auto [it, inserted] = m_textures.emplace(key, ptr);
-        result = it->second;
-    } else {
-        std::unique_lock<std::shared_mutex> wlock(m_mutex);
-        m_negativeCache.insert("tex:" + key);
+    try {
+        ImageDataRGBA8 img;
+        if (ImageIO::LoadImageRGBA8(lookupKey, img, srgb)) {
+            auto ptr = std::make_shared<ImageDataRGBA8>(std::move(img));
+            std::unique_lock<std::shared_mutex> wlock(m_mutex);
+            m_lruTicks["tex:" + lookupKey] = m_accessClock.fetch_add(1, std::memory_order_relaxed);
+            auto [it, inserted] = m_textures.emplace(lookupKey, ptr);
+            result = it->second;
+        } else {
+            std::unique_lock<std::shared_mutex> wlock(m_mutex);
+            m_negativeCache.insert("tex:" + lookupKey);
+        }
+    } catch (...) {
+        result.reset();
     }
 
     {
         std::lock_guard<std::mutex> ilock(m_inFlightMutex);
-        m_inFlightTex.erase(key);
+        m_inFlightTex.erase(lookupKey);
     }
     ownPromise.set_value(result);
     return result;
@@ -322,19 +378,24 @@ std::shared_ptr<const ImageDataRGBA32F> AssetManager::GetHdri(const std::string&
     }
 
     if (!isLoader) {
-        return waitFuture.get();
+        return WaitFutureHelping(waitFuture);
     }
 
-    ImageDataRGBA32F img;
     std::shared_ptr<const ImageDataRGBA32F> result;
-    if (ImageIO::LoadHdriRGBA32F(resolved, img)) {
-        auto ptr = std::make_shared<ImageDataRGBA32F>(std::move(img));
-        std::unique_lock<std::shared_mutex> wlock(m_mutex);
-        auto [it, inserted] = m_hdris.emplace(resolved, ptr);
-        result = it->second;
-    } else {
-        std::unique_lock<std::shared_mutex> wlock(m_mutex);
-        m_negativeCache.insert(negKey);
+    try {
+        ImageDataRGBA32F img;
+        if (ImageIO::LoadHdriRGBA32F(resolved, img)) {
+            auto ptr = std::make_shared<ImageDataRGBA32F>(std::move(img));
+            std::unique_lock<std::shared_mutex> wlock(m_mutex);
+            m_lruTicks["hdri:" + resolved] = m_accessClock.fetch_add(1, std::memory_order_relaxed);
+            auto [it, inserted] = m_hdris.emplace(resolved, ptr);
+            result = it->second;
+        } else {
+            std::unique_lock<std::shared_mutex> wlock(m_mutex);
+            m_negativeCache.insert(negKey);
+        }
+    } catch (...) {
+        result.reset();
     }
 
     {
@@ -346,19 +407,22 @@ std::shared_ptr<const ImageDataRGBA32F> AssetManager::GetHdri(const std::string&
 }
 
 std::shared_future<std::shared_ptr<const ImageDataRGBA8>> AssetManager::PrefetchTextureAsync(const std::string& key, bool srgb) {
-    return JobSystem::Instance().Submit([this, key, srgb]() {
+    return JobSystem::Instance().Submit([this, alive = m_aliveFlag, key, srgb]() -> std::shared_ptr<const ImageDataRGBA8> {
+        if (!alive || !alive->load(std::memory_order_acquire)) return nullptr;
         return GetTexture(key, srgb);
     }).share();
 }
 
 std::shared_future<std::shared_ptr<GltfAsset>> AssetManager::PrefetchGltfAsync(const std::string& path) {
-    return JobSystem::Instance().Submit([this, path]() {
+    return JobSystem::Instance().Submit([this, alive = m_aliveFlag, path]() -> std::shared_ptr<GltfAsset> {
+        if (!alive || !alive->load(std::memory_order_acquire)) return nullptr;
         return LoadGltf(path, nullptr);
     }).share();
 }
 
 std::shared_future<std::shared_ptr<const ImageDataRGBA32F>> AssetManager::PrefetchHdriAsync(const std::string& path) {
-    return JobSystem::Instance().Submit([this, path]() {
+    return JobSystem::Instance().Submit([this, alive = m_aliveFlag, path]() -> std::shared_ptr<const ImageDataRGBA32F> {
+        if (!alive || !alive->load(std::memory_order_acquire)) return nullptr;
         return GetHdri(path);
     }).share();
 }
@@ -368,6 +432,7 @@ void AssetManager::ReleaseHdri(const std::string& path) {
     const std::string resolved = ResolveCachedPath(path);
     std::unique_lock<std::shared_mutex> wlock(m_mutex);
     m_hdris.erase(resolved);
+    m_lruTicks.erase("hdri:" + resolved);
 }
 
 void AssetManager::InvalidatePath(const std::string& pathOrKey) {
@@ -376,13 +441,28 @@ void AssetManager::InvalidatePath(const std::string& pathOrKey) {
     std::unique_lock<std::shared_mutex> wlock(m_mutex);
     m_pathResolveCache.erase(pathOrKey);
     m_negativeCache.erase("tex:" + pathOrKey);
+    m_negativeCache.erase("tex:" + resolved);
     m_negativeCache.erase("gltf:" + resolved);
     m_negativeCache.erase("hdri:" + resolved);
     m_negativeCache.erase(pathOrKey);
     m_textures.erase(pathOrKey);
+    m_textures.erase(resolved);
     m_meshes.erase(pathOrKey);
-    m_gltfAssets.erase(resolved);
     m_hdris.erase(resolved);
+
+    if (auto git = m_gltfAssets.find(resolved); git != m_gltfAssets.end()) {
+        if (git->second) {
+            for (const auto& prim : git->second->primitives) {
+                m_meshes.erase(prim.key);
+                m_lruTicks.erase("mesh:" + prim.key);
+            }
+            for (const auto& kv : git->second->embeddedTextures) {
+                m_textures.erase(kv.first);
+                m_lruTicks.erase("tex:" + kv.first);
+            }
+        }
+        m_gltfAssets.erase(git);
+    }
 }
 
 std::size_t AssetManager::GetTotalCpuBytes() const {
@@ -414,48 +494,88 @@ std::size_t AssetManager::EvictUnused(std::size_t targetBudgetBytes) {
     }
     if (currentBytes <= targetBudgetBytes) return 0;
 
+    auto getTick = [&](const std::string& tickKey) -> std::uint64_t {
+        auto it = m_lruTicks.find(tickKey);
+        return (it != m_lruTicks.end()) ? it->second : 0u;
+    };
+
     std::size_t freed = 0;
     auto tryEraseHdri = [&]() {
-        for (auto it = m_hdris.begin(); it != m_hdris.end() && currentBytes > targetBudgetBytes; ) {
-            if (it->second && it->second.use_count() == 1) {
+        std::vector<std::pair<std::uint64_t, std::string>> cands;
+        for (const auto& kv : m_hdris) {
+            if (kv.second && kv.second.use_count() == 1) {
+                cands.emplace_back(getTick("hdri:" + kv.first), kv.first);
+            }
+        }
+        std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (const auto& c : cands) {
+            if (currentBytes <= targetBudgetBytes) break;
+            auto it = m_hdris.find(c.second);
+            if (it != m_hdris.end() && it->second && it->second.use_count() == 1) {
                 const std::size_t b = it->second->pixels.capacity() * sizeof(float);
                 currentBytes = (currentBytes > b) ? (currentBytes - b) : 0;
                 freed += b;
-                it = m_hdris.erase(it);
-            } else {
-                ++it;
+                m_hdris.erase(it);
+                m_lruTicks.erase("hdri:" + c.second);
             }
         }
     };
     auto tryEraseTextures = [&]() {
-        for (auto it = m_textures.begin(); it != m_textures.end() && currentBytes > targetBudgetBytes; ) {
-            if (it->second && it->second.use_count() == 1) {
+        std::vector<std::pair<std::uint64_t, std::string>> cands;
+        for (const auto& kv : m_textures) {
+            if (kv.second && kv.second.use_count() == 1) {
+                cands.emplace_back(getTick("tex:" + kv.first), kv.first);
+            }
+        }
+        std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (const auto& c : cands) {
+            if (currentBytes <= targetBudgetBytes) break;
+            auto it = m_textures.find(c.second);
+            if (it != m_textures.end() && it->second && it->second.use_count() == 1) {
                 const std::size_t b = it->second->pixels.capacity();
                 currentBytes = (currentBytes > b) ? (currentBytes - b) : 0;
                 freed += b;
-                it = m_textures.erase(it);
-            } else {
-                ++it;
+                m_textures.erase(it);
+                m_lruTicks.erase("tex:" + c.second);
             }
         }
     };
     auto tryEraseMeshes = [&]() {
-        for (auto it = m_meshes.begin(); it != m_meshes.end() && currentBytes > targetBudgetBytes; ) {
-            if (!IsBuiltinPrimitiveKey(it->first) && it->second && it->second.use_count() == 1) {
+        std::vector<std::pair<std::uint64_t, std::string>> cands;
+        for (const auto& kv : m_meshes) {
+            if (!IsBuiltinPrimitiveKey(kv.first) && kv.second && kv.second.use_count() == 1) {
+                cands.emplace_back(getTick("mesh:" + kv.first), kv.first);
+            }
+        }
+        std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (const auto& c : cands) {
+            if (currentBytes <= targetBudgetBytes) break;
+            auto it = m_meshes.find(c.second);
+            if (it != m_meshes.end() && it->second && it->second.use_count() == 1) {
                 const std::size_t b = EstimateMeshBytes(*it->second);
                 currentBytes = (currentBytes > b) ? (currentBytes - b) : 0;
                 freed += b;
-                it = m_meshes.erase(it);
-            } else {
-                ++it;
+                m_meshes.erase(it);
+                m_lruTicks.erase("mesh:" + c.second);
             }
         }
     };
     auto tryEraseUnusedGltfs = [&]() {
-        for (auto it = m_gltfAssets.begin(); it != m_gltfAssets.end() && currentBytes > targetBudgetBytes; ) {
+        std::vector<std::pair<std::uint64_t, std::string>> cands;
+        cands.reserve(m_gltfAssets.size());
+        for (const auto& kv : m_gltfAssets) {
+            cands.emplace_back(getTick("gltf:" + kv.first), kv.first);
+        }
+        std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        for (const auto& c : cands) {
+            if (currentBytes <= targetBudgetBytes) break;
+            auto it = m_gltfAssets.find(c.second);
+            if (it == m_gltfAssets.end()) continue;
             const auto& asset = it->second;
             if (!asset) {
-                it = m_gltfAssets.erase(it);
+                m_gltfAssets.erase(it);
+                m_lruTicks.erase("gltf:" + c.second);
                 continue;
             }
             long expectedRefs = 1;
@@ -472,16 +592,17 @@ std::size_t AssetManager::EvictUnused(std::size_t targetBudgetBytes) {
                 for (const auto& prim : asset->primitives) {
                     b += EstimateMeshBytes(prim.mesh);
                     m_meshes.erase(prim.key);
+                    m_lruTicks.erase("mesh:" + prim.key);
                 }
                 for (const auto& kv : asset->embeddedTextures) {
                     b += kv.second.pixels.capacity();
                     m_textures.erase(kv.first);
+                    m_lruTicks.erase("tex:" + kv.first);
                 }
                 currentBytes = (currentBytes > b) ? (currentBytes - b) : 0;
                 freed += b;
-                it = m_gltfAssets.erase(it);
-            } else {
-                ++it;
+                m_lruTicks.erase("gltf:" + c.second);
+                m_gltfAssets.erase(it);
             }
         }
     };
@@ -501,6 +622,7 @@ void AssetManager::Clear() {
     m_hdris.clear();
     m_pathResolveCache.clear();
     m_negativeCache.clear();
+    m_lruTicks.clear();
     m_generation.fetch_add(1, std::memory_order_release);
 }
 

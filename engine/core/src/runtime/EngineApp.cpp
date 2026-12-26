@@ -106,6 +106,8 @@ bool EngineApp::Initialize(const EngineConfig& config) {
     }
 
     // 6b. 应用项目流式加载与持久化配置（默认全部关闭，可在 .vipproj 中显式启用）
+    m_voxels.SetCleanupTargets(&m_assets, &m_renderer);
+    m_streamer.SetResourceTargets(&m_assets, &m_renderer);
     {
         const auto& st = config.project.streaming;
         m_voxelStreaming.enabled = st.voxelEnabled;
@@ -395,6 +397,9 @@ bool EngineApp::TickFrame(float fixedDtOverride) {
         }
     }
     ++m_executedFrames;
+    if ((m_executedFrames % 60u) == 0u && m_assets.GetTotalCpuBytes() > (256ull * 1024ull * 1024ull)) {
+        m_assets.EvictUnused(192ull * 1024ull * 1024ull);
+    }
     FrameProfiler::Instance().EndFrame();
 
     if (m_config.maxFrames > 0 && m_executedFrames >= m_config.maxFrames) {

@@ -31,9 +31,11 @@ namespace vipterra {
 class AssetManager {
 public:
     AssetManager() = default;
+    ~AssetManager();
 
     /// 注册自定义网格（若覆盖旧键则自动递增 revision 供渲染/物理缓存感知）
     void RegisterMesh(const std::string& key, MeshData mesh);
+    void UnregisterMesh(const std::string& key);
 
     /// 获取或按需生成网格（支持 "primitive://cube" 与 glTF 子网格键）
     std::shared_ptr<const MeshData> GetMesh(const std::string& key, PrimitiveMeshType primitive = PrimitiveMeshType::None);
@@ -46,6 +48,7 @@ public:
 
     /// 注册/获取 RGBA8 纹理图像（优先查内嵌纹理缓存，其次按磁盘路径加载）
     void RegisterTexture(const std::string& key, ImageDataRGBA8 image);
+    void UnregisterTexture(const std::string& key);
     std::shared_ptr<const ImageDataRGBA8> GetTexture(const std::string& key, bool srgb = true);
 
     /// 加载并缓存 HDRI 环境贴图
@@ -95,6 +98,9 @@ private:
     std::unordered_map<std::string, std::shared_future<std::shared_ptr<const ImageDataRGBA8>>> m_inFlightTex;
     std::unordered_map<std::string, std::shared_future<std::shared_ptr<const ImageDataRGBA32F>>> m_inFlightHdri;
 
+    mutable std::unordered_map<std::string, std::uint64_t> m_lruTicks;
+    std::atomic<std::uint64_t> m_accessClock{1};
+    std::shared_ptr<std::atomic<bool>> m_aliveFlag = std::make_shared<std::atomic<bool>>(true);
     std::atomic<std::uint64_t> m_generation{1};
 };
 

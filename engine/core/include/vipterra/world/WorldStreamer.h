@@ -28,6 +28,8 @@ class AiSystem;
 class NavigationSystem;
 class BallisticsSystem;
 class ParticleSystem;
+class AssetManager;
+class SceneRenderer;
 
 enum class StreamShape : std::uint8_t {
     Square = 0, // 方形区块网格（默认，保证 3x3 严格网格语义兼容）
@@ -62,6 +64,11 @@ public:
     void SetEnabled(bool enabled) noexcept { m_enabled = enabled; }
     bool IsEnabled() const noexcept { return m_enabled; }
     void BindCellPrefab(int cx, int cz, const std::string& prefabPath);
+    void BindCellPrefetchAssets(int cx, int cz, std::vector<std::string> gltfPaths, std::vector<std::string> texPaths);
+    void SetResourceTargets(AssetManager* assets, SceneRenderer* renderer) noexcept {
+        m_assets = assets;
+        m_renderer = renderer;
+    }
     void SetCellCallbacks(CellLoadCallback onLoad, CellUnloadCallback onUnload);
     void SetCellStateStore(std::shared_ptr<ICellStateStore> store);
     void SetPersistenceDirectory(const std::string& dirPath);
@@ -89,6 +96,17 @@ public:
 
 private:
     static std::uint64_t PackCellKey(int cx, int cz) noexcept;
+    void CleanupUnloadedCellResources(
+        World& world,
+        const std::vector<std::string>& candidateMeshes,
+        const std::vector<std::string>& candidateTextures
+    );
+    void PrefetchNextQueuedCells();
+
+    struct CellPrefetchEntry {
+        std::vector<std::string> gltfPaths;
+        std::vector<std::string> texPaths;
+    };
 
     struct LoadedCell {
         int cx = 0;
@@ -110,6 +128,7 @@ private:
 
     std::unordered_map<std::uint64_t, LoadedCell> m_loadedCells;
     std::unordered_map<std::uint64_t, std::string> m_cellPrefabs;
+    std::unordered_map<std::uint64_t, CellPrefetchEntry> m_cellPrefetch;
     std::vector<PendingCell> m_pendingQueue;
     std::size_t m_queueCursor = 0;
     IVec2 m_lastCenter{0, 0};
@@ -122,6 +141,8 @@ private:
     std::string m_persistenceDir;
     std::size_t m_lastPersistBytes = 0;
     glm::dvec3 m_originOffset{0.0};
+    AssetManager* m_assets = nullptr;
+    SceneRenderer* m_renderer = nullptr;
     bool m_enabled = false;
 };
 

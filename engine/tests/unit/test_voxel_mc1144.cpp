@@ -10,8 +10,17 @@
 #include "vipterra/physics/PhysicsWorld.h"
 #include "vipterra/voxel/VoxelWorld.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
 
 using namespace vipterra;
 
@@ -371,5 +380,90 @@ TEST_CASE("VOX-01 & VOX-02 - Section 竖直边界标脏与 4 参/7 参 RebuildCh
         CHECK(countNormalVerts(op7, Vec3(0.0f, 1.0f, 0.0f)) == 4);
         CHECK(countNormalVerts(liq7, Vec3(0.0f, 1.0f, 0.0f)) == 4);
         CHECK(!cut7.vertices.empty());
+    }
+}
+
+namespace {
+double GetProcessRssMbMem01() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+        return static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
+    }
+#endif
+    return 0.0;
+}
+} // namespace
+
+TEST_CASE("MEM-01: 体素 36 区块 RSS <= 50MB 及 100/400 区块卸载清理验证") {
+    // 1. 36 区块完整同步（含 Jolt 碰撞）RSS 增量 <= 50 MB 且卸载后 AssetManager 零残留
+    {
+        VoxelWorld voxels;
+        AssetManager assets;
+        World world;
+        PhysicsWorld physics;
+        REQUIRE(physics.Initialize(nullptr, &assets));
+        voxels.BuildDefaultAtlas(assets);
+        voxels.SetCleanupTargets(&assets, nullptr);
+        const std::size_t baselineAssetBytes = assets.GetTotalCpuBytes();
+
+        const double rssBefore = GetProcessRssMbMem01();
+        for (int cz = -3; cz <= 2; ++cz) {
+            for (int cx = -3; cx <= 2; ++cx) {
+                voxels.GenerateChunkTerrain(cx, cz, 4242u);
+            }
+        }
+        voxels.RecomputeAllLighting();
+        voxels.SyncToWorld(world, assets, nullptr, &physics);
+        const double rssAfter36 = GetProcessRssMbMem01();
+        const double rssDelta36 = std::max(0.0, rssAfter36 - rssBefore);
+        CHECK(voxels.GetChunkCount() == 36u);
+        CHECK(rssDelta36 <= 50.0);
+
+        // 卸载全部区块后，AssetManager 中体素区块网格必须被彻底释放
+        voxels.Clear(&world);
+        CHECK(voxels.GetChunkCount() == 0u);
+        CHECK(assets.GetTotalCpuBytes() <= baselineAssetBytes + 65536u);
+        physics.Shutdown();
+    }
+
+    // 2. 100 区块流式生成与缩圈卸载
+    {
+        VoxelWorld voxels;
+        AssetManager assets;
+        World world;
+        voxels.BuildDefaultAtlas(assets);
+        voxels.SetCleanupTargets(&assets, nullptr);
+        const std::size_t baselineAssetBytes = assets.GetTotalCpuBytes();
+
+        voxels.UpdateStreaming(Vec3(0.0f), 5, 5, 99u, &world, 160, false);
+        CHECK(voxels.GetChunkCount() >= 81u);
+        voxels.SyncToWorld(world, assets, nullptr, nullptr);
+
+        // 缩圈并远移中心，触发旧区块卸载与清理
+        voxels.UpdateStreaming(Vec3(2048.0f, 0.0f, 2048.0f), 1, 1, 99u, &world, 16, true);
+        voxels.Clear(&world);
+        CHECK(assets.GetTotalCpuBytes() <= baselineAssetBytes + 65536u);
+    }
+
+    // 3. 400 区块（20x20）生成与清理稳定性
+    {
+        VoxelWorld voxels;
+        AssetManager assets;
+        World world;
+        voxels.BuildDefaultAtlas(assets);
+        voxels.SetCleanupTargets(&assets, nullptr);
+        const std::size_t baselineAssetBytes = assets.GetTotalCpuBytes();
+
+        for (int cz = -10; cz < 10; ++cz) {
+            for (int cx = -10; cx < 10; ++cx) {
+                voxels.GenerateChunkTerrain(cx, cz, 777u);
+            }
+        }
+        CHECK(voxels.GetChunkCount() == 400u);
+        voxels.SyncToWorld(world, assets, nullptr, nullptr);
+        voxels.Clear(&world);
+        CHECK(voxels.GetChunkCount() == 0u);
+        CHECK(assets.GetTotalCpuBytes() <= baselineAssetBytes + 65536u);
     }
 }

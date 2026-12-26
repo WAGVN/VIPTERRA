@@ -508,3 +508,134 @@ TEST_CASE("REN-03 - 蒙皮网格骨骼大幅位移超出绑定姿态包围盒时
     renderer.Shutdown();
     ctx.Shutdown();
 }
+
+TEST_CASE("MEM-01: GPU Morph/Instance 销毁清理、纹理预算 LRU 逐出与 200 轮加载卸载浸泡测试") {
+    VulkanContextConfig cfg;
+    cfg.headless = true;
+    cfg.enableValidation = true;
+    VulkanContext ctx;
+    REQUIRE(ctx.Initialize(nullptr, cfg));
+    AssetManager assets;
+    SceneRenderer renderer;
+    REQUIRE(renderer.Initialize(&ctx, &assets, 256, 144));
+
+    // 1. Morph 网格与显式实例化缓冲在实体销毁后必须自动回收
+    {
+        World world;
+        Entity cam = world.CreateEntity("Cam");
+        world.GetComponent<TransformComponent>(cam)->position = {0.0f, 1.0f, 5.0f};
+        world.AddComponent<CameraComponent>(cam).isPrimary = true;
+
+        MeshData morphBase = ProceduralMesh::CreateCube(1.0f);
+        MorphTargetDelta mt;
+        mt.name = "Expand";
+        mt.positionDeltas.assign(morphBase.vertices.size(), Vec3(0.0f, 0.25f, 0.0f));
+        morphBase.morphTargets.push_back(std::move(mt));
+        assets.RegisterMesh("test://mem01_morph_cube", std::move(morphBase));
+
+        Entity morphEnt = world.CreateEntity("MorphActor");
+        auto& mmr = world.AddComponent<MeshRendererComponent>(morphEnt);
+        mmr.meshPath = "test://mem01_morph_cube";
+        auto& anim = world.AddComponent<AnimatorComponent>(morphEnt);
+        anim.morphWeights = {0.5f};
+
+        Entity instEnt = world.CreateEntity("InstActor");
+        auto& ic = world.AddComponent<InstancedMeshComponent>(instEnt);
+        ic.primitive = PrimitiveMeshType::Cube;
+        ic.transforms = {Mat4(1.0f), glm::translate(Mat4(1.0f), Vec3(2.0f, 0.0f, 0.0f))};
+
+        renderer.RenderScene(world);
+        CHECK(renderer.GetCachedMorphMeshCount() == 1u);
+        CHECK(renderer.GetCachedInstanceBufferCount() == 1u);
+
+        world.DestroyEntity(morphEnt);
+        world.DestroyEntity(instEnt);
+        renderer.RenderScene(world);
+        CHECK(renderer.GetCachedMorphMeshCount() == 0u);
+        CHECK(renderer.GetCachedInstanceBufferCount() == 0u);
+    }
+
+    // 2. 纹理显存硬上限 LRU 逐出（逐帧销毁旧实体以保护当前帧纹理不被中途逐出）
+    {
+        renderer.SetTextureMemoryBudgetBytes(512ull * 1024ull); // 512 KB 预算
+        World world;
+        Entity cam = world.CreateEntity("Cam");
+        world.GetComponent<TransformComponent>(cam)->position = {0.0f, 0.0f, 6.0f};
+        world.AddComponent<CameraComponent>(cam).isPrimary = true;
+
+        Entity prevQuad = Entity::Null();
+        for (int i = 0; i < 6; ++i) {
+            if (!prevQuad.IsNull()) {
+                world.DestroyEntity(prevQuad);
+            }
+            ImageDataRGBA8 tex;
+            tex.width = 256;
+            tex.height = 256;
+            tex.pixels.assign(256u * 256u * 4u, static_cast<std::uint8_t>(40 + i * 30));
+            const std::string tkey = "mem01://tex_" + std::to_string(i);
+            assets.RegisterTexture(tkey, std::move(tex));
+
+            Entity e = world.CreateEntity("Quad_" + std::to_string(i));
+            world.GetComponent<TransformComponent>(e)->position = {0.0f, 0.0f, 0.0f};
+            auto& mr = world.AddComponent<MeshRendererComponent>(e);
+            mr.primitive = PrimitiveMeshType::Cube;
+            mr.material.baseColorTexture = tkey;
+            prevQuad = e;
+            renderer.RenderScene(world);
+        }
+        // 每张 256x256 RGBA8+Mip 约 349 KB，6 帧后仅保留最近使用且不超 512 KB 硬上限
+        CHECK(renderer.GetTotalTextureBytes() <= 512ull * 1024ull);
+        CHECK(renderer.GetCachedTextureCount() <= 2u);
+    }
+
+    // 3. 200 轮加载/渲染/卸载浸泡测试（CPU 与 GPU 缓存有界且零 Vulkan 验证错误）
+    {
+        renderer.SetTextureMemoryBudgetBytes(4ull * 1024ull * 1024ull);
+        renderer.SetMeshMemoryBudgetBytes(4ull * 1024ull * 1024ull);
+
+        World world;
+        Entity cam = world.CreateEntity("Cam");
+        world.GetComponent<TransformComponent>(cam)->position = {0.0f, 1.0f, 5.0f};
+        world.AddComponent<CameraComponent>(cam).isPrimary = true;
+
+        for (int round = 0; round < 200; ++round) {
+            const std::string mKey = "mem01://soak_mesh_" + std::to_string(round);
+            const std::string tKey = "mem01://soak_tex_" + std::to_string(round);
+            assets.RegisterMesh(mKey, ProceduralMesh::CreateCube(1.0f));
+            ImageDataRGBA8 tex;
+            tex.width = 64;
+            tex.height = 64;
+            tex.pixels.assign(64u * 64u * 4u, static_cast<std::uint8_t>((round * 7) & 0xFF));
+            assets.RegisterTexture(tKey, std::move(tex));
+
+            Entity e = world.CreateEntity("Soak");
+            auto& mr = world.AddComponent<MeshRendererComponent>(e);
+            mr.meshPath = mKey;
+            mr.material.baseColorTexture = tKey;
+
+            renderer.RenderScene(world);
+
+            world.DestroyEntity(e);
+            renderer.InvalidateMesh(mKey);
+            renderer.InvalidateTexture(tKey);
+            assets.UnregisterMesh(mKey);
+            assets.UnregisterTexture(tKey);
+            if ((round % 20) == 19) {
+                assets.EvictUnused(0);
+            }
+            if ((round % 32) == 31) {
+                ctx.WaitIdle();
+            }
+        }
+        for (int f = 0; f < 5; ++f) {
+            renderer.RenderScene(world);
+        }
+        CHECK(renderer.GetTotalMeshBytes() < 2ull * 1024ull * 1024ull);
+        CHECK(renderer.GetTotalTextureBytes() < 2ull * 1024ull * 1024ull);
+        CHECK(renderer.GetStats().pendingRetiredResources == 0u);
+    }
+
+    CHECK(ctx.GetValidationErrorCount() == 0);
+    renderer.Shutdown();
+    ctx.Shutdown();
+}

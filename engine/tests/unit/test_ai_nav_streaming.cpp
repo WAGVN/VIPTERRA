@@ -8,6 +8,7 @@
 #include "vipterra/ai/AiSystem.h"
 #include "vipterra/ai/NavigationSystem.h"
 #include "vipterra/asset/AssetManager.h"
+#include "vipterra/asset/ProceduralMesh.h"
 #include "vipterra/asset/SceneSerializer.h"
 #include "vipterra/gameplay/BallisticsSystem.h"
 #include "vipterra/gameplay/CameraSystem.h"
@@ -374,4 +375,44 @@ TEST_CASE("STR-01 - 体素区块与 WorldStreamer 单元格流式卸载-重载-�
     }
 
     fs::remove_all(persistRoot, ec);
+}
+
+TEST_CASE("MEM-01: WorldStreamer 卸载 cell 时自动清理未引用资产并触发下一队列 Prefetch") {
+    AssetManager assets;
+    World world;
+    WorldStreamer streamer;
+    streamer.Configure(32.0f, 0, 1, 1);
+    streamer.SetResourceTargets(&assets, nullptr);
+
+    assets.RegisterMesh("cell://mesh_0_0", ProceduralMesh::CreateCube(1.0f));
+    ImageDataRGBA8 tex;
+    tex.width = 64;
+    tex.height = 64;
+    tex.pixels.assign(64u * 64u * 4u, 200u);
+    assets.RegisterTexture("cell://tex_0_0", std::move(tex));
+    const std::size_t bytesWithCell0 = assets.GetTotalCpuBytes();
+    CHECK(bytesWithCell0 > 16384u);
+
+    streamer.SetCellCallbacks(
+        [&](int cx, int cz, std::vector<Entity>& out) {
+            if (cx == 0 && cz == 0) {
+                Entity e = world.CreateEntity("Cell0Obj");
+                auto& mr = world.AddComponent<MeshRendererComponent>(e);
+                mr.meshPath = "cell://mesh_0_0";
+                mr.material.baseColorTexture = "cell://tex_0_0";
+                out.push_back(e);
+            }
+        },
+        nullptr
+    );
+
+    streamer.Update(world, Vec3(16.0f, 0.0f, 16.0f));
+    CHECK(streamer.IsCellLoaded(0, 0));
+
+    // 绑定即将流式加载的下一 cell 预取资产并移出卸载半径
+    streamer.BindCellPrefetchAssets(4, 0, {}, {"cell://prefetch_nonexistent.png"});
+    streamer.Update(world, Vec3(144.0f, 0.0f, 16.0f));
+    CHECK(!streamer.IsCellLoaded(0, 0));
+    // (0,0) 卸载后其独占的网格与纹理应从 AssetManager 清除
+    CHECK(assets.GetTotalCpuBytes() < bytesWithCell0);
 }

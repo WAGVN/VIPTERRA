@@ -61,8 +61,67 @@ inline std::uint32_t ComputeCrc32(const std::uint8_t* data, std::size_t len) noe
     return crc ^ 0xFFFFFFFFu;
 }
 
-inline void AppendVertexAOQuad(
+inline void AppendCollisionQuad(
     std::vector<Vertex>& outVerts,
+    std::vector<std::uint32_t>& outIndices,
+    const Vec3& p0, const Vec3& p1, const Vec3& p2, const Vec3& p3,
+    const Vec3& normal, const Vec3& tangentDir
+) {
+    const std::uint32_t base = static_cast<std::uint32_t>(outVerts.size());
+    Vertex v0; v0.position = p0; v0.normal = normal; v0.tangent = Vec4(tangentDir, 1.0f);
+    Vertex v1; v1.position = p1; v1.normal = normal; v1.tangent = Vec4(tangentDir, 1.0f);
+    Vertex v2; v2.position = p2; v2.normal = normal; v2.tangent = Vec4(tangentDir, 1.0f);
+    Vertex v3; v3.position = p3; v3.normal = normal; v3.tangent = Vec4(tangentDir, 1.0f);
+    outVerts.push_back(v0); outVerts.push_back(v1); outVerts.push_back(v2); outVerts.push_back(v3);
+    outIndices.push_back(base + 0); outIndices.push_back(base + 1); outIndices.push_back(base + 2);
+    outIndices.push_back(base + 0); outIndices.push_back(base + 2); outIndices.push_back(base + 3);
+}
+
+inline std::int8_t QuantizeNormComponent(float v) noexcept {
+    const float clamped = std::clamp(v, -1.0f, 1.0f);
+    return static_cast<std::int8_t>(std::lround(clamped * 127.0f));
+}
+
+inline std::uint16_t QuantizeUv01(float v) noexcept {
+    const float clamped = std::clamp(v, 0.0f, 1.0f);
+    return static_cast<std::uint16_t>(std::lround(clamped * 65535.0f));
+}
+
+inline std::uint8_t QuantizeColor01(float v) noexcept {
+    const float clamped = std::clamp(v, 0.0f, 1.0f);
+    return static_cast<std::uint8_t>(std::lround(clamped * 255.0f));
+}
+
+inline VoxelSectionVertex MakeVoxelSectionVertex(
+    const Vec3& pos,
+    const Vec3& normal,
+    const Vec3& tangentDir,
+    const Vec2& uv,
+    const Vec4& color,
+    const UVec4& lightMeta
+) noexcept {
+    VoxelSectionVertex v;
+    v.px = pos.x; v.py = pos.y; v.pz = pos.z;
+    v.nx = QuantizeNormComponent(normal.x);
+    v.ny = QuantizeNormComponent(normal.y);
+    v.nz = QuantizeNormComponent(normal.z);
+    v.tx = QuantizeNormComponent(tangentDir.x);
+    v.ty = QuantizeNormComponent(tangentDir.y);
+    v.tz = QuantizeNormComponent(tangentDir.z);
+    v.u = QuantizeUv01(uv.x);
+    v.v = QuantizeUv01(uv.y);
+    v.r = QuantizeColor01(color.r);
+    v.g = QuantizeColor01(color.g);
+    v.b = QuantizeColor01(color.b);
+    v.a = QuantizeColor01(color.a);
+    v.sun = static_cast<std::uint8_t>(std::min(15u, lightMeta.x));
+    v.blk = static_cast<std::uint8_t>(std::min(15u, lightMeta.y));
+    v.tintType = static_cast<std::uint8_t>(std::min(255u, lightMeta.z));
+    return v;
+}
+
+inline void AppendVertexAOQuad(
+    std::vector<VoxelSectionVertex>& outVerts,
     std::vector<std::uint32_t>& outIndices,
     const Vec3& p0, const Vec3& p1, const Vec3& p2, const Vec3& p3,
     const Vec3& normal, const Vec3& tangentDir,
@@ -73,26 +132,10 @@ inline void AppendVertexAOQuad(
 ) {
     const std::uint32_t base = static_cast<std::uint32_t>(outVerts.size());
 
-    Vertex v0;
-    v0.position = p0; v0.normal = normal; v0.texCoord = Vec2(uvMin.x, uvMax.y);
-    v0.tangent = Vec4(tangentDir, 1.0f); v0.color = c0; v0.joints = lightMeta;
-
-    Vertex v1;
-    v1.position = p1; v1.normal = normal; v1.texCoord = Vec2(uvMax.x, uvMax.y);
-    v1.tangent = Vec4(tangentDir, 1.0f); v1.color = c1; v1.joints = lightMeta;
-
-    Vertex v2;
-    v2.position = p2; v2.normal = normal; v2.texCoord = Vec2(uvMax.x, uvMin.y);
-    v2.tangent = Vec4(tangentDir, 1.0f); v2.color = c2; v2.joints = lightMeta;
-
-    Vertex v3;
-    v3.position = p3; v3.normal = normal; v3.texCoord = Vec2(uvMin.x, uvMin.y);
-    v3.tangent = Vec4(tangentDir, 1.0f); v3.color = c3; v3.joints = lightMeta;
-
-    outVerts.push_back(v0);
-    outVerts.push_back(v1);
-    outVerts.push_back(v2);
-    outVerts.push_back(v3);
+    outVerts.push_back(MakeVoxelSectionVertex(p0, normal, tangentDir, Vec2(uvMin.x, uvMax.y), c0, lightMeta));
+    outVerts.push_back(MakeVoxelSectionVertex(p1, normal, tangentDir, Vec2(uvMax.x, uvMax.y), c1, lightMeta));
+    outVerts.push_back(MakeVoxelSectionVertex(p2, normal, tangentDir, Vec2(uvMax.x, uvMin.y), c2, lightMeta));
+    outVerts.push_back(MakeVoxelSectionVertex(p3, normal, tangentDir, Vec2(uvMin.x, uvMin.y), c3, lightMeta));
 
     // 根据 AO/亮度对角线和选择最优剖分方向，消除四边体素面明暗各向异性折痕
     if (lum0 + lum2 >= lum1 + lum3) {
@@ -112,8 +155,44 @@ inline void AppendVertexAOQuad(
     }
 }
 
+inline void AppendCollisionBoxSubmesh(
+    std::vector<Vec3>& outVerts,
+    std::vector<std::uint32_t>& outIndices,
+    const Vec3& boxMin,
+    const Vec3& boxMax
+) {
+    const Vec3 c = (boxMin + boxMax) * 0.5f;
+    const Vec3 h = (boxMax - boxMin) * 0.5f;
+    struct BoxFace { Vec3 n, r, u; };
+    static constexpr BoxFace bf[6] = {
+        { { 1, 0, 0}, { 0, 0,-1}, {0, 1, 0} },
+        { {-1, 0, 0}, { 0, 0, 1}, {0, 1, 0} },
+        { { 0, 1, 0}, { 1, 0, 0}, {0, 0,-1} },
+        { { 0,-1, 0}, { 1, 0, 0}, {0, 0, 1} },
+        { { 0, 0, 1}, { 1, 0, 0}, {0, 1, 0} },
+        { { 0, 0,-1}, {-1, 0, 0}, {0, 1, 0} },
+    };
+    for (int fi = 0; fi < 6; ++fi) {
+        const auto& f = bf[fi];
+        const Vec3 fc = c + f.n * h;
+        const Vec3 hr = f.r * h;
+        const Vec3 hu = f.u * h;
+        const std::uint32_t base = static_cast<std::uint32_t>(outVerts.size());
+        outVerts.push_back(fc - hr - hu);
+        outVerts.push_back(fc + hr - hu);
+        outVerts.push_back(fc + hr + hu);
+        outVerts.push_back(fc - hr + hu);
+        outIndices.push_back(base + 0);
+        outIndices.push_back(base + 1);
+        outIndices.push_back(base + 2);
+        outIndices.push_back(base + 0);
+        outIndices.push_back(base + 2);
+        outIndices.push_back(base + 3);
+    }
+}
+
 inline void AppendBoxSubmesh(
-    std::vector<Vertex>& outVerts,
+    std::vector<VoxelSectionVertex>& outVerts,
     std::vector<std::uint32_t>& outIndices,
     const Vec3& boxMin,
     const Vec3& boxMax,
@@ -225,12 +304,43 @@ inline std::uint64_t NextGlobalCacheEpoch() noexcept {
 
 inline void AppendMeshSlice(
     MeshData& dst,
-    const std::vector<Vertex>& srcVerts,
+    const std::vector<VoxelSectionVertex>& srcVerts,
     const std::vector<std::uint32_t>& srcIndices
 ) {
     if (srcIndices.empty()) return;
     const std::uint32_t base = static_cast<std::uint32_t>(dst.vertices.size());
-    dst.vertices.insert(dst.vertices.end(), srcVerts.begin(), srcVerts.end());
+    dst.vertices.reserve(dst.vertices.size() + srcVerts.size());
+    constexpr float kInv127 = 1.0f / 127.0f;
+    constexpr float kInv255 = 1.0f / 255.0f;
+    constexpr float kInv65535 = 1.0f / 65535.0f;
+    for (const auto& sv : srcVerts) {
+        Vertex v;
+        v.position = Vec3(sv.px, sv.py, sv.pz);
+        v.normal = Vec3(sv.nx * kInv127, sv.ny * kInv127, sv.nz * kInv127);
+        v.texCoord = Vec2(sv.u * kInv65535, sv.v * kInv65535);
+        v.tangent = Vec4(sv.tx * kInv127, sv.ty * kInv127, sv.tz * kInv127, 1.0f);
+        v.color = Vec4(sv.r * kInv255, sv.g * kInv255, sv.b * kInv255, sv.a * kInv255);
+        v.joints = UVec4(sv.sun, sv.blk, sv.tintType, 0u);
+        dst.vertices.push_back(v);
+    }
+    for (std::uint32_t idx : srcIndices) {
+        dst.indices.push_back(base + idx);
+    }
+}
+
+inline void AppendMeshSlice(
+    MeshData& dst,
+    const std::vector<Vec3>& srcVerts,
+    const std::vector<std::uint32_t>& srcIndices
+) {
+    if (srcIndices.empty()) return;
+    const std::uint32_t base = static_cast<std::uint32_t>(dst.vertices.size());
+    dst.vertices.reserve(dst.vertices.size() + srcVerts.size());
+    for (const auto& p : srcVerts) {
+        Vertex v;
+        v.position = p;
+        dst.vertices.push_back(v);
+    }
     for (std::uint32_t idx : srcIndices) {
         dst.indices.push_back(base + idx);
     }
@@ -529,6 +639,15 @@ inline std::size_t ThreadSlotIdx(int cx, int cz) noexcept {
 } // namespace
 
 void VoxelWorld::DestroyChunkEntities(VoxelChunk& ch, World* ecsWorld) {
+    if (m_cleanupAssets || m_cleanupRenderer) {
+        const std::string tagBase = std::to_string(m_currentDimension) + "_" + std::to_string(ch.cx) + "_" + std::to_string(ch.cz);
+        const std::string prefix = "voxel_chunk://" + tagBase;
+        for (const char* suffix : {"_opaque", "_cutout", "_liquid", "_emissive", "_collision"}) {
+            const std::string key = prefix + suffix;
+            if (m_cleanupAssets) m_cleanupAssets->UnregisterMesh(key);
+            if (m_cleanupRenderer) m_cleanupRenderer->InvalidateMesh(key);
+        }
+    }
     if (!ecsWorld) return;
     if (!ch.opaqueEntity.IsNull() && ecsWorld->IsAlive(ch.opaqueEntity)) ecsWorld->DestroyEntity(ch.opaqueEntity);
     if (!ch.cutoutEntity.IsNull() && ecsWorld->IsAlive(ch.cutoutEntity)) ecsWorld->DestroyEntity(ch.cutoutEntity);
@@ -568,10 +687,8 @@ void VoxelWorld::SetDimension(int dimensionId, World* ecsWorld) {
 
 void VoxelWorld::Clear(World* ecsWorld) {
     auto& dim = CurrentDim();
-    if (ecsWorld) {
-        for (auto& kv : dim.chunks) {
-            DestroyChunkEntities(*kv.second, ecsWorld);
-        }
+    for (auto& kv : dim.chunks) {
+        DestroyChunkEntities(*kv.second, ecsWorld);
     }
     dim.chunks.clear();
     dim.scheduledTicks.clear();
@@ -1786,11 +1903,16 @@ void VoxelWorld::RebuildChunkMeshes(
         const bool emptySec = (!secPtr || secPtr->nonAirCount == 0);
 
         if (emptySec) {
-            slice.opaqueVerts.clear(); slice.opaqueIndices.clear();
-            slice.cutoutVerts.clear(); slice.cutoutIndices.clear();
-            slice.liquidVerts.clear(); slice.liquidIndices.clear();
-            slice.emissiveVerts.clear(); slice.emissiveIndices.clear();
-            slice.collisionExtraVerts.clear(); slice.collisionExtraIndices.clear();
+            slice.opaqueVerts.clear(); slice.opaqueVerts.shrink_to_fit();
+            slice.opaqueIndices.clear(); slice.opaqueIndices.shrink_to_fit();
+            slice.cutoutVerts.clear(); slice.cutoutVerts.shrink_to_fit();
+            slice.cutoutIndices.clear(); slice.cutoutIndices.shrink_to_fit();
+            slice.liquidVerts.clear(); slice.liquidVerts.shrink_to_fit();
+            slice.liquidIndices.clear(); slice.liquidIndices.shrink_to_fit();
+            slice.emissiveVerts.clear(); slice.emissiveVerts.shrink_to_fit();
+            slice.emissiveIndices.clear(); slice.emissiveIndices.shrink_to_fit();
+            slice.collisionExtraVerts.clear(); slice.collisionExtraVerts.shrink_to_fit();
+            slice.collisionExtraIndices.clear(); slice.collisionExtraIndices.shrink_to_fit();
             slice.minY = 255;
             slice.maxY = 0;
             slice.hasAnyBlock = false;
@@ -1834,7 +1956,7 @@ void VoxelWorld::RebuildChunkMeshes(
 
                         // 始终按规范 5 路分类存入 sectionCache，确保 4 参/7 参重载共享缓存互不污染
                         const bool isHighEmissive = (def->lightEmission >= 10);
-                        std::vector<Vertex>* dstV = &slice.opaqueVerts;
+                        std::vector<VoxelSectionVertex>* dstV = &slice.opaqueVerts;
                         std::vector<std::uint32_t>* dstI = &slice.opaqueIndices;
                         if (isHighEmissive) {
                             dstV = &slice.emissiveVerts;
@@ -1869,9 +1991,8 @@ void VoxelWorld::RebuildChunkMeshes(
                                 AppendBoxSubmesh(*dstV, *dstI, blockOrigin + bMin, blockOrigin + bMax,
                                                  def->faceTiles, m_atlasCols, m_atlasRows, baseCol, cellMeta);
                                 if (def->solid) {
-                                    AppendBoxSubmesh(slice.collisionExtraVerts, slice.collisionExtraIndices,
-                                                     blockOrigin + bMin, blockOrigin + bMax,
-                                                     def->faceTiles, m_atlasCols, m_atlasRows, Vec4(1.0f));
+                                    AppendCollisionBoxSubmesh(slice.collisionExtraVerts, slice.collisionExtraIndices,
+                                                              blockOrigin + bMin, blockOrigin + bMax);
                                 }
                             };
 
@@ -2040,6 +2161,11 @@ void VoxelWorld::RebuildChunkMeshes(
                 }
             }
 
+            slice.opaqueVerts.shrink_to_fit(); slice.opaqueIndices.shrink_to_fit();
+            slice.cutoutVerts.shrink_to_fit(); slice.cutoutIndices.shrink_to_fit();
+            slice.liquidVerts.shrink_to_fit(); slice.liquidIndices.shrink_to_fit();
+            slice.emissiveVerts.shrink_to_fit(); slice.emissiveIndices.shrink_to_fit();
+            slice.collisionExtraVerts.shrink_to_fit(); slice.collisionExtraIndices.shrink_to_fit();
             slice.builtWithCutout = true;
             slice.builtWithEmissive = true;
             slice.valid = true;
@@ -2174,12 +2300,10 @@ void VoxelWorld::RebuildChunkMeshes(
                             const float fy0 = static_cast<float>(vMin + v), fy1 = static_cast<float>(vMin + v + h);
                             p0 = Vec3(fx1, fy0, fz); p1 = Vec3(fx0, fy0, fz); p2 = Vec3(fx0, fy1, fz); p3 = Vec3(fx1, fy1, fz);
                         }
-                        AppendVertexAOQuad(
+                        AppendCollisionQuad(
                             outCollision->vertices, outCollision->indices,
                             p0, p1, p2, p3,
-                            fb.normal, fb.right, Vec2(0.0f), Vec2(1.0f),
-                            Vec4(1.0f), Vec4(1.0f), Vec4(1.0f), Vec4(1.0f),
-                            1.0f, 1.0f, 1.0f, 1.0f
+                            fb.normal, fb.right
                         );
                         u += w;
                     }
@@ -2256,6 +2380,9 @@ void VoxelWorld::SyncToWorld(
         dirtyChunks.resize(static_cast<std::size_t>(maxChunksPerFrame));
     }
 
+    m_cleanupAssets = &assets;
+    if (renderer) m_cleanupRenderer = renderer;
+
     struct BuiltChunkMeshes {
         VoxelChunk* ch = nullptr;
         MeshData opaqueMesh;
@@ -2267,44 +2394,46 @@ void VoxelWorld::SyncToWorld(
         bool builtCollision = false;
     };
 
-    const std::size_t nDirty = dirtyChunks.size();
-    std::vector<BuiltChunkMeshes> built(nDirty);
-    for (std::size_t i = 0; i < nDirty; ++i) {
-        built[i].ch = dirtyChunks[i];
-        built[i].builtCollision = dirtyChunks[i]->collisionDirty;
-    }
-
     const bool buildPhysicsShapesInWorker = (physics != nullptr);
-    auto buildOne = [&](std::size_t i) {
-        auto& b = built[i];
-        RebuildChunkMeshes(
-            b.ch->cx, b.ch->cz,
-            b.opaqueMesh, b.liquidMesh, &b.cutoutMesh,
-            b.builtCollision ? &b.collisionMesh : nullptr,
-            &b.emissiveMesh
-        );
-        if (buildPhysicsShapesInWorker && b.builtCollision && !b.collisionMesh.indices.empty()) {
-            std::vector<CollisionSectionData> secs(1);
-            secs[0].vertices.reserve(b.collisionMesh.vertices.size());
-            for (const auto& v : b.collisionMesh.vertices) {
-                secs[0].vertices.push_back(v.position);
-            }
-            secs[0].indices = b.collisionMesh.indices;
-            b.builtCompoundShape = PhysicsWorld::BuildCompoundMeshShapeOpaque(secs);
+    constexpr std::size_t kWaveSize = 8u;
+    for (std::size_t waveStart = 0; waveStart < dirtyChunks.size(); waveStart += kWaveSize) {
+        const std::size_t waveCount = std::min(kWaveSize, dirtyChunks.size() - waveStart);
+        std::vector<BuiltChunkMeshes> built(waveCount);
+        for (std::size_t i = 0; i < waveCount; ++i) {
+            built[i].ch = dirtyChunks[waveStart + i];
+            built[i].builtCollision = dirtyChunks[waveStart + i]->collisionDirty;
         }
-    };
 
-    if (nDirty >= 2) {
-        JobSystem::Instance().ParallelFor(nDirty, 1, [&](std::size_t begin, std::size_t end) {
-            for (std::size_t idx = begin; idx < end; ++idx) {
-                buildOne(idx);
+        auto buildOne = [&](std::size_t i) {
+            auto& b = built[i];
+            RebuildChunkMeshes(
+                b.ch->cx, b.ch->cz,
+                b.opaqueMesh, b.liquidMesh, &b.cutoutMesh,
+                b.builtCollision ? &b.collisionMesh : nullptr,
+                &b.emissiveMesh
+            );
+            if (buildPhysicsShapesInWorker && b.builtCollision && !b.collisionMesh.indices.empty()) {
+                std::vector<CollisionSectionData> secs(1);
+                secs[0].vertices.reserve(b.collisionMesh.vertices.size());
+                for (const auto& v : b.collisionMesh.vertices) {
+                    secs[0].vertices.push_back(v.position);
+                }
+                secs[0].indices = b.collisionMesh.indices;
+                b.builtCompoundShape = PhysicsWorld::BuildCompoundMeshShapeOpaque(secs);
             }
-        });
-    } else {
-        buildOne(0);
-    }
+        };
 
-    for (auto& item : built) {
+        if (waveCount >= 2) {
+            JobSystem::Instance().ParallelFor(waveCount, 1, [&](std::size_t begin, std::size_t end) {
+                for (std::size_t idx = begin; idx < end; ++idx) {
+                    buildOne(idx);
+                }
+            });
+        } else {
+            buildOne(0);
+        }
+
+        for (auto& item : built) {
         VoxelChunk& ch = *item.ch;
         MeshData& opaqueMesh = item.opaqueMesh;
         MeshData& liquidMesh = item.liquidMesh;
@@ -2351,7 +2480,7 @@ void VoxelWorld::SyncToWorld(
 
         const bool hasRenderOpaque = !opaqueMesh.indices.empty();
         const bool hasCollision = item.builtCollision ? !collisionMesh.indices.empty() : (assets.GetMesh(collisionKey) != nullptr);
-        if (item.builtCollision && !collisionMesh.indices.empty()) {
+        if (item.builtCollision && !collisionMesh.indices.empty() && !item.builtCompoundShape) {
             assets.RegisterMesh(collisionKey, std::move(collisionMesh));
         }
 
@@ -2490,6 +2619,7 @@ void VoxelWorld::SyncToWorld(
         ch.meshDirty = false;
         ch.sectionDirtyMask = 0;
         if (item.builtCollision) ch.collisionDirty = false;
+        }
     }
 }
 
