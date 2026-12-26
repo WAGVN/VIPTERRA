@@ -98,6 +98,22 @@ public:
         std::uint16_t collisionMask = 0xFFFF
     );
 
+    /// 在工作线程安全地将高度场烘焙为不透明 Jolt HeightFieldShape 句柄（静态无锁操作）
+    static std::shared_ptr<void> BuildHeightFieldShapeOpaque(
+        const float* worldSpaceHeights,
+        std::uint32_t sampleCount,
+        const Vec3& scale
+    );
+
+    /// 在主线程将预烘焙好的高度场形状绑定到地形实体（免阻塞主线程构建 BVH）
+    bool SetEntityHeightFieldShape(
+        Entity entity,
+        const Vec3& originOffset,
+        const std::shared_ptr<void>& opaqueShape,
+        std::uint16_t collisionLayer = 0x0001,
+        std::uint16_t collisionMask = 0xFFFF
+    );
+
     /// 在工作线程安全地将多 Section 网格烘焙为不透明 Jolt 形状句柄（静态无锁操作）
     static std::shared_ptr<void> BuildCompoundMeshShapeOpaque(const std::vector<CollisionSectionData>& sections);
 

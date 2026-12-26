@@ -579,6 +579,7 @@ struct TerrainComponent {
     std::string heightmapPath;
     std::string splatmapPath;
     std::array<std::string, 4> layerAlbedoPaths{};
+    std::array<std::string, 4> layerNormalPaths{};
     Vec4 layerUvScales{24.0f, 24.0f, 24.0f, 24.0f};
     Vec4 layerRoughness{0.85f, 0.90f, 0.78f, 0.88f};
 
@@ -592,6 +593,17 @@ struct TerrainComponent {
     bool receiveShadows = true;
     bool dirty = true;
     std::vector<TerrainPatch> patches; // 按区块分块预计算的局部 AABB 与索引范围（供渲染裁剪使用）
+
+    // 多 Tile 分块地形与 4 级几何 LOD / 接缝裙边参数
+    int tileX = 0;
+    int tileZ = 0;
+    bool isTiled = false;
+    int currentLod = 0;
+    int maxLodLevels = 4;
+    float skirtDepth = 4.0f;
+    std::array<float, 4> lodDistances{250.0f, 600.0f, 1200.0f, 2500.0f};
+    std::array<std::string, 4> lodMeshKeys{};
+    bool physicsReady = false;
 };
 
 /// 19. GPU 公告牌序列帧粒子发射器组件（枪口火焰、烟雾弹、受击火花与环境粒子）

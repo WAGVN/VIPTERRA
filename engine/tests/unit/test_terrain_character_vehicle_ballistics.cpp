@@ -301,3 +301,79 @@ TEST_CASE("BallisticsSystem 880 m/s zero-tunneling bullet drop, drag, hitbox mul
     CHECK(!zone.IsInside(Vec3(300.0f, 0.0f, 0.0f)));
     CHECK(zone.ComputeTickDamage(Vec3(300.0f, 0.0f, 0.0f), 2.0f) == doctest::Approx(10.0f));
 }
+
+TEST_CASE("T3-02: 4x4 km 多 Tile LOD 地形、接缝裙边与异步 Jolt HeightField 碰撞") {
+    using namespace vipterra;
+
+    AssetManager assets;
+    World world;
+    PhysicsWorld physics;
+    REQUIRE(physics.Initialize(nullptr, &assets));
+
+    TerrainSystem terrainSys;
+    terrainSys.SetAsyncPhysicsEnabled(true);
+
+    TiledTerrainConfig cfg;
+    cfg.origin = Vec3(0.0f, 0.0f, 0.0f);
+    cfg.tilesX = 4;
+    cfg.tilesZ = 4;
+    cfg.tileSize = 1000.0f;
+    cfg.samplesPerTile = 64;
+    cfg.maxHeight = 120.0f;
+    cfg.skirtDepth = 6.0f;
+
+    auto heightFn = [](float wx, float wz) -> float {
+        return 30.0f + 20.0f * std::sin(wx * 0.002f) * std::cos(wz * 0.002f);
+    };
+
+    const std::vector<Entity> tiles = terrainSys.CreateTiledTerrain(world, cfg, heightFn);
+    REQUIRE(tiles.size() == 16u);
+    for (Entity e : tiles) {
+        auto& mr = world.AddComponent<MeshRendererComponent>(e);
+        mr.meshPath = "pending";
+    }
+
+    terrainSys.Update(world, assets, nullptr, &physics);
+    CHECK(terrainSys.HasPendingPhysicsJobs());
+    terrainSys.WaitPendingPhysicsJobs(world, &physics);
+    CHECK(!terrainSys.HasPendingPhysicsJobs());
+
+    // 1. 跨 Tile 接缝连续性检验（x=1000, 2000, 3000 边界）
+    const auto* tc00 = world.GetComponent<TerrainComponent>(tiles[0]);
+    const auto* tc10 = world.GetComponent<TerrainComponent>(tiles[1]);
+    REQUIRE(tc00 != nullptr);
+    REQUIRE(tc10 != nullptr);
+    const float hLeft = TerrainSystem::SampleHeight(*tc00, Vec3(0.0f), 999.99f, 500.0f);
+    const float hRight = TerrainSystem::SampleHeight(*tc10, Vec3(1000.0f, 0.0f, 0.0f), 1000.01f, 500.0f);
+    CHECK(std::abs(hLeft - hRight) < 0.05f);
+    CHECK(TerrainSystem::SampleWorldHeight(world, 2500.0f, 2500.0f) == doctest::Approx(heightFn(2500.0f, 2500.0f)).epsilon(0.5f));
+
+    // 2. 4 级 LOD 切换与裙边顶点数验证
+    terrainSys.UpdateLod(world, Vec3(500.0f, 50.0f, 500.0f));
+    CHECK(world.GetComponent<TerrainComponent>(tiles[0])->currentLod == 0);
+    CHECK(world.GetComponent<TerrainComponent>(tiles[15])->currentLod == 3);
+    const auto lod2Mesh = assets.GetMesh(world.GetComponent<TerrainComponent>(tiles[15])->lodMeshKeys[2]);
+    REQUIRE(static_cast<bool>(lod2Mesh));
+    // LOD2 带 4 条边界裙边：总顶点数 > 主网格顶点数 (17*17)，且裙边顶点低于表面最低点 6.0m
+    REQUIRE(lod2Mesh->vertices.size() > 17u * 17u);
+    float minSurfaceY = 1e30f;
+    for (std::size_t i = 0; i < 17u * 17u; ++i) {
+        minSurfaceY = std::min(minSurfaceY, lod2Mesh->vertices[i].position.y);
+    }
+    float minSkirtY = 1e30f;
+    for (std::size_t i = 17u * 17u; i < lod2Mesh->vertices.size(); ++i) {
+        minSkirtY = std::min(minSkirtY, lod2Mesh->vertices[i].position.y);
+    }
+    CHECK(minSkirtY <= minSurfaceY - 5.9f);
+
+    // 3. 异步 HeightField 完成后，全 4x4 km 多个远距 Tile 射线均应命中
+    for (int tx = 0; tx < 4; ++tx) {
+        const float px = static_cast<float>(tx) * 1000.0f + 500.0f;
+        const float pz = static_cast<float>(tx) * 1000.0f + 500.0f;
+        const RaycastHit hit = physics.Raycast(Vec3(px, 200.0f, pz), Vec3(0.0f, -1.0f, 0.0f), 300.0f);
+        CHECK(hit.hit);
+        CHECK(hit.point.y == doctest::Approx(heightFn(px, pz)).epsilon(1.5f));
+    }
+
+    physics.Shutdown();
+}

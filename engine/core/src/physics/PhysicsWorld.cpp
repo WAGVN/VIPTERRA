@@ -1676,19 +1676,35 @@ bool PhysicsWorld::TeleportBody(World& world, Entity entity, const Vec3& positio
     return true;
 }
 
-bool PhysicsWorld::SetEntityHeightField(
-    Entity entity,
+std::shared_ptr<void> PhysicsWorld::BuildHeightFieldShapeOpaque(
     const float* worldSpaceHeights,
     std::uint32_t sampleCount,
+    const Vec3& scale
+) {
+    if (!worldSpaceHeights || sampleCount < 16) return nullptr;
+    JPH::HeightFieldShapeSettings hfs(worldSpaceHeights, JPH::Vec3(0.0f, 0.0f, 0.0f), ToJphVec(scale), sampleCount);
+    hfs.mBlockSize = 4;
+    auto res = hfs.Create();
+    if (!res.IsValid()) {
+        VIPTERRA_LOG_ERROR("Physics", "Failed to bake Jolt HeightFieldShape async: ", res.GetError().c_str());
+        return nullptr;
+    }
+    return std::make_shared<JPH::ShapeRefC>(res.Get());
+}
+
+bool PhysicsWorld::SetEntityHeightFieldShape(
+    Entity entity,
     const Vec3& originOffset,
-    const Vec3& scale,
+    const std::shared_ptr<void>& opaqueShape,
     std::uint16_t collisionLayer,
     std::uint16_t collisionMask
 ) {
-    if (!m_impl->initialized || !worldSpaceHeights || sampleCount < 16) return false;
+    if (!m_impl->initialized || !opaqueShape) return false;
+    const auto* shapePtr = static_cast<const JPH::ShapeRefC*>(opaqueShape.get());
+    if (!shapePtr || !(*shapePtr)) return false;
+
     auto& bi = m_impl->BodyIface();
     const std::uint64_t packed = entity.Pack();
-
     if (auto it = m_impl->entityToBody.find(packed); it != m_impl->entityToBody.end()) {
         if (!it->second.IsInvalid()) {
             m_impl->ClearSlot(it->second);
@@ -1698,16 +1714,8 @@ bool PhysicsWorld::SetEntityHeightField(
         m_impl->entityToBody.erase(it);
     }
 
-    JPH::HeightFieldShapeSettings hfs(worldSpaceHeights, JPH::Vec3(0.0f, 0.0f, 0.0f), ToJphVec(scale), sampleCount);
-    hfs.mBlockSize = 4;
-    auto res = hfs.Create();
-    if (!res.IsValid()) {
-        VIPTERRA_LOG_ERROR("Physics", "Failed to create Jolt HeightFieldShape: ", res.GetError().c_str());
-        return false;
-    }
-
     JPH::BodyCreationSettings bcs(
-        res.Get(), ToJph(originOffset), JPH::Quat::sIdentity(),
+        *shapePtr, ToJph(originOffset), JPH::Quat::sIdentity(),
         JPH::EMotionType::Static, Layers::NON_MOVING
     );
     bcs.mFriction = 0.85f;
@@ -1721,6 +1729,20 @@ bool PhysicsWorld::SetEntityHeightField(
         packed, id.GetSequenceNumber(), collisionLayer, collisionMask, false, true, "Terrain"
     });
     return true;
+}
+
+bool PhysicsWorld::SetEntityHeightField(
+    Entity entity,
+    const float* worldSpaceHeights,
+    std::uint32_t sampleCount,
+    const Vec3& originOffset,
+    const Vec3& scale,
+    std::uint16_t collisionLayer,
+    std::uint16_t collisionMask
+) {
+    if (!m_impl->initialized || !worldSpaceHeights || sampleCount < 16) return false;
+    auto shape = BuildHeightFieldShapeOpaque(worldSpaceHeights, sampleCount, scale);
+    return SetEntityHeightFieldShape(entity, originOffset, shape, collisionLayer, collisionMask);
 }
 
 std::shared_ptr<void> PhysicsWorld::BuildCompoundMeshShapeOpaque(const std::vector<CollisionSectionData>& sections) {

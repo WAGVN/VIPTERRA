@@ -17,6 +17,7 @@
 #include "vipterra/physics/PhysicsWorld.h"
 #include "vipterra/renderer/SceneRenderer.h"
 #include "vipterra/rhi/VulkanContext.h"
+#include "vipterra/terrain/TerrainSystem.h"
 #include "vipterra/voxel/VoxelWorld.h"
 #include "vipterra/world/WorldStreamer.h"
 
@@ -525,6 +526,40 @@ int main(int argc, char** argv) {
             streamSamples,
             rssStream,
             "20km (201 steps, 100m cells + 2-level HLOD)"
+        ));
+    }
+
+    // 6c. 4x4 km (16 Tiles, 4 级 LOD + 裙边 + 异步 Jolt HeightField) 地形构建基准
+    if (wantsBench("Terrain")) {
+        std::vector<double> terSamples;
+        std::uint64_t rssTer = 0;
+        for (int r = 0; r < repeats; ++r) {
+            AssetManager assets;
+            World tw;
+            PhysicsWorld physics;
+            physics.Initialize(nullptr, &assets);
+            TerrainSystem terrainSys;
+            terrainSys.SetAsyncPhysicsEnabled(true);
+            TiledTerrainConfig cfg;
+            cfg.tilesX = 4;
+            cfg.tilesZ = 4;
+            cfg.tileSize = 1000.0f;
+            cfg.samplesPerTile = 64;
+            terSamples.push_back(MeasureMs([&]() {
+                (void)terrainSys.CreateTiledTerrain(tw, cfg, [](float wx, float wz) {
+                    return 30.0f + 15.0f * std::sin(wx * 0.002f) * std::cos(wz * 0.002f);
+                });
+                terrainSys.Update(tw, assets, nullptr, &physics);
+                terrainSys.WaitPendingPhysicsJobs(tw, &physics);
+            }));
+            rssTer = FrameProfiler::GetProcessRssBytes();
+            physics.Shutdown();
+        }
+        metrics.push_back(MakeMetricFromSamples(
+            "Terrain.Build4x4km",
+            terSamples,
+            rssTer,
+            "16 tiles (4x4 km), 4 LODs + skirts + async Jolt HeightField"
         ));
     }
 
