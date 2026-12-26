@@ -38,6 +38,11 @@ struct RenderSettings {
     float sharpenStrength = 0.0f;        // [0.0..1.0] 轻量对比自适应锐化强度（CAS）
     bool enableDynamicResolution = false;
     float targetFrameMs = 16.67f;
+    bool enableClusteredLighting = false; // Clustered Forward+ 16x9x24 分簇光照（支持 256 动态点/聚光）
+    bool enableIndirectDraw = false;      // 静态/实例化批次 DrawIndexedIndirect 垂直切片
+    bool enableOcclusionCulling = false;  // 256x144 CPU Hi-Z 保守遮挡剔除
+    bool enableTAA = false;               // 时域抗锯齿（Halton 抖动 + YCoCg 方差裁剪重投影）
+    float taaBlendFactor = 0.12f;
 
     bool enableShadows = true;
     std::uint32_t shadowMapResolution = 2048;

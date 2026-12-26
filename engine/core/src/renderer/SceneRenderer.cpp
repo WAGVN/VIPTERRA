@@ -58,6 +58,180 @@ struct SceneUboData {
     Vec4 voxelGrassTint{1.0f, 1.0f, 1.0f, 4.0f};
     Vec4 voxelLeavesTint{1.0f, 1.0f, 1.0f, 1.0f};
     LightGpu lights[16]{};
+    Vec4 clusterParams{0.0f, 0.1f, 500.0f, 0.0f}; // x=enableClustered, y=near, z=far, w=clusterLightCount
+};
+
+struct ClusterCullUboData {
+    Mat4 invProj{1.0f};
+    Mat4 view{1.0f};
+    Vec4 screenParams{1.0f / 1280.0f, 1.0f / 720.0f, 1280.0f, 720.0f};
+    Vec4 zParams{0.1f, 500.0f, 0.0f, 64.0f};
+};
+
+struct TaaUboData {
+    Mat4 invViewProj{1.0f};
+    Mat4 prevViewProj{1.0f};
+    Vec4 params{0.12f, 0.0f, 1.0f / 1280.0f, 1.0f / 720.0f};
+};
+
+constexpr std::uint32_t kClusterGridX = 16u;
+constexpr std::uint32_t kClusterGridY = 9u;
+constexpr std::uint32_t kClusterGridZ = 24u;
+constexpr std::uint32_t kClusterCount = kClusterGridX * kClusterGridY * kClusterGridZ;
+constexpr std::uint32_t kMaxLightsPerCluster = 64u;
+constexpr std::uint32_t kMaxClusterLights = 256u;
+
+/// 256x144 CPU Hi-Z 保守遮挡剔除器（Vulkan [0,1] 深度：较小值更近，测试对象 minZ > 遮挡体 maxZ 才剔除）
+class CpuHiZCuller {
+public:
+    static constexpr int kW = 256;
+    static constexpr int kH = 144;
+
+    CpuHiZCuller() {
+        int w = kW;
+        int h = kH;
+        while (true) {
+            m_mips.push_back({w, h, std::vector<float>(static_cast<std::size_t>(w) * h, 1.0f)});
+            if (w == 1 && h == 1) break;
+            w = std::max(1, w / 2);
+            h = std::max(1, h / 2);
+        }
+    }
+
+    void BeginFrame(const Mat4& viewProj, const Vec3& camPos, float nearPlane) {
+        m_viewProj = viewProj;
+        m_camPos = camPos;
+        m_nearPlane = nearPlane;
+        std::fill(m_mips[0].depth.begin(), m_mips[0].depth.end(), 1.0f);
+    }
+
+    void RasterizeOccluderAabb(const AABB& box) {
+        if (!box.valid) return;
+        const Vec3 expandedMin = box.min - Vec3(0.5f);
+        const Vec3 expandedMax = box.max + Vec3(0.5f);
+        if (m_camPos.x >= expandedMin.x && m_camPos.x <= expandedMax.x &&
+            m_camPos.y >= expandedMin.y && m_camPos.y <= expandedMax.y &&
+            m_camPos.z >= expandedMin.z && m_camPos.z <= expandedMax.z) {
+            return;
+        }
+        float minU = 1.0f, minV = 1.0f, maxU = 0.0f, maxV = 0.0f;
+        float maxZ = 0.0f;
+        for (int i = 0; i < 8; ++i) {
+            const Vec3 c(
+                (i & 1) ? box.max.x : box.min.x,
+                (i & 2) ? box.max.y : box.min.y,
+                (i & 4) ? box.max.z : box.min.z
+            );
+            const Vec4 clip = m_viewProj * Vec4(c, 1.0f);
+            if (clip.w <= m_nearPlane) return; // 部分角点在近平面后方时不作为遮挡体（保守）
+            const float invW = 1.0f / clip.w;
+            const float u = (clip.x * invW) * 0.5f + 0.5f;
+            const float v = (clip.y * invW) * 0.5f + 0.5f;
+            const float z = std::clamp(clip.z * invW, 0.0f, 1.0f);
+            minU = std::min(minU, u);
+            maxU = std::max(maxU, u);
+            minV = std::min(minV, v);
+            maxV = std::max(maxV, v);
+            maxZ = std::max(maxZ, z);
+        }
+        // 内缩 1 像素保证保守性，绝不因光栅化边界误差误剔除可见物体
+        const int x0 = std::max(0, static_cast<int>(std::floor(minU * kW)) + 1);
+        const int x1 = std::min(kW - 1, static_cast<int>(std::ceil(maxU * kW)) - 2);
+        const int y0 = std::max(0, static_cast<int>(std::floor(minV * kH)) + 1);
+        const int y1 = std::min(kH - 1, static_cast<int>(std::ceil(maxV * kH)) - 2);
+        if (x0 > x1 || y0 > y1) return;
+
+        auto& d0 = m_mips[0].depth;
+        for (int y = y0; y <= y1; ++y) {
+            float* row = d0.data() + static_cast<std::size_t>(y) * kW;
+            for (int x = x0; x <= x1; ++x) {
+                row[x] = std::min(row[x], maxZ);
+            }
+        }
+    }
+
+    void BuildPyramid() {
+        for (std::size_t m = 1; m < m_mips.size(); ++m) {
+            const auto& prev = m_mips[m - 1];
+            auto& cur = m_mips[m];
+            for (int y = 0; y < cur.h; ++y) {
+                const int py0 = std::min(prev.h - 1, y * 2);
+                const int py1 = std::min(prev.h - 1, y * 2 + 1);
+                for (int x = 0; x < cur.w; ++x) {
+                    const int px0 = std::min(prev.w - 1, x * 2);
+                    const int px1 = std::min(prev.w - 1, x * 2 + 1);
+                    const float d00 = prev.depth[static_cast<std::size_t>(py0) * prev.w + px0];
+                    const float d10 = prev.depth[static_cast<std::size_t>(py0) * prev.w + px1];
+                    const float d01 = prev.depth[static_cast<std::size_t>(py1) * prev.w + px0];
+                    const float d11 = prev.depth[static_cast<std::size_t>(py1) * prev.w + px1];
+                    cur.depth[static_cast<std::size_t>(y) * cur.w + x] = std::max(std::max(d00, d10), std::max(d01, d11));
+                }
+            }
+        }
+    }
+
+    bool IsOccluded(const AABB& box) const {
+        if (!box.valid) return false;
+        const Vec3 expandedMin = box.min - Vec3(0.5f);
+        const Vec3 expandedMax = box.max + Vec3(0.5f);
+        if (m_camPos.x >= expandedMin.x && m_camPos.x <= expandedMax.x &&
+            m_camPos.y >= expandedMin.y && m_camPos.y <= expandedMax.y &&
+            m_camPos.z >= expandedMin.z && m_camPos.z <= expandedMax.z) {
+            return false;
+        }
+        float minU = 1.0f, minV = 1.0f, maxU = 0.0f, maxV = 0.0f;
+        float minZ = 1.0f;
+        for (int i = 0; i < 8; ++i) {
+            const Vec3 c(
+                (i & 1) ? box.max.x : box.min.x,
+                (i & 2) ? box.max.y : box.min.y,
+                (i & 4) ? box.max.z : box.min.z
+            );
+            const Vec4 clip = m_viewProj * Vec4(c, 1.0f);
+            if (clip.w <= m_nearPlane) return false;
+            const float invW = 1.0f / clip.w;
+            const float u = (clip.x * invW) * 0.5f + 0.5f;
+            const float v = (clip.y * invW) * 0.5f + 0.5f;
+            const float z = std::clamp(clip.z * invW, 0.0f, 1.0f);
+            minU = std::min(minU, u);
+            maxU = std::max(maxU, u);
+            minV = std::min(minV, v);
+            maxV = std::max(maxV, v);
+            minZ = std::min(minZ, z);
+        }
+        minU = std::clamp(minU, 0.0f, 1.0f);
+        maxU = std::clamp(maxU, 0.0f, 1.0f);
+        minV = std::clamp(minV, 0.0f, 1.0f);
+        maxV = std::clamp(maxV, 0.0f, 1.0f);
+        const float pxSpan = std::max((maxU - minU) * kW, (maxV - minV) * kH);
+        const std::size_t mipIdx = std::min(
+            m_mips.size() - 1u,
+            static_cast<std::size_t>(std::max(0, static_cast<int>(std::ceil(std::log2(std::max(pxSpan, 1.0f))))))
+        );
+        const auto& mip = m_mips[mipIdx];
+        const int x0 = std::clamp(static_cast<int>(std::floor(minU * mip.w)), 0, mip.w - 1);
+        const int x1 = std::clamp(static_cast<int>(std::floor(maxU * mip.w)), 0, mip.w - 1);
+        const int y0 = std::clamp(static_cast<int>(std::floor(minV * mip.h)), 0, mip.h - 1);
+        const int y1 = std::clamp(static_cast<int>(std::floor(maxV * mip.h)), 0, mip.h - 1);
+        float maxOcclZ = 0.0f;
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x <= x1; ++x) {
+                maxOcclZ = std::max(maxOcclZ, mip.depth[static_cast<std::size_t>(y) * mip.w + x]);
+            }
+        }
+        return minZ > maxOcclZ + 1e-4f;
+    }
+
+private:
+    struct MipLevel {
+        int w = 1;
+        int h = 1;
+        std::vector<float> depth;
+    };
+    std::vector<MipLevel> m_mips;
+    Mat4 m_viewProj{1.0f};
+    Vec3 m_camPos{0.0f};
+    float m_nearPlane = 0.1f;
 };
 
 struct ShadowSceneUboData {
@@ -404,6 +578,8 @@ bool SceneRenderer::CreatePipelines() {
     m_depthNormalUbo = createConstBuf(sizeof(DepthNormalSceneUboData), "DepthNormalSceneUBO");
     m_terrainUbo = createConstBuf(sizeof(TerrainObjUboData), "TerrainObjUBO");
     m_sceneUbo = createConstBuf(sizeof(SceneUboData), "SceneUBO");
+    m_clusterCullUbo = createConstBuf(sizeof(ClusterCullUboData), "ClusterCullUBO");
+    m_taaUbo = createConstBuf(sizeof(TaaUboData), "TaaUBO");
     m_ssaoUbo = createConstBuf(sizeof(SsaoUboData), "SsaoUBO");
     m_blurUbo = createConstBuf(sizeof(BlurUboData), "BlurUBO");
     m_skyboxUbo = createConstBuf(sizeof(SkyboxUboData), "SkyboxUBO");
@@ -516,8 +692,40 @@ bool SceneRenderer::CreatePipelines() {
             .addItem(nvrhi::BindingLayoutItem::Sampler(9))
             .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(10))
             .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(11))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(12))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(13))
+            .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(14))
             .addItem(nvrhi::BindingLayoutItem::PushConstants(15, sizeof(DrawPushConstants)))
     );
+
+    // 预分配 Clustered Forward+ 缓冲（即使未启用也始终保持有效绑定，杜绝验证层报错）
+    {
+        nvrhi::BufferDesc lbd;
+        lbd.byteSize = kMaxClusterLights * sizeof(LightGpu);
+        lbd.structStride = sizeof(LightGpu);
+        lbd.initialState = nvrhi::ResourceStates::ShaderResource;
+        lbd.keepInitialState = true;
+        lbd.debugName = "ClusterLightData";
+        m_clusterLightBuffer = m_device->createBuffer(lbd);
+
+        nvrhi::BufferDesc gbd;
+        gbd.byteSize = kClusterCount * sizeof(std::uint32_t) * 2u;
+        gbd.structStride = sizeof(std::uint32_t) * 2u;
+        gbd.canHaveUAVs = true;
+        gbd.initialState = nvrhi::ResourceStates::ShaderResource;
+        gbd.keepInitialState = true;
+        gbd.debugName = "ClusterLightGrid";
+        m_clusterGridBuffer = m_device->createBuffer(gbd);
+
+        nvrhi::BufferDesc ibd;
+        ibd.byteSize = kClusterCount * kMaxLightsPerCluster * sizeof(std::uint32_t);
+        ibd.structStride = sizeof(std::uint32_t);
+        ibd.canHaveUAVs = true;
+        ibd.initialState = nvrhi::ResourceStates::ShaderResource;
+        ibd.keepInitialState = true;
+        ibd.debugName = "ClusterLightIndices";
+        m_clusterIndexBuffer = m_device->createBuffer(ibd);
+    }
 
     m_pbrObjectLayout = m_device->createBindingLayout(
         nvrhi::BindingLayoutDesc()
@@ -1209,6 +1417,7 @@ void SceneRenderer::InvalidateShadowCascades() {
 
 void SceneRenderer::OnWorldOriginShifted(const Vec3&, const glm::dvec3&) {
     InvalidateShadowCascades();
+    m_taaHistoryValid = false;
     ++m_resourceCacheEpoch;
 }
 
@@ -1232,8 +1441,126 @@ void SceneRenderer::InvalidatePassBindingSets() {
     m_bloomBlurHBs = nullptr;
     m_bloomBlurVBs = nullptr;
     m_tonemapBs = nullptr;
+    m_taaBs[0] = nullptr;
+    m_taaBs[1] = nullptr;
     m_blitBs = nullptr;
     m_backBufferFbs.clear();
+}
+
+bool SceneRenderer::EnsureClusterCullPipeline() {
+    if (m_clusterCullPipeline && m_clusterCullBs) return true;
+    if (!m_clusterCullLayout) {
+        m_clusterCullLayout = m_device->createBindingLayout(
+            nvrhi::BindingLayoutDesc()
+                .setVisibility(nvrhi::ShaderType::Compute)
+                .setRegisterSpaceAndDescriptorSet(0)
+                .setBindingOffsets(ZeroVulkanBindingOffsets())
+                .addItem(nvrhi::BindingLayoutItem::VolatileConstantBuffer(0))
+                .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(1))
+                .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(2))
+                .addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(3))
+        );
+    }
+    if (!m_clusterCullPipeline) {
+        auto cs = ShaderCompiler::CreateShaderFromFile(m_device, "engine://shaders/cluster_cull.comp", ShaderStage::Compute);
+        if (!cs) return false;
+        nvrhi::ComputePipelineDesc cpd;
+        cpd.CS = cs;
+        cpd.bindingLayouts = {m_clusterCullLayout};
+        m_clusterCullPipeline = m_device->createComputePipeline(cpd);
+    }
+    if (!m_clusterCullBs && m_clusterCullLayout && m_clusterCullUbo && m_clusterLightBuffer && m_clusterGridBuffer && m_clusterIndexBuffer) {
+        m_clusterCullBs = m_device->createBindingSet(
+            nvrhi::BindingSetDesc()
+                .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, m_clusterCullUbo))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, m_clusterLightBuffer))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(2, m_clusterGridBuffer))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(3, m_clusterIndexBuffer)),
+            m_clusterCullLayout
+        );
+    }
+    return m_clusterCullPipeline && m_clusterCullBs;
+}
+
+bool SceneRenderer::EnsureTaaPipeline() {
+    if (!m_taaLayout) {
+        m_taaLayout = m_device->createBindingLayout(
+            nvrhi::BindingLayoutDesc()
+                .setVisibility(nvrhi::ShaderType::Pixel)
+                .setRegisterSpaceAndDescriptorSet(0)
+                .setBindingOffsets(ZeroVulkanBindingOffsets())
+                .addItem(nvrhi::BindingLayoutItem::VolatileConstantBuffer(0))
+                .addItem(nvrhi::BindingLayoutItem::Sampler(1))
+                .addItem(nvrhi::BindingLayoutItem::Texture_SRV(2))
+                .addItem(nvrhi::BindingLayoutItem::Texture_SRV(3))
+                .addItem(nvrhi::BindingLayoutItem::Texture_SRV(4))
+        );
+    }
+    if (!m_taaPipeline) {
+        auto ps = ShaderCompiler::CreateShaderFromFile(m_device, "engine://shaders/taa_resolve.frag", ShaderStage::Fragment);
+        if (!ps || !m_fullscreenVS) return false;
+        nvrhi::FramebufferInfo fbInfo;
+        fbInfo.addColorFormat(m_hdrFormat);
+        nvrhi::GraphicsPipelineDesc pso;
+        pso.VS = m_fullscreenVS;
+        pso.PS = ps;
+        pso.bindingLayouts = {m_taaLayout};
+        pso.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
+        pso.renderState.depthStencilState.depthTestEnable = false;
+        pso.renderState.depthStencilState.depthWriteEnable = false;
+        m_taaPipeline = m_device->createGraphicsPipeline(pso, fbInfo);
+    }
+    if (!m_taaHistoryTex[0] || !m_taaHistoryTex[1]) {
+        for (int i = 0; i < 2; ++i) {
+            nvrhi::TextureDesc td;
+            td.width = m_sceneWidth;
+            td.height = m_sceneHeight;
+            td.format = m_hdrFormat;
+            td.isRenderTarget = true;
+            td.isShaderResource = true;
+            td.initialState = nvrhi::ResourceStates::ShaderResource;
+            td.keepInitialState = true;
+            td.debugName = (i == 0) ? "TAA_History0" : "TAA_History1";
+            m_taaHistoryTex[i] = m_device->createTexture(td);
+            m_taaHistoryFb[i] = m_device->createFramebuffer(
+                nvrhi::FramebufferDesc().addColorAttachment(m_taaHistoryTex[i])
+            );
+        }
+        m_taaHistoryValid = false;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (!m_taaBs[i] && m_taaHistoryTex[i] && m_hdrColorTex && m_mainDepthTex) {
+            m_taaBs[i] = m_device->createBindingSet(
+                nvrhi::BindingSetDesc()
+                    .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, m_taaUbo))
+                    .addItem(nvrhi::BindingSetItem::Sampler(1, m_linearClampSampler))
+                    .addItem(nvrhi::BindingSetItem::Texture_SRV(2, m_hdrColorTex))
+                    .addItem(nvrhi::BindingSetItem::Texture_SRV(3, m_taaHistoryTex[i]))
+                    .addItem(nvrhi::BindingSetItem::Texture_SRV(4, m_mainDepthTex)),
+                m_taaLayout
+            );
+        }
+    }
+    return m_taaPipeline && m_taaBs[0] && m_taaBs[1];
+}
+
+bool SceneRenderer::EnsureIndirectArgsBuffer(std::size_t requiredDraws) {
+    if (requiredDraws <= m_indirectArgsCapacity && m_indirectArgsBuffer) return true;
+    std::size_t newCap = std::max<std::size_t>(256u, m_indirectArgsCapacity);
+    while (newCap < requiredDraws) newCap *= 2u;
+    if (m_indirectArgsBuffer) {
+        const std::uint64_t retireAt = m_renderFrameIndex + VulkanContext::kMaxFramesInFlight + 1u;
+        m_retiredBuffers.push_back({retireAt, std::move(m_indirectArgsBuffer)});
+    }
+    nvrhi::BufferDesc bd;
+    bd.byteSize = newCap * sizeof(nvrhi::DrawIndexedIndirectArguments);
+    bd.isDrawIndirectArgs = true;
+    bd.initialState = nvrhi::ResourceStates::IndirectArgument;
+    bd.keepInitialState = true;
+    bd.debugName = "SceneRenderer_IndirectArgs";
+    m_indirectArgsBuffer = m_device->createBuffer(bd);
+    m_indirectArgsCapacity = m_indirectArgsBuffer ? newCap : 0;
+    return m_indirectArgsBuffer != nullptr;
 }
 
 bool SceneRenderer::EnsureObjectSsboCapacity(std::size_t requiredCount) {
@@ -1381,12 +1708,17 @@ bool SceneRenderer::CreateSceneTargets(std::uint32_t width, std::uint32_t height
         retireTex(m_ssaoBlurTex);
         retireTex(m_bloomTexA);
         retireTex(m_bloomTexB);
+        retireTex(m_taaHistoryTex[0]);
+        retireTex(m_taaHistoryTex[1]);
         m_depthNormalFb = nullptr;
         m_hdrFb = nullptr;
         m_ssaoRawFb = nullptr;
         m_ssaoBlurFb = nullptr;
         m_bloomFbA = nullptr;
         m_bloomFbB = nullptr;
+        m_taaHistoryFb[0] = nullptr;
+        m_taaHistoryFb[1] = nullptr;
+        m_taaHistoryValid = false;
     }
 
     m_sceneWidth = std::max(2u, width);
@@ -2031,7 +2363,9 @@ void SceneRenderer::RenderScene(
     const float aspect = static_cast<float>(m_outputWidth) / static_cast<float>(std::max(1u, m_outputHeight));
     Vec3 camPos(0.0f, 3.0f, 8.0f);
     Mat4 view = glm::lookAtRH(camPos, Vec3(0.0f, 0.5f, 0.0f), Vec3(0.0f, 1.0f, 0.0f));
-    Mat4 proj = BuildVulkanPerspective(60.0f, aspect, 0.1f, 500.0f);
+    float camNearPlane = 0.1f;
+    float camFarPlane = 500.0f;
+    Mat4 proj = BuildVulkanPerspective(60.0f, aspect, camNearPlane, camFarPlane);
 
     if (cameraOverride && cameraOverride->enabled) {
         camPos = cameraOverride->position;
@@ -2053,20 +2387,38 @@ void SceneRenderer::RenderScene(
             const auto* cam = world.GetComponent<CameraComponent>(primaryCam);
             camPos = tf->GetWorldPosition();
             view = glm::inverse(tf->worldMatrix);
+            camNearPlane = std::max(0.01f, cam->nearPlane);
+            camFarPlane = std::max(camNearPlane + 1.0f, cam->farPlane);
             if (cam->projectionType == ProjectionType::Perspective) {
-                proj = BuildVulkanPerspective(cam->fovDegrees, aspect, cam->nearPlane, cam->farPlane);
+                proj = BuildVulkanPerspective(cam->fovDegrees, aspect, camNearPlane, camFarPlane);
             } else {
                 const float h = cam->orthoSize;
                 const float w = h * aspect;
-                proj = BuildVulkanOrtho(-w, w, -h, h, cam->nearPlane, cam->farPlane);
+                proj = BuildVulkanOrtho(-w, w, -h, h, camNearPlane, camFarPlane);
             }
         }
+    }
+    const Mat4 unjitteredProj = proj;
+    const Mat4 unjitteredViewProj = unjitteredProj * view;
+    if (m_settings.enableTAA) {
+        static constexpr float kHalton2[8] = {0.5f, 0.25f, 0.75f, 0.125f, 0.625f, 0.375f, 0.875f, 0.0625f};
+        static constexpr float kHalton3[8] = {1.0f / 3.0f, 2.0f / 3.0f, 1.0f / 9.0f, 4.0f / 9.0f, 7.0f / 9.0f, 2.0f / 9.0f, 5.0f / 9.0f, 8.0f / 9.0f};
+        const std::size_t jIdx = static_cast<std::size_t>(m_renderFrameIndex % 8u);
+        const float jx = (kHalton2[jIdx] - 0.5f) * 2.0f / static_cast<float>(m_sceneWidth);
+        const float jy = (kHalton3[jIdx] - 0.5f) * 2.0f / static_cast<float>(m_sceneHeight);
+        proj[2][0] += jx;
+        proj[2][1] += jy;
     }
     const Mat4 viewProj = proj * view;
     const Mat4 invView = glm::inverse(view);
     const Vec3 camRight = glm::normalize(Vec3(invView[0]));
     const Vec3 camUp = glm::normalize(Vec3(invView[1]));
     const Vec3 camForward = glm::normalize(-Vec3(invView[2]));
+
+    if (m_taaHistoryValid &&
+        (glm::distance(camPos, m_taaPrevCamPos) > 5.0f || glm::dot(camForward, m_taaPrevCamFwd) < 0.8f)) {
+        m_taaHistoryValid = false;
+    }
 
     // 4. 环境与 IBL 延迟初始化（先查 EnvironmentComponent，无有效贴图时才生成 Fallback）
     float iblIntensity = m_settings.enableIBL ? m_settings.iblIntensity : 0.0f;
@@ -2107,6 +2459,10 @@ void SceneRenderer::RenderScene(
     };
     std::vector<CollectedLight> candidateLights;
     candidateLights.reserve(24);
+    std::vector<LightGpu> clusterLights;
+    if (m_settings.enableClusteredLighting) {
+        clusterLights.reserve(kMaxClusterLights);
+    }
     Vec3 shadowLightDir(0.35f, -0.85f, 0.25f);
     bool hasShadowLight = false;
     float shadowBias = m_settings.shadowBias;
@@ -2148,11 +2504,18 @@ void SceneRenderer::RenderScene(
                 cl.castShadow = true;
             }
             cl.score = 1e6f + lc->intensity + (cl.castShadow ? 1e6f : 0.0f);
+            candidateLights.push_back(cl);
         } else {
             const float d2 = glm::length2(worldPos - camPos);
             cl.score = lc->intensity / (1.0f + d2 * 0.01f);
+            if (m_settings.enableClusteredLighting) {
+                if (clusterLights.size() < kMaxClusterLights) {
+                    clusterLights.push_back(cl.gpu);
+                }
+            } else {
+                candidateLights.push_back(cl);
+            }
         }
-        candidateLights.push_back(cl);
     });
 
     if (candidateLights.size() > 16u) {
@@ -2856,6 +3219,45 @@ void SceneRenderer::RenderScene(
         m_terrainDraws.push_back(std::move(tdi));
     });
 
+    // 7b. CPU 256x144 Hi-Z 保守遮挡剔除（选取最大/最近不透明静态遮挡体光栅化）
+    if (m_settings.enableOcclusionCulling && m_opaqueDraws.size() > 2u) {
+        CpuHiZCuller culler;
+        culler.BeginFrame(viewProj, camPos, camNearPlane);
+        struct OccluderCand {
+            std::size_t idx = 0;
+            float score = 0.0f;
+        };
+        std::vector<OccluderCand> occluders;
+        occluders.reserve(m_opaqueDraws.size());
+        for (std::size_t i = 0; i < m_opaqueDraws.size(); ++i) {
+            const auto& item = m_opaqueDraws[i];
+            if (!item.inMainView || item.isAlphaMask || item.boneBase != kNoSkinBoneBase) continue;
+            const Vec3 ext = item.worldBounds.max - item.worldBounds.min;
+            const float area = ext.x * ext.y + ext.y * ext.z + ext.x * ext.z;
+            const float score = area / std::max(1.0f, item.camDistSq);
+            occluders.push_back({i, score});
+        }
+        const std::size_t occluderCount = std::min<std::size_t>(4u, occluders.size());
+        if (occluderCount > 0u) {
+            std::partial_sort(occluders.begin(), occluders.begin() + occluderCount, occluders.end(),
+                              [](const OccluderCand& a, const OccluderCand& b) { return a.score > b.score; });
+            std::vector<std::uint8_t> isOccluder(m_opaqueDraws.size(), 0u);
+            for (std::size_t i = 0; i < occluderCount; ++i) {
+                isOccluder[occluders[i].idx] = 1u;
+                culler.RasterizeOccluderAabb(m_opaqueDraws[occluders[i].idx].worldBounds);
+            }
+            culler.BuildPyramid();
+            for (std::size_t i = 0; i < m_opaqueDraws.size(); ++i) {
+                if (isOccluder[i] || !m_opaqueDraws[i].inMainView) continue;
+                if (culler.IsOccluded(m_opaqueDraws[i].worldBounds)) {
+                    m_opaqueDraws[i].inMainView = false;
+                    ++m_stats.occludedMeshCount;
+                    if (m_stats.visibleMeshCount > 0u) --m_stats.visibleMeshCount;
+                }
+            }
+        }
+    }
+
     // 排序不透明绘制（减少着色器变体/网格/材质绑定切换），透明按距相机由远到近排序
     std::sort(m_opaqueDraws.begin(), m_opaqueDraws.end(), [](const DrawItem& a, const DrawItem& b) {
         if (a.shadingModel != b.shadingModel) return a.shadingModel < b.shadingModel;
@@ -2901,6 +3303,15 @@ void SceneRenderer::RenderScene(
         for (auto& idi : m_instancedDraws) {
             if (!idi.instanceBuffer) idi.instanceBuffer = m_autoInstanceBuffer.Get();
         }
+    }
+    if (m_settings.enableIndirectDraw && !m_instancedDraws.empty()) {
+        if (!EnsureIndirectArgsBuffer(m_instancedDraws.size())) return;
+    }
+    if (m_settings.enableClusteredLighting) {
+        EnsureClusterCullPipeline();
+    }
+    if (m_settings.enableTAA) {
+        EnsureTaaPipeline();
     }
 
     auto ensureTransientVb = [&](nvrhi::BufferHandle& buf, std::size_t& cap, std::size_t needBytes, const char* name) {
@@ -2986,6 +3397,9 @@ void SceneRenderer::RenderScene(
                 .addItem(nvrhi::BindingSetItem::Sampler(9, m_nearestRepeatSampler))
                 .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(10, m_objectSsbo))
                 .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(11, m_boneSsbo))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(12, m_clusterGridBuffer))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(13, m_clusterIndexBuffer))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(14, m_clusterLightBuffer))
                 .addItem(nvrhi::BindingSetItem::PushConstants(15, sizeof(DrawPushConstants))),
             m_pbrSceneLayout
         );
@@ -3465,6 +3879,32 @@ void SceneRenderer::RenderScene(
     m_renderCmd->endTimerQuery(tfSlot.ssao);
 
     // ==================== Pass 4: HDR 前向 PBR / 地形 / 天空 / 透明 / 粒子 / Debug ====================
+    if (m_settings.enableClusteredLighting && m_clusterCullPipeline && m_clusterCullBs) {
+        if (!clusterLights.empty()) {
+            const std::size_t lBytes = clusterLights.size() * sizeof(LightGpu);
+            m_renderCmd->writeBuffer(m_clusterLightBuffer, clusterLights.data(), lBytes);
+            ++m_stats.gpuUploadsThisFrame;
+            m_stats.ssboUploadBytesThisFrame += lBytes;
+        }
+        ClusterCullUboData cUbo;
+        cUbo.invProj = glm::inverse(proj);
+        cUbo.view = view;
+        cUbo.screenParams = Vec4(
+            1.0f / static_cast<float>(m_sceneWidth),
+            1.0f / static_cast<float>(m_sceneHeight),
+            static_cast<float>(m_sceneWidth),
+            static_cast<float>(m_sceneHeight)
+        );
+        cUbo.zParams = Vec4(camNearPlane, camFarPlane, static_cast<float>(clusterLights.size()), static_cast<float>(kMaxLightsPerCluster));
+        m_renderCmd->writeBuffer(m_clusterCullUbo, &cUbo, sizeof(cUbo));
+
+        nvrhi::ComputeState cs;
+        cs.pipeline = m_clusterCullPipeline;
+        cs.bindings = {m_clusterCullBs};
+        m_renderCmd->setComputeState(cs);
+        m_renderCmd->dispatch(1u, 1u, kClusterGridZ);
+    }
+
     m_renderCmd->beginTimerQuery(tfSlot.mainPbr);
     m_renderCmd->clearTextureFloat(m_hdrColorTex, nvrhi::AllSubresources, nvrhi::Color(0.04f, 0.05f, 0.08f, 1.0f));
     {
@@ -3494,7 +3934,15 @@ void SceneRenderer::RenderScene(
         sceneUbo.timeParams = Vec4(m_elapsedTime, m_settings.skyLightMultiplier, m_settings.windDirection.x, m_settings.windDirection.y);
         sceneUbo.voxelGrassTint = Vec4(m_settings.voxelGrassTint, static_cast<float>(std::max(1, activeCascadeCount)));
         sceneUbo.voxelLeavesTint = Vec4(m_settings.voxelLeavesTint, 1.0f);
-        m_stats.lightCount = static_cast<std::uint32_t>(candidateLights.size());
+        sceneUbo.clusterParams = Vec4(
+            (m_settings.enableClusteredLighting && m_clusterCullPipeline) ? 1.0f : 0.0f,
+            camNearPlane,
+            camFarPlane,
+            static_cast<float>(clusterLights.size())
+        );
+        m_stats.lightCount = static_cast<std::uint32_t>(
+            candidateLights.size() + (m_settings.enableClusteredLighting ? clusterLights.size() : 0u)
+        );
         for (std::size_t i = 0; i < candidateLights.size(); ++i) {
             sceneUbo.lights[i] = candidateLights[i].gpu;
         }
@@ -3584,8 +4032,28 @@ void SceneRenderer::RenderScene(
             recordDraw(args, false, false, item.boneBase != kNoSkinBoneBase, false);
         }
 
-        // 4C. 硬件实例化网格（自动静态合批 + 显式 InstancedMeshComponent）
+        // 4C. 硬件实例化网格（自动静态合批 + 显式 InstancedMeshComponent + 可选 Indirect Draw）
+        if (m_settings.enableIndirectDraw && !m_instancedDraws.empty() && m_indirectArgsBuffer) {
+            std::vector<nvrhi::DrawIndexedIndirectArguments> indirectArgs;
+            indirectArgs.reserve(m_instancedDraws.size());
+            for (const auto& idi : m_instancedDraws) {
+                nvrhi::DrawIndexedIndirectArguments a{};
+                a.indexCount = idi.mesh->indexCount;
+                a.instanceCount = idi.instanceCount;
+                a.startIndexLocation = 0u;
+                a.baseVertexLocation = 0;
+                a.startInstanceLocation = idi.firstInstance;
+                indirectArgs.push_back(a);
+            }
+            const std::size_t argBytes = indirectArgs.size() * sizeof(nvrhi::DrawIndexedIndirectArguments);
+            m_renderCmd->writeBuffer(m_indirectArgsBuffer, indirectArgs.data(), argBytes);
+            ++m_stats.gpuUploadsThisFrame;
+            m_stats.ssboUploadBytesThisFrame += argBytes;
+        }
+
+        std::uint32_t indirectDrawCursor = 0u;
         for (const auto& idi : m_instancedDraws) {
+            const std::uint32_t curIndirectIdx = indirectDrawCursor++;
             if (idi.instanceCount == 0 || !idi.instanceBuffer) continue;
             if (!AabbInFrustum(viewFrustum, idi.worldBounds)) continue;
             auto pso = GetOrCreatePbrPipeline(idi.shadingModel, idi.bucket, true);
@@ -3599,17 +4067,30 @@ void SceneRenderer::RenderScene(
             state.vertexBuffers = {{idi.mesh->vertexBuffer, 0, 0}, {idi.instanceBuffer, 1, 0}};
             state.indexBuffer = {idi.mesh->indexBuffer, nvrhi::Format::R32_UINT, 0};
             state.viewport.addViewportAndScissorRect(nvrhi::Viewport(sw, sh));
-            m_renderCmd->setGraphicsState(state);
 
             const DrawPushConstants pc{idi.objectIdx, kNoSkinBoneBase, 0u, 0u};
-            m_renderCmd->setPushConstants(&pc, sizeof(pc));
+            if (m_settings.enableIndirectDraw && m_indirectArgsBuffer) {
+                state.indirectParams = m_indirectArgsBuffer;
+                m_renderCmd->setGraphicsState(state);
+                m_renderCmd->setPushConstants(&pc, sizeof(pc));
+                m_renderCmd->drawIndexedIndirect(
+                    static_cast<std::uint64_t>(curIndirectIdx) * sizeof(nvrhi::DrawIndexedIndirectArguments), 1u
+                );
+                nvrhi::DrawArguments args;
+                args.vertexCount = idi.mesh->indexCount;
+                args.instanceCount = idi.instanceCount;
+                recordDraw(args, false, false, false, idi.isAutoInstanced);
+            } else {
+                m_renderCmd->setGraphicsState(state);
+                m_renderCmd->setPushConstants(&pc, sizeof(pc));
 
-            nvrhi::DrawArguments args;
-            args.vertexCount = idi.mesh->indexCount;
-            args.instanceCount = idi.instanceCount;
-            args.startInstanceLocation = idi.firstInstance;
-            m_renderCmd->drawIndexed(args);
-            recordDraw(args, false, false, false, idi.isAutoInstanced);
+                nvrhi::DrawArguments args;
+                args.vertexCount = idi.mesh->indexCount;
+                args.instanceCount = idi.instanceCount;
+                args.startInstanceLocation = idi.firstInstance;
+                m_renderCmd->drawIndexed(args);
+                recordDraw(args, false, false, false, idi.isAutoInstanced);
+            }
         }
 
         // 4D. 天空盒
@@ -3746,6 +4227,45 @@ void SceneRenderer::RenderScene(
         }
     }
     m_renderCmd->endTimerQuery(tfSlot.mainPbr);
+
+    // ==================== Pass 4.5: TAA 时域抗锯齿解析与历史更新 ====================
+    if (m_settings.enableTAA && m_taaPipeline && m_taaBs[m_taaReadIdx]) {
+        const int writeIdx = 1 - m_taaReadIdx;
+        TaaUboData taaUbo;
+        taaUbo.invViewProj = glm::inverse(unjitteredViewProj);
+        taaUbo.prevViewProj = m_taaHistoryValid ? m_taaPrevViewProj : unjitteredViewProj;
+        taaUbo.params = Vec4(
+            m_settings.taaBlendFactor,
+            m_taaHistoryValid ? 1.0f : 0.0f,
+            1.0f / static_cast<float>(m_sceneWidth),
+            1.0f / static_cast<float>(m_sceneHeight)
+        );
+        m_renderCmd->writeBuffer(m_taaUbo, &taaUbo, sizeof(taaUbo));
+
+        nvrhi::GraphicsState tState;
+        tState.pipeline = m_taaPipeline;
+        tState.framebuffer = m_taaHistoryFb[writeIdx];
+        tState.bindings = {m_taaBs[m_taaReadIdx]};
+        tState.viewport.addViewportAndScissorRect(
+            nvrhi::Viewport(static_cast<float>(m_sceneWidth), static_cast<float>(m_sceneHeight))
+        );
+        m_renderCmd->setGraphicsState(tState);
+        m_renderCmd->draw(nvrhi::DrawArguments().setVertexCount(3));
+        ++m_stats.drawCalls;
+        ++m_stats.postUiDrawCalls;
+
+        m_renderCmd->copyTexture(
+            m_hdrColorTex, nvrhi::TextureSlice{},
+            m_taaHistoryTex[writeIdx], nvrhi::TextureSlice{}
+        );
+        m_taaReadIdx = writeIdx;
+        m_taaHistoryValid = true;
+    } else {
+        m_taaHistoryValid = false;
+    }
+    m_taaPrevViewProj = unjitteredViewProj;
+    m_taaPrevCamPos = camPos;
+    m_taaPrevCamFwd = camForward;
 
     // ==================== Pass 5: Bloom + Tonemap (HDR scene -> LDR output) ====================
     m_renderCmd->beginTimerQuery(tfSlot.post);
@@ -3998,6 +4518,25 @@ void SceneRenderer::Shutdown() {
     for (auto& tf : m_gpuTimerRing) tf = {};
 
     m_uiVertexBuffer = nullptr;
+    m_indirectArgsBuffer = nullptr;
+    m_indirectArgsCapacity = 0;
+    m_clusterCullBs = nullptr;
+    m_clusterCullPipeline = nullptr;
+    m_clusterCullLayout = nullptr;
+    m_clusterIndexBuffer = nullptr;
+    m_clusterGridBuffer = nullptr;
+    m_clusterLightBuffer = nullptr;
+    m_clusterCullUbo = nullptr;
+    m_taaBs[0] = nullptr;
+    m_taaBs[1] = nullptr;
+    m_taaHistoryFb[0] = nullptr;
+    m_taaHistoryFb[1] = nullptr;
+    m_taaHistoryTex[0] = nullptr;
+    m_taaHistoryTex[1] = nullptr;
+    m_taaPipeline = nullptr;
+    m_taaLayout = nullptr;
+    m_taaUbo = nullptr;
+    m_taaHistoryValid = false;
     m_particleVertexBuffer = nullptr;
     m_debugVertexBuffer = nullptr;
     m_autoInstanceBuffer = nullptr;

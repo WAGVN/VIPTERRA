@@ -1,0 +1,101 @@
+#version 450
+// =============================================================================
+// cluster_cull.comp
+// 用途：Clustered Forward+ 16x9x24 视锥体分簇光源剔除计算着色器（支持 256 盏动态点光/聚光）
+// =============================================================================
+
+layout(local_size_x = 16, local_size_y = 9, local_size_z = 1) in;
+
+struct LightGpu {
+    vec4 positionType;
+    vec4 directionRange;
+    vec4 colorIntensity;
+    vec4 spotParams;
+};
+
+layout(set = 0, binding = 0) uniform ClusterCullUBO {
+    mat4 invProj;
+    mat4 view;
+    vec4 screenParams; // xy = invScreenSize, zw = screenSize
+    vec4 zParams;      // x = nearPlane, y = farPlane, z = lightCount, w = maxLightsPerCluster (64)
+} ubo;
+
+layout(std430, set = 0, binding = 1) readonly buffer ClusterLightData {
+    LightGpu clusterLights[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer ClusterLightGrid {
+    uvec2 clusterGrid[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer ClusterLightIndices {
+    uint clusterIndices[];
+};
+
+vec3 ScreenToViewRay(vec2 uv) {
+    vec4 clip = vec4(uv * 2.0 - 1.0, 1.0, 1.0);
+    vec4 view = ubo.invProj * clip;
+    return view.xyz / max(abs(view.w), 1e-5);
+}
+
+vec3 IntersectZPlane(vec3 ray, float negViewZ) {
+    float t = negViewZ / max(-ray.z, 1e-4);
+    return ray * t;
+}
+
+void main() {
+    uint cx = gl_GlobalInvocationID.x;
+    uint cy = gl_GlobalInvocationID.y;
+    uint cz = gl_GlobalInvocationID.z;
+    if (cx >= 16u || cy >= 9u || cz >= 24u) return;
+
+    uint clusterIdx = cz * (16u * 9u) + cy * 16u + cx;
+    uint maxPerCluster = uint(ubo.zParams.w);
+    uint baseOffset = clusterIdx * maxPerCluster;
+
+    float nearP = max(ubo.zParams.x, 0.01);
+    float farP = max(ubo.zParams.y, nearP + 1.0);
+    float zNear = nearP * pow(farP / nearP, float(cz) / 24.0);
+    float zFar  = nearP * pow(farP / nearP, float(cz + 1u) / 24.0);
+
+    vec2 uvMin = vec2(float(cx) / 16.0, float(cy) / 9.0);
+    vec2 uvMax = vec2(float(cx + 1u) / 16.0, float(cy + 1u) / 9.0);
+
+    vec3 r00 = ScreenToViewRay(vec2(uvMin.x, uvMin.y));
+    vec3 r10 = ScreenToViewRay(vec2(uvMax.x, uvMin.y));
+    vec3 r01 = ScreenToViewRay(vec2(uvMin.x, uvMax.y));
+    vec3 r11 = ScreenToViewRay(vec2(uvMax.x, uvMax.y));
+
+    vec3 p0 = IntersectZPlane(r00, zNear);
+    vec3 p1 = IntersectZPlane(r10, zNear);
+    vec3 p2 = IntersectZPlane(r01, zNear);
+    vec3 p3 = IntersectZPlane(r11, zNear);
+    vec3 p4 = IntersectZPlane(r00, zFar);
+    vec3 p5 = IntersectZPlane(r10, zFar);
+    vec3 p6 = IntersectZPlane(r01, zFar);
+    vec3 p7 = IntersectZPlane(r11, zFar);
+
+    vec3 aabbMin = min(min(min(p0, p1), min(p2, p3)), min(min(p4, p5), min(p6, p7)));
+    vec3 aabbMax = max(max(max(p0, p1), max(p2, p3)), max(max(p4, p5), max(p6, p7)));
+
+    uint lightCount = uint(ubo.zParams.z);
+    uint visibleCount = 0u;
+    for (uint i = 0u; i < lightCount; ++i) {
+        LightGpu light = clusterLights[i];
+        int type = int(light.positionType.w);
+        if (type == 0) continue; // 方向光由 scene.lights 统一处理
+
+        float range = max(light.directionRange.w, 0.1);
+        vec3 lightView = (ubo.view * vec4(light.positionType.xyz, 1.0)).xyz;
+        vec3 closest = clamp(lightView, aabbMin, aabbMax);
+        vec3 d = lightView - closest;
+        if (dot(d, d) <= range * range) {
+            if (visibleCount < maxPerCluster) {
+                clusterIndices[baseOffset + visibleCount] = i;
+                ++visibleCount;
+            }
+        }
+    }
+
+    clusterGrid[clusterIdx] = uvec2(baseOffset, visibleCount);
+}

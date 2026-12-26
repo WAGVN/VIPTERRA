@@ -564,7 +564,7 @@ int main(int argc, char** argv) {
     }
 
     // 7. 无头渲染压力基准（500 静态网格 + 60 真实骨骼蒙皮 + 16 光源 + 10k 静态收集）
-    if (!cpuOnly && wantsBench("Render")) {
+    if (!cpuOnly && (wantsBench("Render") || wantsBench("Scale5k"))) {
         VulkanContext vk;
         VulkanContextConfig vcfg;
         vcfg.headless = true;
@@ -794,6 +794,114 @@ int main(int argc, char** argv) {
                         FrameProfiler::GetProcessRssBytes(),
                         "CPU mip LUT + GPU upload, zero Mip0 copy"
                     ));
+                }
+
+                // T3-03 规模验收场景：5k 混合网格 + 1k 蒙皮 + 100k 实例 + 64 灯 @ 1080p
+                if (filterSubstr.empty() || filterSubstr.find("Scale5k") != std::string::npos || filterSubstr.find("Render") != std::string::npos) {
+                    renderer.Resize(1920, 1080);
+                    renderer.GetSettings().enableClusteredLighting = true;
+                    renderer.GetSettings().enableIndirectDraw = true;
+                    renderer.GetSettings().enableOcclusionCulling = true;
+                    renderer.GetSettings().enableTAA = true;
+
+                    World scaleW;
+                    Entity scam = scaleW.CreateEntity("ScaleCam");
+                    scaleW.GetComponent<TransformComponent>(scam)->position = Vec3(0.0f, 22.0f, 120.0f);
+                    scaleW.GetComponent<TransformComponent>(scam)->SetEulerDegrees(Vec3(-12.0f, 0.0f, 0.0f));
+                    scaleW.AddComponent<CameraComponent>(scam).isPrimary = true;
+
+                    Entity sdir = scaleW.CreateEntity("ScaleSun");
+                    scaleW.GetComponent<TransformComponent>(sdir)->SetEulerDegrees(Vec3(-50.0f, 30.0f, 0.0f));
+                    auto& sdirL = scaleW.AddComponent<LightComponent>(sdir);
+                    sdirL.type = LightType::Directional;
+                    sdirL.castShadows = true;
+
+                    for (int i = 0; i < 63; ++i) {
+                        Entity l = scaleW.CreateEntity("ClusterL_" + std::to_string(i));
+                        scaleW.GetComponent<TransformComponent>(l)->position = Vec3(
+                            static_cast<float>((i % 9) - 4) * 14.0f,
+                            4.0f,
+                            static_cast<float>((i / 9) - 3) * 14.0f
+                        );
+                        auto& lc = scaleW.AddComponent<LightComponent>(l);
+                        lc.type = LightType::Point;
+                        lc.range = 24.0f;
+                        lc.intensity = 6.0f;
+                    }
+
+                    // 5k 混合静态网格
+                    for (int i = 0; i < 5000; ++i) {
+                        Entity e = scaleW.CreateEntity("Mix_" + std::to_string(i));
+                        scaleW.GetComponent<TransformComponent>(e)->position = Vec3(
+                            static_cast<float>((i % 100) - 50) * 2.5f,
+                            static_cast<float>((i / 2500)) * 3.0f,
+                            static_cast<float>(((i / 100) % 25) - 12) * 3.0f
+                        );
+                        auto& mr = scaleW.AddComponent<MeshRendererComponent>(e);
+                        mr.primitive = (i % 2 == 0) ? PrimitiveMeshType::Cube : PrimitiveMeshType::Sphere;
+                        mr.material.baseColorFactor = Vec4(0.6f, 0.7f, 0.8f, 1.0f);
+                    }
+
+                    // 1k 骨骼蒙皮实体
+                    for (int i = 0; i < 1000; ++i) {
+                        Entity se = scaleW.CreateEntity("Skin1k_" + std::to_string(i));
+                        scaleW.GetComponent<TransformComponent>(se)->position = Vec3(
+                            static_cast<float>((i % 50) - 25) * 3.0f,
+                            0.0f,
+                            static_cast<float>((i / 50) - 10) * 4.0f
+                        );
+                        auto& mr = scaleW.AddComponent<MeshRendererComponent>(se);
+                        mr.meshPath = skinnedGlb + "#0";
+                        auto& anim = scaleW.AddComponent<AnimatorComponent>(se);
+                        anim.assetPath = skinnedGlb;
+                        anim.boneMatrices.assign(2u, Mat4(1.0f));
+                    }
+
+                    // 100k 显式硬件实例化（4 组 x 25k 实例）
+                    for (int g = 0; g < 4; ++g) {
+                        Entity ie = scaleW.CreateEntity("InstGroup_" + std::to_string(g));
+                        auto& ic = scaleW.AddComponent<InstancedMeshComponent>(ie);
+                        ic.primitive = PrimitiveMeshType::Cube;
+                        ic.castShadows = false;
+                        ic.transforms.resize(25000u);
+                        ic.colors.resize(25000u, Vec4(0.5f, 0.8f, 0.5f, 1.0f));
+                        for (std::size_t k = 0; k < 25000u; ++k) {
+                            const float x = static_cast<float>(k % 250) * 1.4f - 175.0f;
+                            const float z = static_cast<float>(k / 250) * 1.4f - 70.0f + static_cast<float>(g) * 0.5f;
+                            ic.transforms[k] = glm::translate(Mat4(1.0f), Vec3(x, -1.5f, z));
+                        }
+                    }
+
+                    TransformSystem::UpdateAll(scaleW);
+                    for (int w = 0; w < 2; ++w) {
+                        renderer.RenderScene(scaleW);
+                        vk.EndFrame();
+                    }
+
+                    std::vector<double> scaleSamples;
+                    RenderStats scaleStats{};
+                    for (int f = 0; f < repeats; ++f) {
+                        scaleSamples.push_back(MeasureMs([&]() {
+                            renderer.RenderScene(scaleW);
+                            vk.EndFrame();
+                        }));
+                        scaleStats = renderer.GetStats();
+                    }
+                    BenchMetric sm = MakeMetricFromSamples(
+                        "Render.Scale5kM1kSkin100kInst64L_1080p",
+                        scaleSamples,
+                        FrameProfiler::GetProcessRssBytes(),
+                        "1920x1080, 5k mixed + 1k skinned + 100k inst + 64 lights, clustered+indirect+HiZ+TAA, cpuMs=" +
+                        std::to_string(scaleStats.cpuRenderMs) + " gpuMs=" + std::to_string(scaleStats.gpuTotalMs) +
+                        " occluded=" + std::to_string(scaleStats.occludedMeshCount) +
+                        " draws=" + std::to_string(scaleStats.drawCalls)
+                    );
+                    sm.draws = scaleStats.drawCalls;
+                    sm.skinnedDraws = scaleStats.skinnedDrawCalls;
+                    sm.skinnedMeshes = scaleStats.skinnedMeshCount;
+                    sm.uploadBytes = scaleStats.ssboUploadBytesThisFrame;
+                    sm.gpuMs = scaleStats.gpuTotalMs;
+                    metrics.push_back(sm);
                 }
 
                 renderer.Shutdown();

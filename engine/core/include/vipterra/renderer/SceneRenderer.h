@@ -284,6 +284,9 @@ private:
     bool EnsureTerrainPipeline();
     bool EnsureSsaoPipelines();
     bool EnsureBloomPipeline();
+    bool EnsureClusterCullPipeline();
+    bool EnsureTaaPipeline();
+    bool EnsureIndirectArgsBuffer(std::size_t requiredDraws);
 
     void InvalidatePassBindingSets();
     void EnsureUploadCmdOpen();
@@ -671,6 +674,30 @@ private:
     std::size_t m_particleVertexCapacity = 0;
     nvrhi::BufferHandle m_uiVertexBuffer;
     std::size_t m_uiVertexCapacity = 0;
+
+    // Clustered Forward+ (16x9x24 分簇光照)、Indirect Draw 与 TAA 时域抗锯齿资源
+    nvrhi::BufferHandle m_clusterCullUbo;
+    nvrhi::BufferHandle m_clusterLightBuffer;
+    nvrhi::BufferHandle m_clusterGridBuffer;
+    nvrhi::BufferHandle m_clusterIndexBuffer;
+    nvrhi::BindingLayoutHandle m_clusterCullLayout;
+    nvrhi::ComputePipelineHandle m_clusterCullPipeline;
+    nvrhi::BindingSetHandle m_clusterCullBs;
+
+    nvrhi::BufferHandle m_indirectArgsBuffer;
+    std::size_t m_indirectArgsCapacity = 0;
+
+    nvrhi::BufferHandle m_taaUbo;
+    nvrhi::BindingLayoutHandle m_taaLayout;
+    nvrhi::GraphicsPipelineHandle m_taaPipeline;
+    std::array<nvrhi::TextureHandle, 2> m_taaHistoryTex;
+    std::array<nvrhi::FramebufferHandle, 2> m_taaHistoryFb;
+    std::array<nvrhi::BindingSetHandle, 2> m_taaBs;
+    int m_taaReadIdx = 0;
+    bool m_taaHistoryValid = false;
+    Mat4 m_taaPrevViewProj{1.0f};
+    Vec3 m_taaPrevCamPos{0.0f};
+    Vec3 m_taaPrevCamFwd{0.0f, 0.0f, -1.0f};
 
     float m_elapsedTime = 0.0f;
     bool m_initialized = false;

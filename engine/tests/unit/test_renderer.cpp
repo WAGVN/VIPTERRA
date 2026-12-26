@@ -910,3 +910,185 @@ TEST_CASE("REN-05: 完整帧耗时驱动动态分辨率滞回与最小驻留帧�
     renderer.Shutdown();
     ctx.Shutdown();
 }
+
+TEST_CASE("T3-03: Clustered Forward+ 64 光源、CPU Hi-Z 遮挡剔除、Indirect Draw 与 TAA 验证") {
+    VulkanContext ctx;
+    VulkanContextConfig cfg;
+    cfg.headless = true;
+    cfg.enableValidation = true;
+    if (!ctx.Initialize(nullptr, cfg)) return;
+
+    AssetManager assets;
+    SceneRenderer renderer;
+    REQUIRE(renderer.Initialize(&ctx, &assets, 256, 144));
+    renderer.GetSettings().enableIBL = false;
+    renderer.GetSettings().drawSkybox = false;
+    renderer.GetSettings().enableSSAO = false;
+    renderer.GetSettings().enableShadows = false;
+
+    auto meanLuma = [](const ImageDataRGBA8& img) {
+        double sum = 0.0;
+        const std::size_t n = img.pixels.size() / 4u;
+        for (std::size_t i = 0; i < n; ++i) {
+            sum += 0.2126 * img.pixels[i * 4u + 0] + 0.7152 * img.pixels[i * 4u + 1] + 0.0722 * img.pixels[i * 4u + 2];
+        }
+        return n > 0 ? (sum / static_cast<double>(n)) : 0.0;
+    };
+
+    // 1. Clustered Forward+：创建 64 盏点光源（前 20 盏放在远处低强度，后 44 盏放在物体正前方高强度），
+    //    关闭分簇时 16 灯上限只会选中高分的前 16 盏，若故意把 20 盏低范围灯放到靠近相机、或全部 64 盏点亮视野内物体，
+    //    分簇光照应能点亮全部 64 盏并显著高于 16 灯上限下的亮度
+    {
+        World w;
+        Entity cam = w.CreateEntity("Cam");
+        w.GetComponent<TransformComponent>(cam)->position = Vec3(0.0f, 0.0f, 18.0f);
+        w.AddComponent<CameraComponent>(cam).isPrimary = true;
+
+        Entity wall = w.CreateEntity("LitWall");
+        auto* wtf = w.GetComponent<TransformComponent>(wall);
+        wtf->position = Vec3(0.0f, 0.0f, 0.0f);
+        wtf->scale = Vec3(24.0f, 14.0f, 1.0f);
+        auto& wmr = w.AddComponent<MeshRendererComponent>(wall);
+        wmr.primitive = PrimitiveMeshType::Cube;
+        wmr.material.baseColorFactor = Vec4(0.9f, 0.9f, 0.9f, 1.0f);
+        wmr.material.roughnessFactor = 0.8f;
+
+        // 在相机附近放 16 盏离墙较远、几乎照不到墙面的“相机近光”（在 score 排序时排前 16），
+        // 再在墙面正前方放 48 盏高亮度小范围点光（总计 64 盏）
+        for (int i = 0; i < 16; ++i) {
+            Entity l = w.CreateEntity("NearCamLight_" + std::to_string(i));
+            w.GetComponent<TransformComponent>(l)->position = Vec3(static_cast<float>(i - 8) * 0.2f, 0.0f, 16.5f);
+            auto& lc = w.AddComponent<LightComponent>(l);
+            lc.type = LightType::Point;
+            lc.intensity = 200.0f;
+            lc.range = 2.0f; // 够不到 z=0 的墙面
+            lc.color = Vec3(1.0f, 1.0f, 1.0f);
+        }
+        for (int i = 0; i < 48; ++i) {
+            Entity l = w.CreateEntity("WallLight_" + std::to_string(i));
+            const float lx = static_cast<float>((i % 8) - 4) * 2.5f;
+            const float ly = static_cast<float>((i / 8) - 3) * 1.8f;
+            w.GetComponent<TransformComponent>(l)->position = Vec3(lx, ly, 1.5f);
+            auto& lc = w.AddComponent<LightComponent>(l);
+            lc.type = LightType::Point;
+            lc.intensity = 40.0f;
+            lc.range = 5.0f;
+            lc.color = Vec3(1.0f, 0.85f, 0.6f);
+        }
+        TransformSystem::UpdateAll(w);
+
+        renderer.GetSettings().enableClusteredLighting = false;
+        renderer.RenderScene(w);
+        ImageDataRGBA8 imgLegacy;
+        REQUIRE(renderer.ReadbackOutputRGBA8(imgLegacy));
+
+        renderer.GetSettings().enableClusteredLighting = true;
+        renderer.RenderScene(w);
+        ImageDataRGBA8 imgClustered;
+        REQUIRE(renderer.ReadbackOutputRGBA8(imgClustered));
+
+        CHECK(renderer.GetStats().lightCount == 64u);
+        CHECK(meanLuma(imgClustered) > meanLuma(imgLegacy) + 15.0);
+        renderer.GetSettings().enableClusteredLighting = false;
+    }
+
+    // 2. CPU Hi-Z 遮挡剔除：大墙前方 4 个可见立方体 + 大墙后方 28 个完全被遮挡立方体
+    {
+        World w;
+        Entity cam = w.CreateEntity("Cam");
+        w.GetComponent<TransformComponent>(cam)->position = Vec3(0.0f, 0.0f, 14.0f);
+        w.AddComponent<CameraComponent>(cam).isPrimary = true;
+
+        Entity dir = w.CreateEntity("Sun");
+        w.GetComponent<TransformComponent>(dir)->SetEulerDegrees(Vec3(-45.0f, 20.0f, 0.0f));
+        w.AddComponent<LightComponent>(dir).type = LightType::Directional;
+
+        Entity occluder = w.CreateEntity("BigWall");
+        auto* otf = w.GetComponent<TransformComponent>(occluder);
+        otf->position = Vec3(0.0f, 0.0f, 4.0f);
+        otf->scale = Vec3(24.0f, 16.0f, 1.0f);
+        auto& omr = w.AddComponent<MeshRendererComponent>(occluder);
+        omr.primitive = PrimitiveMeshType::Cube;
+        omr.material.baseColorFactor = Vec4(0.3f, 0.5f, 0.7f, 1.0f);
+
+        for (int i = 0; i < 4; ++i) {
+            Entity front = w.CreateEntity("Front_" + std::to_string(i));
+            w.GetComponent<TransformComponent>(front)->position = Vec3(static_cast<float>(i - 2) * 1.6f, 0.0f, 7.0f);
+            auto& mr = w.AddComponent<MeshRendererComponent>(front);
+            mr.primitive = PrimitiveMeshType::Cube;
+            mr.material.baseColorFactor = Vec4(0.9f, 0.2f, 0.2f, 1.0f);
+        }
+        for (int i = 0; i < 28; ++i) {
+            Entity back = w.CreateEntity("Back_" + std::to_string(i));
+            w.GetComponent<TransformComponent>(back)->position = Vec3(
+                static_cast<float>((i % 7) - 3) * 1.5f,
+                static_cast<float>((i / 7) - 2) * 1.5f,
+                -4.0f
+            );
+            auto& mr = w.AddComponent<MeshRendererComponent>(back);
+            mr.primitive = PrimitiveMeshType::Cube;
+            mr.material.baseColorFactor = Vec4(0.2f, 0.9f, 0.2f, 1.0f);
+            mr.material.roughnessFactor = 0.15f + 0.025f * static_cast<float>(i);
+        }
+        TransformSystem::UpdateAll(w);
+
+        renderer.GetSettings().enableOcclusionCulling = false;
+        renderer.RenderScene(w);
+        const auto statsNoCull = renderer.GetStats();
+        ImageDataRGBA8 imgNoCull;
+        REQUIRE(renderer.ReadbackOutputRGBA8(imgNoCull));
+
+        renderer.GetSettings().enableOcclusionCulling = true;
+        renderer.RenderScene(w);
+        const auto statsCull = renderer.GetStats();
+        ImageDataRGBA8 imgCull;
+        REQUIRE(renderer.ReadbackOutputRGBA8(imgCull));
+
+        CHECK(statsCull.occludedMeshCount >= 20u);
+        CHECK(statsCull.mainDrawCalls < statsNoCull.mainDrawCalls);
+        CHECK(statsCull.triangleCount < statsNoCull.triangleCount);
+        CHECK(std::abs(meanLuma(imgCull) - meanLuma(imgNoCull)) < 1.0);
+        renderer.GetSettings().enableOcclusionCulling = false;
+    }
+
+    // 3. Indirect Static Draw + TAA 时域抗锯齿与切镜历史重置
+    {
+        World w;
+        Entity cam = w.CreateEntity("Cam");
+        w.GetComponent<TransformComponent>(cam)->position = Vec3(0.0f, 1.0f, 12.0f);
+        w.AddComponent<CameraComponent>(cam).isPrimary = true;
+
+        Entity dir = w.CreateEntity("Sun");
+        w.GetComponent<TransformComponent>(dir)->SetEulerDegrees(Vec3(-40.0f, 15.0f, 0.0f));
+        w.AddComponent<LightComponent>(dir).type = LightType::Directional;
+
+        for (int i = 0; i < 8; ++i) {
+            Entity c = w.CreateEntity("InstCube_" + std::to_string(i));
+            w.GetComponent<TransformComponent>(c)->position = Vec3(static_cast<float>(i - 4) * 1.8f, 0.0f, 0.0f);
+            auto& mr = w.AddComponent<MeshRendererComponent>(c);
+            mr.primitive = PrimitiveMeshType::Cube;
+            mr.material.baseColorFactor = Vec4(0.8f, 0.6f, 0.3f, 1.0f);
+        }
+        TransformSystem::UpdateAll(w);
+
+        renderer.GetSettings().enableIndirectDraw = true;
+        renderer.GetSettings().enableTAA = true;
+        for (int f = 0; f < 6; ++f) {
+            renderer.RenderScene(w);
+        }
+        ImageDataRGBA8 taaImg;
+        REQUIRE(renderer.ReadbackOutputRGBA8(taaImg));
+        CHECK(meanLuma(taaImg) > 5.0);
+
+        // 切镜传送 100m 触发 TAA 历史自动重置
+        w.GetComponent<TransformComponent>(cam)->position = Vec3(100.0f, 1.0f, 12.0f);
+        TransformSystem::UpdateAll(w);
+        renderer.RenderScene(w);
+        renderer.GetSettings().enableIndirectDraw = false;
+        renderer.GetSettings().enableTAA = false;
+    }
+
+    CHECK(ctx.GetValidationErrorCount() == 0);
+    renderer.Shutdown();
+    ctx.Shutdown();
+}
