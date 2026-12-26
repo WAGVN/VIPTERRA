@@ -591,6 +591,61 @@ int main(int argc, char** argv) {
                 s10kM.gpuMs = s10kStats.gpuTotalMs;
                 metrics.push_back(s10kM);
 
+                // Render.Collect100k_Static（10 万可见静态实体，验证零 SSBO 重传持久静态合批）
+                World static100k;
+                Entity cam100k = static100k.CreateEntity("Cam100k");
+                static100k.GetComponent<TransformComponent>(cam100k)->position = {0.0f, 45.0f, 560.0f};
+                static100k.GetComponent<TransformComponent>(cam100k)->SetEulerDegrees({-15.0f, 0.0f, 0.0f});
+                auto& cc100k = static100k.AddComponent<CameraComponent>(cam100k);
+                cc100k.isPrimary = true;
+                cc100k.farPlane = 1000.0f;
+
+                Entity sun100k = static100k.CreateEntity("Sun100k");
+                static100k.GetComponent<TransformComponent>(sun100k)->SetEulerDegrees({-45.0f, 25.0f, 0.0f});
+                auto& sl100k = static100k.AddComponent<LightComponent>(sun100k);
+                sl100k.type = LightType::Directional;
+                sl100k.intensity = 2.0f;
+
+                for (int i = 0; i < 100000; ++i) {
+                    const int gx = i % 320;
+                    const int gz = i / 320;
+                    Entity e = static100k.CreateEntity("SC100k");
+                    static100k.GetComponent<TransformComponent>(e)->position = {
+                        static_cast<float>(gx - 160) * 1.6f,
+                        0.0f,
+                        static_cast<float>(gz) * 1.6f + 10.0f
+                    };
+                    auto& mr = static100k.AddComponent<MeshRendererComponent>(e);
+                    mr.primitive = PrimitiveMeshType::Cube;
+                }
+                TransformSystem::UpdateAll(static100k);
+                // 预热 2 帧让持久静态合批上传一次后进入稳态
+                for (int w = 0; w < 2; ++w) {
+                    renderer.RenderScene(static100k);
+                    vk.EndFrame();
+                }
+
+                std::vector<double> collect100kSamples;
+                RenderStats s100kStats{};
+                for (int f = 0; f < 5; ++f) {
+                    collect100kSamples.push_back(MeasureMs([&]() {
+                        renderer.RenderScene(static100k);
+                        vk.EndFrame();
+                    }));
+                    s100kStats = renderer.GetStats();
+                }
+                BenchMetric s100kM = MakeMetricFromSamples(
+                    "Render.Collect100k_Static",
+                    collect100kSamples,
+                    FrameProfiler::GetProcessRssBytes(),
+                    "1280x720, 100k static cubes, persistent auto-batch, includes vk.EndFrame, draws=" + std::to_string(s100kStats.drawCalls) +
+                    " uploadBytes=" + std::to_string(s100kStats.ssboUploadBytesThisFrame)
+                );
+                s100kM.draws = s100kStats.drawCalls;
+                s100kM.uploadBytes = s100kStats.ssboUploadBytesThisFrame;
+                s100kM.gpuMs = s100kStats.gpuTotalMs;
+                metrics.push_back(s100kM);
+
                 renderer.Shutdown();
             }
             vk.Shutdown();

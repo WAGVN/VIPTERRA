@@ -9,6 +9,7 @@
 #include "vipterra/asset/ProceduralMesh.h"
 #include "vipterra/asset/GltfLoader.h"
 #include "vipterra/core/FileSystem.h"
+#include "vipterra/ecs/TransformSystem.h"
 #include "vipterra/renderer/SceneRenderer.h"
 #include "vipterra/rhi/VulkanContext.h"
 
@@ -636,6 +637,86 @@ TEST_CASE("MEM-01: GPU Morph/Instance 销毁清理、纹理预算 LRU 逐出与 
     }
 
     CHECK(ctx.GetValidationErrorCount() == 0);
+    renderer.Shutdown();
+    ctx.Shutdown();
+}
+
+TEST_CASE("REN-06: 实体渲染句柄缓存与持久静态合批稳态零 SSBO 重传") {
+    VulkanContextConfig cfg;
+    cfg.headless = true;
+    cfg.enableValidation = true;
+    VulkanContext ctx;
+    REQUIRE(ctx.Initialize(nullptr, cfg));
+    AssetManager assets;
+    SceneRenderer renderer;
+    REQUIRE(renderer.Initialize(&ctx, &assets, 320, 180));
+
+    World world;
+    Entity cam = world.CreateEntity("Cam");
+    world.GetComponent<TransformComponent>(cam)->position = {0.0f, 8.0f, 58.0f};
+    world.GetComponent<TransformComponent>(cam)->SetEulerDegrees({-18.0f, 0.0f, 0.0f});
+    auto& cc = world.AddComponent<CameraComponent>(cam);
+    cc.isPrimary = true;
+    cc.farPlane = 500.0f;
+
+    Entity sun = world.CreateEntity("Sun");
+    world.GetComponent<TransformComponent>(sun)->SetEulerDegrees({-45.0f, 25.0f, 0.0f});
+    auto& sl = world.AddComponent<LightComponent>(sun);
+    sl.type = LightType::Directional;
+    sl.intensity = 2.0f;
+
+    std::vector<Entity> cubes;
+    cubes.reserve(1000);
+    for (int i = 0; i < 1000; ++i) {
+        const int gx = i % 40;
+        const int gz = i / 40;
+        Entity e = world.CreateEntity("StaticCube");
+        world.GetComponent<TransformComponent>(e)->position = {
+            static_cast<float>(gx - 20) * 1.4f,
+            0.0f,
+            static_cast<float>(gz) * 1.4f - 5.0f
+        };
+        auto& mr = world.AddComponent<MeshRendererComponent>(e);
+        mr.primitive = PrimitiveMeshType::Cube;
+        mr.material.baseColorFactor = Vec4(0.3f, 0.7f, 0.9f, 1.0f);
+        cubes.push_back(e);
+    }
+    TransformSystem::UpdateAll(world);
+
+    // 首帧上传一次，第 2 帧后稳态 SSBO 上传字节必须归零
+    renderer.RenderScene(world);
+    CHECK(renderer.GetStats().ssboUploadBytesThisFrame > 0u);
+    CHECK(renderer.GetStats().autoInstancedInstances == 1000u);
+
+    renderer.RenderScene(world);
+    CHECK(renderer.GetStats().ssboUploadBytesThisFrame == 0u);
+    CHECK(renderer.GetStats().autoInstancedInstances == 1000u);
+
+    ImageDataRGBA8 imgBefore;
+    REQUIRE(renderer.ReadbackOutputRGBA8(imgBefore));
+
+    // 修改其中一个可见立方体的位置并刷新 Transform，必须触发增量重传并改变画面
+    world.GetComponent<TransformComponent>(cubes[120])->position = {0.0f, 6.2f, 50.0f};
+    world.GetComponent<TransformComponent>(cubes[120])->dirty = true;
+    TransformSystem::UpdateAll(world);
+
+    renderer.RenderScene(world);
+    CHECK(renderer.GetStats().ssboUploadBytesThisFrame > 0u);
+    ImageDataRGBA8 imgAfter;
+    REQUIRE(renderer.ReadbackOutputRGBA8(imgAfter));
+
+    double meanDiff = 0.0;
+    for (std::size_t i = 0; i < imgBefore.pixels.size(); i += 4) {
+        meanDiff += std::abs(static_cast<int>(imgBefore.pixels[i]) - static_cast<int>(imgAfter.pixels[i]));
+    }
+    meanDiff /= static_cast<double>(imgBefore.pixels.size() / 4);
+    CHECK(meanDiff > 0.05);
+
+    // 下一稳态帧再次归零
+    renderer.RenderScene(world);
+    CHECK(renderer.GetStats().ssboUploadBytesThisFrame == 0u);
+    CHECK(ctx.GetValidationErrorCount() == 0);
+
     renderer.Shutdown();
     ctx.Shutdown();
 }

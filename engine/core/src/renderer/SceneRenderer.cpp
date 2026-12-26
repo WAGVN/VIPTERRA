@@ -1162,6 +1162,7 @@ void SceneRenderer::InvalidateMesh(const std::string& key) {
     if (auto it = m_meshCache.find(key); it != m_meshCache.end()) {
         RetireGpuMesh(it->second);
         m_meshCache.erase(it);
+        ++m_resourceCacheEpoch;
     }
     const std::string morphPrefix = key + "#morph:";
     for (auto it = m_morphMeshCache.begin(); it != m_morphMeshCache.end();) {
@@ -1191,6 +1192,7 @@ void SceneRenderer::InvalidateTexture(const std::string& key) {
         }
     }
     if (removedAny) {
+        ++m_resourceCacheEpoch;
         RetireBindingSetsForCacheReset();
     }
 }
@@ -1306,6 +1308,8 @@ bool SceneRenderer::EnsureObjectSsboCapacity(std::size_t requiredCount) {
     bd.debugName = "SceneRenderer_ObjectSSBO";
     m_objectSsbo = m_device->createBuffer(bd);
     m_objectSsboCapacity = m_objectSsbo ? newCap : 0;
+    m_lastObjectSsboCount = 0;
+    m_lastObjectSsboHash = 0;
 
     m_shadowBs = nullptr;
     m_depthNormalBs = nullptr;
@@ -1331,6 +1335,8 @@ bool SceneRenderer::EnsureBoneSsboCapacity(std::size_t requiredCount) {
     bd.debugName = "SceneRenderer_BoneSSBO";
     m_boneSsbo = m_device->createBuffer(bd);
     m_boneSsboCapacity = m_boneSsbo ? newCap : 0;
+    m_lastBoneSsboCount = 0;
+    m_lastBoneSsboHash = 0;
 
     m_shadowBs = nullptr;
     m_depthNormalBs = nullptr;
@@ -1708,10 +1714,22 @@ nvrhi::TextureHandle SceneRenderer::GetOrUploadTexture(
     bool isNormalMap,
     bool generateMips
 ) {
+    return GetOrUploadTextureEx(key, hwSrgb, isNormalMap, generateMips, nullptr);
+}
+
+nvrhi::TextureHandle SceneRenderer::GetOrUploadTextureEx(
+    const std::string& key,
+    bool hwSrgb,
+    bool isNormalMap,
+    bool generateMips,
+    std::uint64_t** outFrameStamp
+) {
+    if (outFrameStamp) *outFrameStamp = nullptr;
     if (key.empty()) return nullptr;
     const TextureCacheKey ck{key, hwSrgb, generateMips};
     if (auto it = m_textureCache.find(ck); it != m_textureCache.end()) {
         it->second.lastUsedFrame = m_renderFrameIndex;
+        if (outFrameStamp) *outFrameStamp = &it->second.lastUsedFrame;
         return it->second.texture;
     }
 
@@ -1763,7 +1781,8 @@ nvrhi::TextureHandle SceneRenderer::GetOrUploadTexture(
     ++m_stats.gpuUploadsThisFrame;
 
     m_totalTextureBytes += totalBytes;
-    m_textureCache.emplace(ck, CachedTextureEntry{tex, gpuFmt, td.width, td.height, totalBytes, m_renderFrameIndex});
+    auto [insIt, _] = m_textureCache.emplace(ck, CachedTextureEntry{tex, gpuFmt, td.width, td.height, totalBytes, m_renderFrameIndex});
+    if (outFrameStamp) *outFrameStamp = &insIt->second.lastUsedFrame;
     EvictTexturesIfNeeded();
     return tex;
 }
@@ -1809,6 +1828,7 @@ void SceneRenderer::EvictTexturesIfNeeded() {
         m_totalTextureBytes = (m_totalTextureBytes >= it->second.approxBytes)
             ? (m_totalTextureBytes - it->second.approxBytes) : 0;
         m_textureCache.erase(it);
+        ++m_resourceCacheEpoch;
     }
 }
 
@@ -1875,6 +1895,20 @@ void SceneRenderer::EvictUnusedGpuResources(const World& world) {
             }
             RetireGpuMesh(it->second);
             m_meshCache.erase(it);
+            ++m_resourceCacheEpoch;
+        }
+    }
+
+    // 4. 清理过期或跨 Epoch 的持久静态合批实例缓冲
+    for (auto it = m_persistentAutoBatches.begin(); it != m_persistentAutoBatches.end();) {
+        if (it->second.resourceEpoch != m_resourceCacheEpoch ||
+            (m_renderFrameIndex - it->second.lastUsedFrame) > 60u) {
+            if (it->second.buffer) {
+                m_retiredBuffers.push_back({retireAt, std::move(it->second.buffer)});
+            }
+            it = m_persistentAutoBatches.erase(it);
+        } else {
+            ++it;
         }
     }
 }
@@ -2261,19 +2295,78 @@ void SceneRenderer::RenderScene(
     // 始终保留至少 1 个单位骨骼矩阵，防止 BoneSSBO 空写入
     m_frameBones.push_back(Mat4(1.0f));
 
+    auto hashString64 = [](const std::string& s) noexcept -> std::uint64_t {
+        std::uint64_t h = 14695981039346656037ull;
+        for (unsigned char c : s) {
+            h ^= c;
+            h *= 1099511628211ull;
+        }
+        return h;
+    };
+    auto hashPbrMaterial = [&](const PbrMaterialData& mat) noexcept -> std::uint64_t {
+        std::uint64_t h = 14695981039346656037ull;
+        auto mix = [&](const void* ptr, std::size_t sz) noexcept {
+            const auto* bytes = static_cast<const std::uint8_t*>(ptr);
+            for (std::size_t i = 0; i < sz; ++i) {
+                h ^= bytes[i];
+                h *= 1099511628211ull;
+            }
+        };
+        auto mixStr = [&](const std::string& s) noexcept {
+            const std::uint64_t sh = hashString64(s);
+            mix(&sh, sizeof(sh));
+        };
+        mix(&mat.baseColorFactor, sizeof(mat.baseColorFactor));
+        mix(&mat.metallicFactor, sizeof(mat.metallicFactor));
+        mix(&mat.roughnessFactor, sizeof(mat.roughnessFactor));
+        mix(&mat.normalScale, sizeof(mat.normalScale));
+        mix(&mat.occlusionStrength, sizeof(mat.occlusionStrength));
+        mix(&mat.emissiveFactor, sizeof(mat.emissiveFactor));
+        mix(&mat.alphaCutoff, sizeof(mat.alphaCutoff));
+        mix(&mat.alphaMode, sizeof(mat.alphaMode));
+        mix(&mat.nearestFilter, sizeof(mat.nearestFilter));
+        mix(&mat.voxelDynamicLighting, sizeof(mat.voxelDynamicLighting));
+        mix(&mat.uvScale, sizeof(mat.uvScale));
+        mix(&mat.uvOffset, sizeof(mat.uvOffset));
+        mix(&mat.shadingModel, sizeof(mat.shadingModel));
+        mix(&mat.toonShadowThreshold, sizeof(mat.toonShadowThreshold));
+        mix(&mat.toonShadowSmoothness, sizeof(mat.toonShadowSmoothness));
+        mix(&mat.windStrength, sizeof(mat.windStrength));
+        mix(&mat.toonShadowColor, sizeof(mat.toonShadowColor));
+        mix(&mat.windFrequency, sizeof(mat.windFrequency));
+        mix(&mat.rimColor, sizeof(mat.rimColor));
+        mix(&mat.rimPower, sizeof(mat.rimPower));
+        mix(&mat.rimIntensity, sizeof(mat.rimIntensity));
+        mix(&mat.waterWaveScale, sizeof(mat.waterWaveScale));
+        mix(&mat.waterWaveSpeed, sizeof(mat.waterWaveSpeed));
+        mix(&mat.outlineWidth, sizeof(mat.outlineWidth));
+        mix(&mat.outlineColor, sizeof(mat.outlineColor));
+        mixStr(mat.baseColorTexture);
+        mixStr(mat.normalTexture);
+        mixStr(mat.metallicRoughnessTexture);
+        mixStr(mat.occlusionTexture);
+        mixStr(mat.emissiveTexture);
+        return h;
+    };
+
     auto populateObjectMaterial = [&](ObjectGpuData& dst, const PbrMaterialData& mat, const Mat4& worldMat,
-                                      bool receiveShadows, MaterialTexKey& outMatKey) {
+                                      bool receiveShadows, MaterialTexKey& outMatKey,
+                                      std::array<std::uint64_t*, 5>* outTexStamps = nullptr) {
         dst.model = worldMat;
         dst.baseColorFactor = mat.baseColorFactor;
         dst.materialParams = Vec4(mat.metallicFactor, mat.roughnessFactor, mat.normalScale, mat.occlusionStrength);
         dst.emissiveAlpha = Vec4(mat.emissiveFactor, mat.alphaCutoff);
 
         const bool genMips = !mat.nearestFilter && !mat.voxelDynamicLighting;
-        nvrhi::TextureHandle baseTex = GetOrUploadTexture(mat.baseColorTexture, true, false, genMips);
-        nvrhi::TextureHandle normalTex = GetOrUploadTexture(mat.normalTexture, false, true, genMips);
-        nvrhi::TextureHandle mrTex = GetOrUploadTexture(mat.metallicRoughnessTexture, false, false, genMips);
-        nvrhi::TextureHandle aoTex = GetOrUploadTexture(mat.occlusionTexture, false, false, genMips);
-        nvrhi::TextureHandle emTex = GetOrUploadTexture(mat.emissiveTexture, true, false, genMips);
+        std::uint64_t* s0 = nullptr, *s1 = nullptr, *s2 = nullptr, *s3 = nullptr, *s4 = nullptr;
+        nvrhi::TextureHandle baseTex = GetOrUploadTextureEx(mat.baseColorTexture, true, false, genMips, &s0);
+        nvrhi::TextureHandle normalTex = GetOrUploadTextureEx(mat.normalTexture, false, true, genMips, &s1);
+        nvrhi::TextureHandle mrTex = GetOrUploadTextureEx(mat.metallicRoughnessTexture, false, false, genMips, &s2);
+        nvrhi::TextureHandle aoTex = GetOrUploadTextureEx(mat.occlusionTexture, false, false, genMips, &s3);
+        nvrhi::TextureHandle emTex = GetOrUploadTextureEx(mat.emissiveTexture, true, false, genMips, &s4);
+        if (outTexStamps) {
+            *outTexStamps = {s0, s1, s2, s3, s4};
+        }
 
         dst.texFlags = Vec4(baseTex ? 1.0f : 0.0f, normalTex ? 1.0f : 0.0f, mrTex ? 1.0f : 0.0f, aoTex ? 1.0f : 0.0f);
         dst.extraFlags = Vec4(emTex ? 1.0f : 0.0f, static_cast<float>(mat.alphaMode),
@@ -2296,47 +2389,108 @@ void SceneRenderer::RenderScene(
         };
     };
 
-    // 7A. 收集 MeshRendererComponent（LOD + Morph 缓存 + POD DrawItem）
-    for (Entity e : world.View<TransformComponent, MeshRendererComponent>()) {
-        if (world.HasComponent<TerrainComponent>(e)) continue;
-        const auto* tag = world.GetComponent<TagComponent>(e);
-        if (tag && !tag->active) continue;
-        const auto* mr = world.GetComponent<MeshRendererComponent>(e);
-        if (!mr->visible) continue;
-        const auto* tf = world.GetComponent<TransformComponent>(e);
+    // 7A. 收集 MeshRendererComponent（零堆分配 ForEach + 实体句柄缓存 + 紧致 ObjectSSBO）
+    const auto* terrainPool = world.GetPool<TerrainComponent>();
+    const auto* tagPool = world.GetPool<TagComponent>();
+    const auto* lodPool = world.GetPool<LodGroupComponent>();
+    const auto* animPool = world.GetPool<AnimatorComponent>();
+    const auto* skelPool = world.GetPool<SkeletonLinkComponent>();
+    const bool hasAnyTerrain = terrainPool && terrainPool->Size() > 0;
+    const bool hasAnyLod = lodPool && lodPool->Size() > 0;
+    const bool hasAnyAnim = animPool && animPool->Size() > 0;
+    const bool hasAnySkel = skelPool && skelPool->Size() > 0;
+    const std::uint64_t currentAssetGen = m_assets->GetGeneration();
 
-        const float distSq = glm::length2(tf->GetWorldPosition() - camPos);
-        const float dist = std::sqrt(distSq);
-        std::string meshKey = mr->meshPath;
-        if (const auto* lod = world.GetComponent<LodGroupComponent>(e)) {
-            if (lod->cullDistance > 0.0f && dist > lod->cullDistance) continue;
+    world.ForEach<TransformComponent, MeshRendererComponent>([&](Entity e, TransformComponent& tf, MeshRendererComponent& mr) {
+        if (hasAnyTerrain && terrainPool->Get(e) != nullptr) return;
+        if (tagPool) {
+            if (const auto* tag = tagPool->Get(e); tag && !tag->active) return;
+        }
+        if (!mr.visible) return;
+
+        const float distSq = glm::length2(tf.GetWorldPosition() - camPos);
+        const LodGroupComponent* lod = hasAnyLod ? lodPool->Get(e) : nullptr;
+        const std::string* activeMeshPath = &mr.meshPath;
+        if (lod) {
+            const float dist = std::sqrt(distSq);
+            if (lod->cullDistance > 0.0f && dist > lod->cullDistance) return;
             for (const auto& lvl : lod->levels) {
                 if (dist <= lvl.maxDistance && !lvl.meshPath.empty()) {
-                    meshKey = lvl.meshPath;
+                    activeMeshPath = &lvl.meshPath;
                     break;
                 }
             }
         }
 
+        const AnimatorComponent* anim = nullptr;
+        Entity animEnt = Entity::Null();
+        if (hasAnyAnim) {
+            if (const auto* directAnim = animPool->Get(e)) {
+                animEnt = e;
+                anim = directAnim;
+            } else if (hasAnySkel) {
+                animEnt = AnimationSystem::ResolveAnimatorEntity(world, e, false);
+                anim = animEnt.IsNull() ? nullptr : animPool->Get(animEnt);
+            }
+        }
+
         const GpuMesh* gpuMesh = nullptr;
         bool isMorph = false;
-        const Entity animEnt = AnimationSystem::ResolveAnimatorEntity(world, e, false);
-        const auto* anim = world.GetComponent<AnimatorComponent>(animEnt);
-        if (anim && !anim->morphWeights.empty()) {
-            const std::string resolvedKey = (!meshKey.empty()) ? meshKey : AssetManager::PrimitiveKey(mr->primitive);
-            const auto cpuMesh = m_assets->GetMesh(resolvedKey, mr->primitive);
+        const bool hasMorph = anim && !anim->morphWeights.empty();
+        if (hasMorph) {
+            const std::string resolvedKey = (!activeMeshPath->empty()) ? *activeMeshPath : AssetManager::PrimitiveKey(mr.primitive);
+            const auto cpuMesh = m_assets->GetMesh(resolvedKey, mr.primitive);
             if (cpuMesh && !cpuMesh->morphTargets.empty() && !cpuMesh->vertices.empty() && !cpuMesh->indices.empty()) {
                 isMorph = true;
                 const std::string morphKey = resolvedKey + "#morph:" + std::to_string(e.Pack());
                 gpuMesh = GetOrUploadMorphedMesh(morphKey, *cpuMesh, anim->morphWeights);
             }
         }
-        if (!gpuMesh) {
-            gpuMesh = GetOrUploadMesh(meshKey, mr->primitive);
-        }
-        if (!gpuMesh || gpuMesh->indexCount == 0) continue;
 
-        // 按骨骼矩阵求保守蒙皮包围盒（若无局部骨骼包围盒则对网格 bounds 取全骨骼矩阵变换并集）
+        const std::uint32_t eIdx = e.index;
+        if (eIdx >= m_entityRenderCache.size()) {
+            m_entityRenderCache.resize(static_cast<std::size_t>(eIdx) + 1u);
+        }
+        EntityRenderCacheEntry& cache = m_entityRenderCache[eIdx];
+        const std::uint64_t meshPathHash = hashString64(*activeMeshPath);
+        const std::uint64_t matHash = hashPbrMaterial(mr.material);
+        const bool canUseCache = !isMorph &&
+            cache.worldPtr == &world &&
+            cache.entityGen == e.generation &&
+            cache.assetGen == currentAssetGen &&
+            cache.resourceEpoch == m_resourceCacheEpoch &&
+            cache.meshPathHash == meshPathHash &&
+            cache.primitive == mr.primitive &&
+            cache.matHash == matHash &&
+            cache.receiveShadows == mr.receiveShadows &&
+            cache.mesh != nullptr;
+
+        if (canUseCache) {
+            gpuMesh = cache.mesh;
+            const_cast<GpuMesh*>(gpuMesh)->lastUsedFrame = m_renderFrameIndex;
+            for (std::uint64_t* stamp : cache.texFrameStamps) {
+                if (stamp) *stamp = m_renderFrameIndex;
+            }
+        } else {
+            if (!gpuMesh) {
+                gpuMesh = GetOrUploadMesh(*activeMeshPath, mr.primitive);
+            }
+            if (!gpuMesh || gpuMesh->indexCount == 0) return;
+            cache.worldPtr = &world;
+            cache.entityGen = e.generation;
+            cache.assetGen = currentAssetGen;
+            cache.resourceEpoch = m_resourceCacheEpoch;
+            cache.meshPathHash = meshPathHash;
+            cache.primitive = mr.primitive;
+            cache.matHash = matHash;
+            cache.receiveShadows = mr.receiveShadows;
+            cache.mesh = gpuMesh;
+            populateObjectMaterial(cache.matTemplate, mr.material, Mat4(1.0f), mr.receiveShadows, cache.matKey, &cache.texFrameStamps);
+        }
+
+        if (!gpuMesh || gpuMesh->indexCount == 0) return;
+
+        // 按骨骼矩阵求保守蒙皮包围盒
         AABB localBounds = gpuMesh->bounds;
         if (anim && !anim->boneMatrices.empty()) {
             AABB skinnedLocal;
@@ -2358,21 +2512,16 @@ void SceneRenderer::RenderScene(
             }
         }
 
-        AABB worldBounds = TransformAabb(localBounds, tf->worldMatrix);
-        if (mr->material.windStrength > 0.0001f && worldBounds.valid) {
-            const float pad = mr->material.windStrength * 4.0f;
+        AABB worldBounds = TransformAabb(localBounds, tf.worldMatrix);
+        if (mr.material.windStrength > 0.0001f && worldBounds.valid) {
+            const float pad = mr.material.windStrength * 4.0f;
             worldBounds.min.x -= pad; worldBounds.min.z -= pad;
             worldBounds.max.x += pad; worldBounds.max.z += pad;
         }
         const bool inMainView = AabbInFrustum(viewFrustum, worldBounds);
-        if (!inMainView && !mr->castShadows) continue;
+        if (!inMainView && !mr.castShadows) return;
 
         if (inMainView) ++m_stats.visibleMeshCount;
-
-        const std::uint32_t objIdx = static_cast<std::uint32_t>(m_frameObjects.size());
-        m_frameObjects.emplace_back();
-        MaterialTexKey matKey;
-        populateObjectMaterial(m_frameObjects.back(), mr->material, tf->worldMatrix, mr->receiveShadows, matKey);
 
         std::uint32_t boneBase = kNoSkinBoneBase;
         if (anim && !anim->boneMatrices.empty()) {
@@ -2390,83 +2539,115 @@ void SceneRenderer::RenderScene(
             if (inMainView) ++m_stats.skinnedVisibleCount;
         }
 
-        const bool isBlend = (mr->material.alphaMode == AlphaMode::Blend) ||
-                             (mr->material.shadingModel == ShadingModel::Water);
-        const std::uint8_t bucket = isBlend ? 2u : (mr->material.doubleSided ? 1u : 0u);
-        const std::uint8_t shadingModel = static_cast<std::uint8_t>(mr->material.shadingModel);
-        const bool hasOutline = (mr->material.shadingModel == ShadingModel::Toon && mr->material.outlineWidth > 0.0005f);
+        const bool isBlend = (mr.material.alphaMode == AlphaMode::Blend) ||
+                             (mr.material.shadingModel == ShadingModel::Water);
+        const std::uint8_t bucket = isBlend ? 2u : (mr.material.doubleSided ? 1u : 0u);
+        const std::uint8_t shadingModel = static_cast<std::uint8_t>(mr.material.shadingModel);
+        const bool hasOutline = (mr.material.shadingModel == ShadingModel::Toon && mr.material.outlineWidth > 0.0005f);
+        const bool canAutoInst = !isBlend && (boneBase == kNoSkinBoneBase) && !isMorph && !hasOutline && !mr.material.voxelDynamicLighting;
+
+        if (canAutoInst && inMainView) {
+            AutoInstCandidate cand;
+            cand.mesh = gpuMesh;
+            cand.matKey = cache.matKey;
+            cand.matHash = matHash;
+            cand.shadingModel = shadingModel;
+            cand.bucket = bucket;
+            cand.castShadows = mr.castShadows;
+            cand.isAlphaMask = (mr.material.alphaMode == AlphaMode::Mask);
+            cand.entityPacked = e.Pack();
+            cand.worldMatrix = tf.worldMatrix;
+            cand.worldBounds = worldBounds;
+            cand.matTemplate = cache.matTemplate;
+            m_autoInstCandidates.push_back(cand);
+            return;
+        }
+
+        const std::uint32_t objIdx = static_cast<std::uint32_t>(m_frameObjects.size());
+        m_frameObjects.push_back(cache.matTemplate);
+        m_frameObjects.back().model = tf.worldMatrix;
 
         DrawItem item;
         item.mesh = gpuMesh;
-        item.matKey = matKey;
+        item.matKey = cache.matKey;
         item.objectIdx = objIdx;
         item.boneBase = boneBase;
         item.shadingModel = shadingModel;
         item.bucket = bucket;
-        item.castShadows = mr->castShadows;
+        item.castShadows = mr.castShadows;
         item.hasOutline = hasOutline;
-        item.voxelDynamic = mr->material.voxelDynamicLighting;
+        item.voxelDynamic = mr.material.voxelDynamicLighting;
         item.isMorph = isMorph;
-        item.isAlphaMask = (mr->material.alphaMode == AlphaMode::Mask);
+        item.isAlphaMask = (mr.material.alphaMode == AlphaMode::Mask);
         item.inMainView = inMainView;
         item.camDistSq = distSq;
-        item.worldCenter = worldBounds.valid ? worldBounds.Center() : tf->GetWorldPosition();
+        item.worldCenter = worldBounds.valid ? worldBounds.Center() : tf.GetWorldPosition();
         item.worldRadius = worldBounds.valid ? glm::length(worldBounds.Extents()) : 1.0f;
         item.worldBounds = worldBounds;
 
         if (isBlend) {
             if (inMainView) m_blendDraws.push_back(item);
-            // 若透明/水面不投影一般无需 Shadow，保留 castShadows=true 的罕见情况
         } else {
-            const bool canAutoInst = (boneBase == kNoSkinBoneBase) && !isMorph && !hasOutline && !mr->material.voxelDynamicLighting;
-            if (canAutoInst && inMainView) {
-                m_autoInstCandidates.push_back(item);
-            } else {
-                m_opaqueDraws.push_back(item);
+            m_opaqueDraws.push_back(item);
+        }
+    });
+
+    // 7B. 持久静态自动合批实例化（>= 4 个相同 mesh + shadingModel + bucket + 材质；稳态零 SSBO 重传）
+    auto emitSingleFromCand = [&](const AutoInstCandidate& c) {
+        const std::uint32_t objIdx = static_cast<std::uint32_t>(m_frameObjects.size());
+        m_frameObjects.push_back(c.matTemplate);
+        m_frameObjects.back().model = c.worldMatrix;
+        DrawItem item;
+        item.mesh = c.mesh;
+        item.matKey = c.matKey;
+        item.objectIdx = objIdx;
+        item.boneBase = kNoSkinBoneBase;
+        item.shadingModel = c.shadingModel;
+        item.bucket = c.bucket;
+        item.castShadows = c.castShadows;
+        item.isAlphaMask = c.isAlphaMask;
+        item.inMainView = true;
+        item.worldCenter = c.worldBounds.valid ? c.worldBounds.Center() : Vec3(c.worldMatrix[3]);
+        item.worldRadius = c.worldBounds.valid ? glm::length(c.worldBounds.Extents()) : 1.0f;
+        item.worldBounds = c.worldBounds;
+        m_opaqueDraws.push_back(item);
+    };
+
+    if (m_autoInstCandidates.size() >= 4u) {
+        std::vector<std::size_t> order(m_autoInstCandidates.size());
+        for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+
+        const auto& cFirst = m_autoInstCandidates[0];
+        bool allSameKey = true;
+        for (std::size_t i = 1; i < m_autoInstCandidates.size(); ++i) {
+            const auto& ci = m_autoInstCandidates[i];
+            if (ci.mesh != cFirst.mesh || ci.shadingModel != cFirst.shadingModel || ci.bucket != cFirst.bucket ||
+                ci.matHash != cFirst.matHash || ci.matKey.sampler != cFirst.matKey.sampler || ci.matKey.tex != cFirst.matKey.tex) {
+                allSameKey = false;
+                break;
             }
         }
-    }
-
-    // 7B. 自动静态合批实例化（>= 4 个相同 mesh + shadingModel + bucket + 材质纹理与参数）
-    if (m_autoInstCandidates.size() >= 4u) {
-        struct AutoKey {
-            const GpuMesh* mesh;
-            std::uint8_t shadingModel;
-            std::uint8_t bucket;
-            MaterialTexKey matKey;
-            std::uint64_t matHash;
-        };
-        std::vector<std::pair<AutoKey, std::size_t>> keys;
-        keys.reserve(m_autoInstCandidates.size());
-        for (std::size_t i = 0; i < m_autoInstCandidates.size(); ++i) {
-            const DrawItem& d = m_autoInstCandidates[i];
-            const ObjectGpuData& og = m_frameObjects[d.objectIdx];
-            const std::uint64_t mh = HashMaterialUniformTail(&og.baseColorFactor, sizeof(ObjectGpuData) - offsetof(ObjectGpuData, baseColorFactor));
-            keys.push_back({{d.mesh, d.shadingModel, d.bucket, d.matKey, mh}, i});
+        if (!allSameKey) {
+            std::sort(order.begin(), order.end(), [&](std::size_t ia, std::size_t ib) {
+                const auto& a = m_autoInstCandidates[ia];
+                const auto& b = m_autoInstCandidates[ib];
+                if (a.mesh != b.mesh) return a.mesh < b.mesh;
+                if (a.shadingModel != b.shadingModel) return a.shadingModel < b.shadingModel;
+                if (a.bucket != b.bucket) return a.bucket < b.bucket;
+                if (a.matKey.sampler != b.matKey.sampler) return a.matKey.sampler < b.matKey.sampler;
+                if (a.matKey.tex != b.matKey.tex) return a.matKey.tex < b.matKey.tex;
+                return a.matHash < b.matHash;
+            });
         }
-        std::sort(keys.begin(), keys.end(), [](const auto& a, const auto& b) {
-            if (a.first.mesh != b.first.mesh) return a.first.mesh < b.first.mesh;
-            if (a.first.shadingModel != b.first.shadingModel) return a.first.shadingModel < b.first.shadingModel;
-            if (a.first.bucket != b.first.bucket) return a.first.bucket < b.first.bucket;
-            if (a.first.matKey.sampler != b.first.matKey.sampler) return a.first.matKey.sampler < b.first.matKey.sampler;
-            if (a.first.matKey.tex != b.first.matKey.tex) return a.first.matKey.tex < b.first.matKey.tex;
-            return a.first.matHash < b.first.matHash;
-        });
 
         std::size_t runBegin = 0;
-        while (runBegin < keys.size()) {
+        while (runBegin < order.size()) {
+            const auto& k0 = m_autoInstCandidates[order[runBegin]];
             std::size_t runEnd = runBegin + 1u;
-            const auto& k0 = keys[runBegin].first;
-            const ObjectGpuData& obj0 = m_frameObjects[m_autoInstCandidates[keys[runBegin].second].objectIdx];
-            while (runEnd < keys.size()) {
-                const auto& kr = keys[runEnd].first;
+            while (runEnd < order.size()) {
+                const auto& kr = m_autoInstCandidates[order[runEnd]];
                 if (kr.mesh != k0.mesh || kr.shadingModel != k0.shadingModel || kr.bucket != k0.bucket ||
                     kr.matKey.sampler != k0.matKey.sampler || kr.matKey.tex != k0.matKey.tex || kr.matHash != k0.matHash) {
-                    break;
-                }
-                const ObjectGpuData& objR = m_frameObjects[m_autoInstCandidates[keys[runEnd].second].objectIdx];
-                if (std::memcmp(&obj0.baseColorFactor, &objR.baseColorFactor,
-                                sizeof(ObjectGpuData) - offsetof(ObjectGpuData, baseColorFactor)) != 0) {
                     break;
                 }
                 ++runEnd;
@@ -2474,44 +2655,93 @@ void SceneRenderer::RenderScene(
 
             const std::size_t runLen = runEnd - runBegin;
             if (runLen >= 4u) {
-                const std::uint32_t firstInst = static_cast<std::uint32_t>(m_frameAutoInstances.size());
                 const std::uint32_t sharedObjIdx = static_cast<std::uint32_t>(m_frameObjects.size());
-                m_frameObjects.push_back(obj0);
+                m_frameObjects.push_back(k0.matTemplate);
                 m_frameObjects.back().model = Mat4(1.0f);
 
                 bool anyCastShadow = false;
                 AABB mergedBounds;
+                std::uint64_t contentHash = 14695981039346656037ull;
+                auto mixHash = [&](const void* ptr, std::size_t sz) noexcept {
+                    const auto* bytes = static_cast<const std::uint8_t*>(ptr);
+                    for (std::size_t i = 0; i < sz; ++i) {
+                        contentHash ^= bytes[i];
+                        contentHash *= 1099511628211ull;
+                    }
+                };
                 for (std::size_t r = runBegin; r < runEnd; ++r) {
-                    const DrawItem& d = m_autoInstCandidates[keys[r].second];
-                    anyCastShadow = anyCastShadow || d.castShadows;
-                    mergedBounds.Expand(d.worldBounds);
-                    m_frameAutoInstances.push_back({m_frameObjects[d.objectIdx].model, Vec4(1.0f)});
+                    const auto& c = m_autoInstCandidates[order[r]];
+                    anyCastShadow = anyCastShadow || c.castShadows;
+                    mergedBounds.Expand(c.worldBounds);
+                    mixHash(&c.entityPacked, sizeof(c.entityPacked));
+                    mixHash(&c.worldMatrix, sizeof(c.worldMatrix));
+                }
+
+                const PersistentAutoBatchKey bKey{k0.mesh, k0.shadingModel, k0.bucket, k0.matKey, k0.matHash};
+                auto& batch = m_persistentAutoBatches[bKey];
+                batch.lastUsedFrame = m_renderFrameIndex;
+                const bool cacheHit = batch.buffer &&
+                                      batch.resourceEpoch == m_resourceCacheEpoch &&
+                                      batch.uploadedCount == static_cast<std::uint32_t>(runLen) &&
+                                      batch.uploadedHash == contentHash;
+                if (!cacheHit) {
+                    if (!batch.buffer || runLen > batch.capacity) {
+                        if (batch.buffer) {
+                            const std::uint64_t retireAt = m_renderFrameIndex + VulkanContext::kMaxFramesInFlight + 1u;
+                            m_retiredBuffers.push_back({retireAt, std::move(batch.buffer)});
+                        }
+                        batch.capacity = std::max<std::size_t>(runLen, 64u);
+                        nvrhi::BufferDesc bd;
+                        bd.byteSize = batch.capacity * sizeof(InstanceGpuData);
+                        bd.isVertexBuffer = true;
+                        bd.initialState = nvrhi::ResourceStates::VertexBuffer;
+                        bd.keepInitialState = true;
+                        bd.debugName = "SceneRenderer_PersistentAutoBatchVB";
+                        batch.buffer = m_device->createBuffer(bd);
+                    }
+                    if (batch.buffer) {
+                        m_frameAutoInstances.clear();
+                        m_frameAutoInstances.reserve(runLen);
+                        for (std::size_t r = runBegin; r < runEnd; ++r) {
+                            m_frameAutoInstances.push_back({m_autoInstCandidates[order[r]].worldMatrix, Vec4(1.0f)});
+                        }
+                        const std::size_t bytes = m_frameAutoInstances.size() * sizeof(InstanceGpuData);
+                        EnsureUploadCmdOpen();
+                        m_uploadCmd->writeBuffer(batch.buffer, m_frameAutoInstances.data(), bytes);
+                        ++m_stats.gpuUploadsThisFrame;
+                        m_stats.ssboUploadBytesThisFrame += bytes;
+                        batch.uploadedCount = static_cast<std::uint32_t>(runLen);
+                        batch.uploadedHash = contentHash;
+                        batch.resourceEpoch = m_resourceCacheEpoch;
+                    }
                 }
 
                 InstancedDrawItem idi;
                 idi.mesh = k0.mesh;
-                idi.instanceBuffer = nullptr; // 将绑定 m_autoInstanceBuffer
-                idi.firstInstance = firstInst;
+                idi.instanceBuffer = batch.buffer.Get();
+                idi.firstInstance = 0;
                 idi.instanceCount = static_cast<std::uint32_t>(runLen);
                 idi.matKey = k0.matKey;
                 idi.objectIdx = sharedObjIdx;
                 idi.shadingModel = k0.shadingModel;
                 idi.bucket = k0.bucket;
                 idi.castShadows = anyCastShadow;
-                idi.isAlphaMask = m_autoInstCandidates[keys[runBegin].second].isAlphaMask;
+                idi.isAlphaMask = k0.isAlphaMask;
                 idi.isAutoInstanced = true;
                 idi.worldBounds = mergedBounds;
                 m_stats.autoInstancedInstances += static_cast<std::uint32_t>(runLen);
                 m_instancedDraws.push_back(idi);
             } else {
                 for (std::size_t r = runBegin; r < runEnd; ++r) {
-                    m_opaqueDraws.push_back(m_autoInstCandidates[keys[r].second]);
+                    emitSingleFromCand(m_autoInstCandidates[order[r]]);
                 }
             }
             runBegin = runEnd;
         }
     } else {
-        m_opaqueDraws.insert(m_opaqueDraws.end(), m_autoInstCandidates.begin(), m_autoInstCandidates.end());
+        for (const auto& c : m_autoInstCandidates) {
+            emitSingleFromCand(c);
+        }
     }
 
     // 7C. 收集显式 InstancedMeshComponent
@@ -2834,24 +3064,28 @@ void SceneRenderer::RenderScene(
     m_recordingMainCmd = true;
     m_renderCmd->beginTimerQuery(tfSlot.total);
 
-    // 10. Pass 1 前集中上传全部帧缓冲（ObjectSSBO / BoneSSBO / AutoInstVB / DebugVB / ParticleVB / UiVB）
+    // 10. Pass 1 前集中上传全部发生变化的帧缓冲（ObjectSSBO / BoneSSBO / DebugVB / ParticleVB / UiVB）
     if (!m_frameObjects.empty()) {
         const std::size_t bytes = m_frameObjects.size() * sizeof(ObjectGpuData);
-        m_renderCmd->writeBuffer(m_objectSsbo, m_frameObjects.data(), bytes);
-        ++m_stats.gpuUploadsThisFrame;
-        m_stats.ssboUploadBytesThisFrame += bytes;
+        const std::uint64_t objHash = HashMaterialUniformTail(m_frameObjects.data(), bytes);
+        if (m_frameObjects.size() != m_lastObjectSsboCount || objHash != m_lastObjectSsboHash) {
+            m_renderCmd->writeBuffer(m_objectSsbo, m_frameObjects.data(), bytes);
+            m_lastObjectSsboCount = m_frameObjects.size();
+            m_lastObjectSsboHash = objHash;
+            ++m_stats.gpuUploadsThisFrame;
+            m_stats.ssboUploadBytesThisFrame += bytes;
+        }
     }
-    {
+    if (!m_frameBones.empty()) {
         const std::size_t bytes = m_frameBones.size() * sizeof(Mat4);
-        m_renderCmd->writeBuffer(m_boneSsbo, m_frameBones.data(), bytes);
-        ++m_stats.gpuUploadsThisFrame;
-        m_stats.ssboUploadBytesThisFrame += bytes;
-    }
-    if (!m_frameAutoInstances.empty()) {
-        const std::size_t bytes = m_frameAutoInstances.size() * sizeof(InstanceGpuData);
-        m_renderCmd->writeBuffer(m_autoInstanceBuffer, m_frameAutoInstances.data(), bytes);
-        ++m_stats.gpuUploadsThisFrame;
-        m_stats.ssboUploadBytesThisFrame += bytes;
+        const std::uint64_t boneHash = HashMaterialUniformTail(m_frameBones.data(), bytes);
+        if (m_frameBones.size() != m_lastBoneSsboCount || boneHash != m_lastBoneSsboHash) {
+            m_renderCmd->writeBuffer(m_boneSsbo, m_frameBones.data(), bytes);
+            m_lastBoneSsboCount = m_frameBones.size();
+            m_lastBoneSsboHash = boneHash;
+            ++m_stats.gpuUploadsThisFrame;
+            m_stats.ssboUploadBytesThisFrame += bytes;
+        }
     }
     if (totalDebugVerts > 0 && m_debugVertexBuffer) {
         if (debugDepthVerts > 0) {
@@ -3734,6 +3968,13 @@ void SceneRenderer::Shutdown() {
     m_textureCache.clear();
     m_totalTextureBytes = 0;
     m_totalMeshBytes = 0;
+    m_resourceCacheEpoch = 1;
+    m_lastObjectSsboCount = 0;
+    m_lastObjectSsboHash = 0;
+    m_lastBoneSsboCount = 0;
+    m_lastBoneSsboHash = 0;
+    m_entityRenderCache.clear();
+    m_persistentAutoBatches.clear();
     m_instanceBufferCache.clear();
     m_morphMeshCache.clear();
     m_meshCache.clear();

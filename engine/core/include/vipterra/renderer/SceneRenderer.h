@@ -306,6 +306,13 @@ private:
         bool isNormalMap = false,
         bool generateMips = true
     );
+    nvrhi::TextureHandle GetOrUploadTextureEx(
+        const std::string& key,
+        bool hwSrgb,
+        bool isNormalMap,
+        bool generateMips,
+        std::uint64_t** outFrameStamp
+    );
     nvrhi::BindingSetHandle GetOrCreateMaterialBindingSet(const MaterialTexKey& key);
     nvrhi::BindingSetHandle GetOrCreateTerrainBindingSet(const MaterialTexKey& key);
 
@@ -411,6 +418,64 @@ private:
     float m_cachedShadowOrthoSize = -1.0f;
     const World* m_cachedShadowWorldPtr = nullptr;
 
+    struct AutoInstCandidate {
+        const GpuMesh* mesh = nullptr;
+        MaterialTexKey matKey{};
+        std::uint64_t matHash = 0;
+        std::uint8_t shadingModel = 0;
+        std::uint8_t bucket = 0;
+        bool castShadows = true;
+        bool isAlphaMask = false;
+        std::uint64_t entityPacked = 0;
+        Mat4 worldMatrix{1.0f};
+        AABB worldBounds;
+        ObjectGpuData matTemplate{};
+    };
+
+    struct PersistentAutoBatchKey {
+        const GpuMesh* mesh = nullptr;
+        std::uint8_t shadingModel = 0;
+        std::uint8_t bucket = 0;
+        MaterialTexKey matKey{};
+        std::uint64_t matHash = 0;
+        bool operator==(const PersistentAutoBatchKey& o) const noexcept {
+            return mesh == o.mesh && shadingModel == o.shadingModel && bucket == o.bucket &&
+                   matKey == o.matKey && matHash == o.matHash;
+        }
+    };
+    struct PersistentAutoBatchKeyHash {
+        std::size_t operator()(const PersistentAutoBatchKey& k) const noexcept {
+            std::size_t h = std::hash<const void*>{}(k.mesh);
+            h ^= (static_cast<std::size_t>(k.shadingModel) << 8) ^ (static_cast<std::size_t>(k.bucket) << 16);
+            h ^= MaterialTexKeyHash{}(k.matKey) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+            h ^= std::hash<std::uint64_t>{}(k.matHash) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    struct PersistentAutoBatchEntry {
+        nvrhi::BufferHandle buffer;
+        std::size_t capacity = 0;
+        std::uint32_t uploadedCount = 0;
+        std::uint64_t uploadedHash = 0;
+        std::uint64_t lastUsedFrame = 0;
+        std::uint64_t resourceEpoch = 0;
+    };
+
+    struct EntityRenderCacheEntry {
+        std::uint32_t entityGen = 0;
+        const World* worldPtr = nullptr;
+        std::uint64_t assetGen = 0;
+        std::uint64_t resourceEpoch = 0;
+        std::uint64_t meshPathHash = 0;
+        PrimitiveMeshType primitive = PrimitiveMeshType::None;
+        std::uint64_t matHash = 0;
+        bool receiveShadows = true;
+        const GpuMesh* mesh = nullptr;
+        MaterialTexKey matKey{};
+        ObjectGpuData matTemplate{};
+        std::array<std::uint64_t*, 5> texFrameStamps{};
+    };
+
     // 可复用每帧收集容器（稳态零堆分配）
     std::vector<GpuVertex> m_vertexPackScratch;
     std::vector<ObjectGpuData> m_frameObjects;
@@ -419,11 +484,19 @@ private:
     std::vector<InstanceGpuData> m_frameAutoInstances;
     std::vector<DrawItem> m_opaqueDraws;
     std::vector<DrawItem> m_blendDraws;
-    std::vector<DrawItem> m_autoInstCandidates;
+    std::vector<AutoInstCandidate> m_autoInstCandidates;
     std::vector<InstancedDrawItem> m_instancedDraws;
     std::vector<TerrainDrawItem> m_terrainDraws;
     std::vector<ParticleVertex> m_frameParticleVerts;
     std::vector<ParticleDrawRange> m_frameParticleRanges;
+
+    std::uint64_t m_resourceCacheEpoch = 1;
+    std::vector<EntityRenderCacheEntry> m_entityRenderCache;
+    std::unordered_map<PersistentAutoBatchKey, PersistentAutoBatchEntry, PersistentAutoBatchKeyHash> m_persistentAutoBatches;
+    std::uint64_t m_lastObjectSsboHash = 0;
+    std::size_t m_lastObjectSsboCount = 0;
+    std::uint64_t m_lastBoneSsboHash = 0;
+    std::size_t m_lastBoneSsboCount = 0;
 
     struct GpuTimerFrame {
         nvrhi::TimerQueryHandle total;
