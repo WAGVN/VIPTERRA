@@ -189,10 +189,17 @@ void EngineApp::RestorePlayModeSnapshot() {
     m_audio.StopAll();
     m_physics.ResetBodies();
     m_scripts.ResetInstances();
+    m_particles.Clear();
+    m_ballistics.Clear();
+    m_navigation.Clear();
+    m_ai.Clear();
     if (m_playSnapshot.has_value()) {
-        m_world.RestoreSnapshot(*m_playSnapshot);
+        m_world.RestoreSnapshotMove(std::move(*m_playSnapshot));
         m_playSnapshot.reset();
     }
+    TransformSystem::UpdateAll(m_world);
+    m_physics.SyncBodies(m_world);
+    m_renderer.InvalidateShadowCascades();
 }
 
 void EngineApp::ShiftWorldOrigin(const Vec3& shiftDelta) {

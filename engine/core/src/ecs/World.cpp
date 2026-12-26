@@ -333,6 +333,31 @@ void World::RestoreSnapshot(const WorldSnapshot& snapshot) {
     BumpVersion();
 }
 
+void World::RestoreSnapshotMove(WorldSnapshot&& snapshot) {
+    m_slots = std::move(snapshot.slots);
+    m_freeIndices = std::move(snapshot.freeIndices);
+    m_aliveEntities = std::move(snapshot.aliveEntities);
+    m_uuidIndex = std::move(snapshot.uuidIndex);
+    m_version = snapshot.version + 1;
+
+    m_pools.clear();
+    m_activePools.clear();
+    m_overflowPools.clear();
+    m_pools.resize(snapshot.pools.size());
+    for (std::size_t i = 0; i < snapshot.pools.size(); ++i) {
+        if (snapshot.pools[i]) {
+            m_pools[i] = std::move(snapshot.pools[i]);
+            IComponentPool* raw = m_pools[i].get();
+            m_activePools.emplace_back(i, raw);
+            if (i >= 64) {
+                m_overflowPools.emplace_back(i, raw);
+            }
+        }
+    }
+    snapshot.pools.clear();
+    BumpVersion();
+}
+
 void World::CopyEntityFrom(const World& srcWorld, Entity src, Entity dst, bool preserveDstTag) {
     if (!srcWorld.IsAlive(src) || !IsAlive(dst)) return;
 

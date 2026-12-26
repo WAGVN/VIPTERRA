@@ -328,9 +328,10 @@ public:
         return pool ? pool->Size() : 0;
     }
 
-    /// 创建 / 恢复零 JSON 内存级快照
+    /// 创建 / 恢复零 JSON 内存级快照（支持移动语义免二次深拷贝）
     WorldSnapshot CreateSnapshot() const;
     void RestoreSnapshot(const WorldSnapshot& snapshot);
+    void RestoreSnapshotMove(WorldSnapshot&& snapshot);
 
     /// 从源世界将单个实体的全部非层级组件复制到目标世界实体（用于预制体模板实例化）
     void CopyEntityFrom(const World& srcWorld, Entity src, Entity dst, bool preserveDstTag = true);

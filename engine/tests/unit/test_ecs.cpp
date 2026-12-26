@@ -209,3 +209,29 @@ TEST_CASE("ECS-02: 可变与 const ForEach 零分配遍历与局部匹配") {
     CHECK(constCount == 200);
     CHECK(sumIntensity == doctest::Approx(200.0f * 2.0f + 50.0f * 1.0f));
 }
+
+TEST_CASE("PERS-02: 20k 实体 PlayMode 快照移动恢复免二次深拷贝") {
+    World world;
+    std::vector<Entity> ents;
+    ents.reserve(20000);
+    for (int i = 0; i < 20000; ++i) {
+        Entity e = world.CreateEntity("Ent_" + std::to_string(i));
+        world.GetComponent<TransformComponent>(e)->position = Vec3(static_cast<float>(i), 1.0f, 2.0f);
+        world.AddComponent<MeshRendererComponent>(e).primitive = PrimitiveMeshType::Cube;
+        ents.push_back(e);
+    }
+
+    World::WorldSnapshot snap = world.CreateSnapshot();
+
+    // 模拟 PlayMode 运行期大量变更与销毁
+    for (int i = 0; i < 5000; ++i) {
+        world.GetComponent<TransformComponent>(ents[i])->position = Vec3(999.0f, -50.0f, 0.0f);
+        world.DestroyEntity(ents[10000 + i]);
+    }
+    CHECK(world.GetAliveEntities().size() == 15000u);
+
+    world.RestoreSnapshotMove(std::move(snap));
+    CHECK(world.GetAliveEntities().size() == 20000u);
+    CHECK(world.IsAlive(ents[12345]));
+    CHECK(world.GetComponent<TransformComponent>(ents[42])->position.x == doctest::Approx(42.0f));
+}
