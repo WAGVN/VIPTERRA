@@ -1600,9 +1600,6 @@ void VoxelWorld::RebuildChunkMeshes(
     const VoxelChunk* ch = GetChunk(cx, cz);
     if (!ch) return;
 
-    const bool wantCutout = (outCutout != nullptr);
-    const bool wantEmissive = (outEmissive != nullptr);
-
     // 3x3 邻接区块指针缓存 + 快速 BlockDef 直表查找
     const VoxelChunk* nbr[3][3]{};
     for (int dz = -1; dz <= 1; ++dz) {
@@ -1697,16 +1694,14 @@ void VoxelWorld::RebuildChunkMeshes(
             slice.minY = 255;
             slice.maxY = 0;
             slice.hasAnyBlock = false;
-            slice.builtWithCutout = wantCutout;
-            slice.builtWithEmissive = wantEmissive;
+            slice.builtWithCutout = true;
+            slice.builtWithEmissive = true;
             slice.valid = true;
             continue;
         }
 
         const bool needRebuild =
             !slice.valid ||
-            slice.builtWithCutout != wantCutout ||
-            slice.builtWithEmissive != wantEmissive ||
             ((effectiveDirtyMask & static_cast<std::uint16_t>(1u << sec)) != 0u);
 
         if (needRebuild) {
@@ -1737,13 +1732,14 @@ void VoxelWorld::RebuildChunkMeshes(
                         const Vec3 blockOrigin(static_cast<float>(lx), static_cast<float>(ly), static_cast<float>(lz));
                         const Vec3 blockCenter = blockOrigin + Vec3(0.5f);
 
-                        const bool isHighEmissive = (wantEmissive && def->lightEmission >= 10);
+                        // 始终按规范 5 路分类存入 sectionCache，确保 4 参/7 参重载共享缓存互不污染
+                        const bool isHighEmissive = (def->lightEmission >= 10);
                         std::vector<Vertex>* dstV = &slice.opaqueVerts;
                         std::vector<std::uint32_t>* dstI = &slice.opaqueIndices;
                         if (isHighEmissive) {
                             dstV = &slice.emissiveVerts;
                             dstI = &slice.emissiveIndices;
-                        } else if (wantCutout && def->cutout) {
+                        } else if (def->cutout) {
                             dstV = &slice.cutoutVerts;
                             dstI = &slice.cutoutIndices;
                         } else if (def->liquid) {
@@ -1796,10 +1792,6 @@ void VoxelWorld::RebuildChunkMeshes(
                                     const Vec3 b3 = blockOrigin + Vec3(0.15f, 0.90f, 0.85f);
                                     AppendVertexAOQuad(*dstV, *dstI, a0, a1, a2, a3, glm::normalize(Vec3(-1, 0, 1)), glm::normalize(Vec3(1, 0, 1)), uvMin, uvMax, baseCol, baseCol, baseCol, baseCol, 1, 1, 1, 1, cellMeta);
                                     AppendVertexAOQuad(*dstV, *dstI, b0, b1, b2, b3, glm::normalize(Vec3(1, 0, 1)), glm::normalize(Vec3(1, 0, -1)), uvMin, uvMax, baseCol, baseCol, baseCol, baseCol, 1, 1, 1, 1, cellMeta);
-                                    if (!wantCutout) {
-                                        AppendVertexAOQuad(*dstV, *dstI, a1, a0, a3, a2, glm::normalize(Vec3(1, 0, -1)), glm::normalize(Vec3(-1, 0, -1)), uvMin, uvMax, baseCol, baseCol, baseCol, baseCol, 1, 1, 1, 1, cellMeta);
-                                        AppendVertexAOQuad(*dstV, *dstI, b1, b0, b3, b2, glm::normalize(Vec3(-1, 0, -1)), glm::normalize(Vec3(-1, 0, 1)), uvMin, uvMax, baseCol, baseCol, baseCol, baseCol, 1, 1, 1, 1, cellMeta);
-                                    }
                                     break;
                                 }
                                 case BlockShape::Slab: {
@@ -1948,8 +1940,8 @@ void VoxelWorld::RebuildChunkMeshes(
                 }
             }
 
-            slice.builtWithCutout = wantCutout;
-            slice.builtWithEmissive = wantEmissive;
+            slice.builtWithCutout = true;
+            slice.builtWithEmissive = true;
             slice.valid = true;
         }
 
@@ -1959,7 +1951,7 @@ void VoxelWorld::RebuildChunkMeshes(
         }
     }
 
-    // 预估容量并拼接所有已缓存 Section 切片（零中间重分配）
+    // 预估容量并拼接所有已缓存 Section 切片（4 参重载未传 outCutout/outEmissive 时并入 outOpaque，不破坏缓存）
     std::size_t opV = 0, opI = 0, liqV = 0, liqI = 0, cutV = 0, cutI = 0, emV = 0, emI = 0, colV = 0, colI = 0;
     for (int sec = 0; sec < VoxelChunk::kSectionCount; ++sec) {
         const SectionMeshSlice& s = ch->sectionCache[static_cast<std::size_t>(sec)];
@@ -1970,7 +1962,9 @@ void VoxelWorld::RebuildChunkMeshes(
         emV += s.emissiveVerts.size();   emI += s.emissiveIndices.size();
         colV += s.collisionExtraVerts.size(); colI += s.collisionExtraIndices.size();
     }
-    outOpaque.vertices.reserve(opV); outOpaque.indices.reserve(opI);
+    const std::size_t extraOpV = (outCutout ? 0u : cutV) + (outEmissive ? 0u : emV);
+    const std::size_t extraOpI = (outCutout ? 0u : cutI) + (outEmissive ? 0u : emI);
+    outOpaque.vertices.reserve(opV + extraOpV); outOpaque.indices.reserve(opI + extraOpI);
     outLiquid.vertices.reserve(liqV); outLiquid.indices.reserve(liqI);
     if (outCutout) { outCutout->vertices.reserve(cutV); outCutout->indices.reserve(cutI); }
     if (outEmissive) { outEmissive->vertices.reserve(emV); outEmissive->indices.reserve(emI); }
@@ -1982,7 +1976,9 @@ void VoxelWorld::RebuildChunkMeshes(
         AppendMeshSlice(outOpaque, s.opaqueVerts, s.opaqueIndices);
         AppendMeshSlice(outLiquid, s.liquidVerts, s.liquidIndices);
         if (outCutout) AppendMeshSlice(*outCutout, s.cutoutVerts, s.cutoutIndices);
+        else AppendMeshSlice(outOpaque, s.cutoutVerts, s.cutoutIndices);
         if (outEmissive) AppendMeshSlice(*outEmissive, s.emissiveVerts, s.emissiveIndices);
+        else AppendMeshSlice(outOpaque, s.emissiveVerts, s.emissiveIndices);
         if (outCollision) AppendMeshSlice(*outCollision, s.collisionExtraVerts, s.collisionExtraIndices);
     }
 

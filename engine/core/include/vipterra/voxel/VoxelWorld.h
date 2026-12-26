@@ -311,9 +311,16 @@ struct VoxelChunk {
     }
 
     void MarkSectionDirty(int ly) noexcept {
+        if (ly < 0 || ly >= kSizeY) return;
         const int s = ly / kSectionHeight;
-        if (s >= 0 && s < kSectionCount) {
-            sectionDirtyMask = static_cast<std::uint16_t>(sectionDirtyMask | (1u << s));
+        const int sly = ly & (kSectionHeight - 1);
+        sectionDirtyMask = static_cast<std::uint16_t>(sectionDirtyMask | (1u << s));
+        // 竖直跨 Section 边界（sly == 0 或 15）会影响相邻 Section 暴露面与平滑 AO
+        if (sly == 0 && s > 0) {
+            sectionDirtyMask = static_cast<std::uint16_t>(sectionDirtyMask | (1u << (s - 1)));
+        }
+        if (sly == (kSectionHeight - 1) && (s + 1) < kSectionCount) {
+            sectionDirtyMask = static_cast<std::uint16_t>(sectionDirtyMask | (1u << (s + 1)));
         }
         meshDirty = true;
     }

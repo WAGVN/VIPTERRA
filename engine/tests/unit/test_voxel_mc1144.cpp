@@ -293,3 +293,83 @@ TEST_CASE("VoxelWorld Performance - 零昼夜重建、渲染物理脏分离、�
 
     physics.Shutdown();
 }
+
+TEST_CASE("VOX-01 & VOX-02 - Section 竖直边界标脏与 4 参/7 参 RebuildChunkMeshes 缓存隔离") {
+    auto countNormalVerts = [](const MeshData& m, const Vec3& dir) {
+        int c = 0;
+        for (const auto& v : m.vertices) {
+            if (glm::dot(v.normal, dir) > 0.9f) ++c;
+        }
+        return c;
+    };
+
+    // 1. y=15 (Section 0) 与 y=16 (Section 1) 边界删除/添加不透明方块
+    {
+        VoxelWorld voxels;
+        AssetManager assets;
+        World world;
+        voxels.BuildDefaultAtlas(assets);
+        voxels.SetBlock(5, 15, 5, 1);
+        voxels.SetBlock(5, 16, 5, 1);
+        voxels.SyncToWorld(world, assets);
+
+        VoxelChunk* ch = voxels.GetChunk(0, 0);
+        REQUIRE(ch != nullptr);
+        CHECK(ch->sectionCache[1].opaqueVerts.size() == 20u);
+
+        // 删除 y=15 后，Section 0 与 Section 1 都应标脏，y=16 露出底面 (24 verts, 4 downVerts)
+        voxels.SetBlock(5, 15, 5, kBlockAir);
+        CHECK((ch->sectionDirtyMask & 0x03u) == 0x03u);
+        voxels.SyncToWorld(world, assets);
+
+        MeshData opaque, liquid, cutout, collision, emissive;
+        voxels.RebuildChunkMeshes(0, 0, opaque, liquid, &cutout, &collision, &emissive);
+        CHECK(opaque.vertices.size() == 24u);
+        CHECK(opaque.indices.size() == 36u);
+        CHECK(countNormalVerts(opaque, Vec3(0.0f, -1.0f, 0.0f)) == 4);
+
+        // 与强制 MarkAllSectionsDirty 结果完全一致
+        ch->MarkAllSectionsDirty();
+        MeshData forcedOp, forcedLiq, forcedCut, forcedCol, forcedEm;
+        voxels.RebuildChunkMeshes(0, 0, forcedOp, forcedLiq, &forcedCut, &forcedCol, &forcedEm);
+        CHECK(opaque.vertices.size() == forcedOp.vertices.size());
+        CHECK(countNormalVerts(opaque, Vec3(0.0f, -1.0f, 0.0f)) == countNormalVerts(forcedOp, Vec3(0.0f, -1.0f, 0.0f)));
+    }
+
+    // 2. y=31 (Section 1) 与 y=32 (Section 2) 边界：液体 + 透明玻璃 + 跨 4 参调用不污染缓存
+    {
+        VoxelWorld voxels;
+        AssetManager assets;
+        World world;
+        voxels.BuildDefaultAtlas(assets);
+        voxels.SetBlock(6, 31, 6, 1); // 石头在 y=31
+        voxels.SetBlock(6, 32, 6, 1); // 石头在 y=32
+        voxels.SetBlock(8, 31, 8, 8); // 水在 y=31
+        voxels.SetBlock(8, 32, 8, 8); // 水在 y=32
+        voxels.SetBlock(10, 31, 10, 19); // 十字草 (cutout) 在 y=31
+        voxels.SyncToWorld(world, assets);
+
+        VoxelChunk* ch = voxels.GetChunk(0, 0);
+        REQUIRE(ch != nullptr);
+
+        // 4 参数重载调用后，sectionCache 标志仍保持规范 true，不触发隐性全重建
+        MeshData op4, liq4;
+        voxels.RebuildChunkMeshes(0, 0, op4, liq4);
+        CHECK(ch->sectionCache[1].builtWithCutout);
+        CHECK(ch->sectionCache[1].builtWithEmissive);
+        CHECK(op4.vertices.size() > 20u); // 包含并入的 cutout 十字草
+
+        // 删除 y=32 的石头与水，Section 1 必须标脏并露出 y=31 的顶面
+        voxels.SetBlock(6, 32, 6, kBlockAir);
+        voxels.SetBlock(8, 32, 8, kBlockAir);
+        CHECK((ch->sectionDirtyMask & (1u << 1)) != 0u);
+        CHECK((ch->sectionDirtyMask & (1u << 2)) != 0u);
+        voxels.SyncToWorld(world, assets);
+
+        MeshData op7, liq7, cut7, col7, em7;
+        voxels.RebuildChunkMeshes(0, 0, op7, liq7, &cut7, &col7, &em7);
+        CHECK(countNormalVerts(op7, Vec3(0.0f, 1.0f, 0.0f)) == 4);
+        CHECK(countNormalVerts(liq7, Vec3(0.0f, 1.0f, 0.0f)) == 4);
+        CHECK(!cut7.vertices.empty());
+    }
+}
