@@ -1212,6 +1212,17 @@ void SceneRenderer::OnWorldOriginShifted(const Vec3&, const glm::dvec3&) {
     ++m_resourceCacheEpoch;
 }
 
+void SceneRenderer::NotifyFrameTimeMs(float wallFrameMs) noexcept {
+    if (wallFrameMs <= 0.0f) return;
+    m_lastWallFrameMs = wallFrameMs;
+    if (!m_hasWallFrameSample) {
+        m_smoothedWallFrameMs = wallFrameMs;
+        m_hasWallFrameSample = true;
+    } else {
+        m_smoothedWallFrameMs = m_smoothedWallFrameMs * 0.60f + wallFrameMs * 0.40f;
+    }
+}
+
 void SceneRenderer::InvalidatePassBindingSets() {
     m_ssaoBs = nullptr;
     m_blurBs = nullptr;
@@ -1357,6 +1368,27 @@ bool SceneRenderer::CreateOutputTargets(std::uint32_t width, std::uint32_t heigh
 bool SceneRenderer::CreateSceneTargets(std::uint32_t width, std::uint32_t height) {
     InvalidatePassBindingSets();
     InvalidateShadowCascades();
+
+    if (m_initialized) {
+        const std::uint64_t retireAt = m_renderFrameIndex + VulkanContext::kMaxFramesInFlight + 1u;
+        auto retireTex = [&](nvrhi::TextureHandle& t) {
+            if (t) m_retiredTextures.push_back({retireAt, std::move(t)});
+        };
+        retireTex(m_mainDepthTex);
+        retireTex(m_viewNormalTex);
+        retireTex(m_hdrColorTex);
+        retireTex(m_ssaoRawTex);
+        retireTex(m_ssaoBlurTex);
+        retireTex(m_bloomTexA);
+        retireTex(m_bloomTexB);
+        m_depthNormalFb = nullptr;
+        m_hdrFb = nullptr;
+        m_ssaoRawFb = nullptr;
+        m_ssaoBlurFb = nullptr;
+        m_bloomFbA = nullptr;
+        m_bloomFbB = nullptr;
+    }
+
     m_sceneWidth = std::max(2u, width);
     m_sceneHeight = std::max(2u, height);
 
@@ -1931,31 +1963,40 @@ void SceneRenderer::RenderScene(
         tfSlot.active = false;
     }
 
-    // 2. 动态分辨率缩放（±10% 死区，仅在定量整数像素变化时重建场景目标）
+    // 2. 动态分辨率缩放（基于完整墙钟帧耗时 + 非对称滞回 [0.85x, 1.12x] + 最小 8 帧驻留）
     const float maxUserScale = std::clamp(m_settings.renderScale, 0.5f, 1.0f);
     if (m_settings.enableDynamicResolution) {
-        const float sampleMs = (m_lastGpuTimings.total > 0.05f) ? m_lastGpuTimings.total : m_smoothedFrameMs;
+        ++m_dynResDwellFrames;
+        const float cpuOrWallMs = m_hasWallFrameSample ? m_smoothedWallFrameMs : m_smoothedFrameMs;
+        const float sampleMs = std::max(cpuOrWallMs, m_lastGpuTimings.total);
         const float targetMs = std::max(4.0f, m_settings.targetFrameMs);
-        if (sampleMs > targetMs * 1.10f) {
-            m_effectiveRenderScale = std::max(0.5f, m_effectiveRenderScale - 0.05f);
-        } else if (sampleMs < targetMs * 0.90f) {
-            m_effectiveRenderScale = std::min(maxUserScale, m_effectiveRenderScale + 0.025f);
+        if (m_dynResDwellFrames >= 8u) {
+            if (sampleMs > targetMs * 1.12f && m_effectiveRenderScale > 0.5f) {
+                m_effectiveRenderScale = std::max(0.5f, m_effectiveRenderScale - 0.05f);
+                m_dynResDwellFrames = 0u;
+            } else if (sampleMs < targetMs * 0.85f && m_effectiveRenderScale < maxUserScale) {
+                m_effectiveRenderScale = std::min(maxUserScale, m_effectiveRenderScale + 0.025f);
+                m_dynResDwellFrames = 0u;
+            }
         }
         m_effectiveRenderScale = std::clamp(m_effectiveRenderScale, 0.5f, maxUserScale);
     } else {
         m_effectiveRenderScale = maxUserScale;
+        m_dynResDwellFrames = 8u;
     }
 
     const std::uint32_t desiredSceneW = std::max(2u, (static_cast<std::uint32_t>(std::lround(m_outputWidth * m_effectiveRenderScale)) + 1u) & ~1u);
     const std::uint32_t desiredSceneH = std::max(2u, (static_cast<std::uint32_t>(std::lround(m_outputHeight * m_effectiveRenderScale)) + 1u) & ~1u);
     if (desiredSceneW != m_sceneWidth || desiredSceneH != m_sceneHeight) {
         if (!CreateSceneTargets(desiredSceneW, desiredSceneH)) return;
+        ++m_totalDynamicResRebuilds;
     }
 
     m_stats = {};
     m_stats.gpuUploadsThisFrame = m_pendingExternalGpuUploads;
     m_pendingExternalGpuUploads = 0;
     m_stats.effectiveRenderScale = m_effectiveRenderScale;
+    m_stats.dynamicResRebuildCount = m_totalDynamicResRebuilds;
     m_stats.viewportWidth = m_outputWidth;
     m_stats.viewportHeight = m_outputHeight;
     m_stats.pendingRetiredResources = static_cast<std::uint32_t>(
@@ -3917,6 +3958,12 @@ void SceneRenderer::Shutdown() {
     m_totalTextureBytes = 0;
     m_totalMeshBytes = 0;
     m_resourceCacheEpoch = 1;
+    m_dynResDwellFrames = 8u;
+    m_totalDynamicResRebuilds = 0u;
+    m_hasWallFrameSample = false;
+    m_smoothedWallFrameMs = 16.67f;
+    m_lastWallFrameMs = 16.67f;
+    m_effectiveRenderScale = 1.0f;
     m_lastObjectSsboCount = 0;
     m_lastObjectSsboHash = 0;
     m_lastBoneSsboCount = 0;

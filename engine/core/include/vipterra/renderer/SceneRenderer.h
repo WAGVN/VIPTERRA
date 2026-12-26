@@ -74,6 +74,9 @@ public:
     void InvalidateShadowCascades();
     void OnWorldOriginShifted(const Vec3& shiftDelta, const glm::dvec3& totalOriginOffset);
 
+    /// 上报完整上一帧墙钟耗时（含模拟/脚本/流式），驱动动态分辨率滞回缩放
+    void NotifyFrameTimeMs(float wallFrameMs) noexcept;
+
     /// 原地更新同尺寸 RGBA8 纹理像素内容（尺寸与格式一致时不重建纹理与 BindingSet）
     void UpdateTextureInPlace(const std::string& key, const ImageDataRGBA8& img, bool hwSrgb);
 
@@ -338,6 +341,11 @@ private:
     std::uint32_t m_shadowLayerResolution = 1024;
     float m_effectiveRenderScale = 1.0f;
     float m_smoothedFrameMs = 16.67f;
+    float m_lastWallFrameMs = 16.67f;
+    float m_smoothedWallFrameMs = 16.67f;
+    bool m_hasWallFrameSample = false;
+    std::uint32_t m_dynResDwellFrames = 8u;
+    std::uint32_t m_totalDynamicResRebuilds = 0u;
 
     nvrhi::Format m_hdrFormat = nvrhi::Format::RGBA16_FLOAT;
     nvrhi::Format m_normalFormat = nvrhi::Format::R10G10B10A2_UNORM;

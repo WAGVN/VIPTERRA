@@ -208,6 +208,7 @@ void EngineApp::ShiftWorldOrigin(const Vec3& shiftDelta) {
 
 bool EngineApp::TickFrame(float fixedDtOverride) {
     if (!m_initialized || m_quitRequested) return false;
+    const auto frameWallStart = std::chrono::steady_clock::now();
     FrameProfiler::Instance().BeginFrame();
 
     m_window.PollEvents();
@@ -416,6 +417,8 @@ bool EngineApp::TickFrame(float fixedDtOverride) {
     if ((m_executedFrames % 60u) == 0u && m_assets.GetTotalCpuBytes() > (256ull * 1024ull * 1024ull)) {
         m_assets.EvictUnused(192ull * 1024ull * 1024ull);
     }
+    const float wallMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - frameWallStart).count();
+    m_renderer.NotifyFrameTimeMs(wallMs);
     FrameProfiler::Instance().EndFrame();
 
     if (m_config.maxFrames > 0 && m_executedFrames >= m_config.maxFrames) {

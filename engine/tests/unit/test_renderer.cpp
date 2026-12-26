@@ -846,3 +846,67 @@ TEST_CASE("REN-04: 精确 IEC sRGB LUT、零 Mip0 拷贝与 Worker 预生成 Mip
     renderer.Shutdown();
     ctx.Shutdown();
 }
+
+TEST_CASE("REN-05: 完整帧耗时驱动动态分辨率滞回与最小驻留帧数防抖") {
+    VulkanContextConfig cfg;
+    cfg.headless = true;
+    cfg.enableValidation = true;
+    VulkanContext ctx;
+    REQUIRE(ctx.Initialize(nullptr, cfg));
+    AssetManager assets;
+    SceneRenderer renderer;
+    REQUIRE(renderer.Initialize(&ctx, &assets, 640, 360));
+
+    renderer.GetSettings().enableDynamicResolution = true;
+    renderer.GetSettings().targetFrameMs = 16.67f;
+
+    World world;
+    Entity cam = world.CreateEntity("Cam");
+    world.GetComponent<TransformComponent>(cam)->position = {0.0f, 0.0f, 5.0f};
+    world.AddComponent<CameraComponent>(cam).isPrimary = true;
+    Entity cube = world.CreateEntity("Cube");
+    world.AddComponent<MeshRendererComponent>(cube).primitive = PrimitiveMeshType::Cube;
+    TransformSystem::UpdateAll(world);
+
+    // 1. 持续高墙钟耗时（模拟脚本/CPU 瓶颈）：24 帧内受 8 帧最小驻留限制，最多降档/重建 <= 3 次
+    for (int f = 0; f < 24; ++f) {
+        renderer.NotifyFrameTimeMs(30.0f);
+        renderer.RenderScene(world);
+    }
+    const float loweredScale = renderer.GetStats().effectiveRenderScale;
+    const std::uint32_t rebuildsAfterDrop = renderer.GetStats().dynamicResRebuildCount;
+    CHECK(loweredScale < 1.0f);
+    CHECK(rebuildsAfterDrop >= 1u);
+    CHECK(rebuildsAfterDrop <= 3u);
+
+    // 2. 先喂入 6 帧目标帧时 16.0ms 使 EMA 回到死区，再连续 16 帧死区 (17.0ms) 不得触发任何重建
+    for (int f = 0; f < 6; ++f) {
+        renderer.NotifyFrameTimeMs(16.0f);
+        renderer.RenderScene(world);
+    }
+    const float deadbandScale = renderer.GetStats().effectiveRenderScale;
+    const std::uint32_t deadbandRebuilds = renderer.GetStats().dynamicResRebuildCount;
+    for (int f = 0; f < 16; ++f) {
+        renderer.NotifyFrameTimeMs(17.0f);
+        renderer.RenderScene(world);
+    }
+    CHECK(renderer.GetStats().dynamicResRebuildCount == deadbandRebuilds);
+    CHECK(renderer.GetStats().effectiveRenderScale == doctest::Approx(deadbandScale));
+
+    // 3. 持续低耗时 (8.0ms) 24 帧：分辨率逐步回升
+    for (int f = 0; f < 24; ++f) {
+        renderer.NotifyFrameTimeMs(8.0f);
+        renderer.RenderScene(world);
+    }
+    CHECK(renderer.GetStats().effectiveRenderScale > loweredScale);
+
+    // 多帧后延迟退休队列必须清空，且零 Vulkan 验证错误
+    for (int f = 0; f < 5; ++f) {
+        renderer.RenderScene(world);
+    }
+    CHECK(renderer.GetStats().pendingRetiredResources == 0u);
+    CHECK(ctx.GetValidationErrorCount() == 0);
+
+    renderer.Shutdown();
+    ctx.Shutdown();
+}
