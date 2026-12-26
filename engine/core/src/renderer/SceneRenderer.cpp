@@ -2627,6 +2627,7 @@ void SceneRenderer::RenderScene(
         for (std::size_t i = 1; i < m_autoInstCandidates.size(); ++i) {
             const auto& ci = m_autoInstCandidates[i];
             if (ci.mesh != cFirst.mesh || ci.shadingModel != cFirst.shadingModel || ci.bucket != cFirst.bucket ||
+                ci.castShadows != cFirst.castShadows ||
                 ci.matHash != cFirst.matHash || ci.matKey.sampler != cFirst.matKey.sampler || ci.matKey.tex != cFirst.matKey.tex) {
                 allSameKey = false;
                 break;
@@ -2639,6 +2640,7 @@ void SceneRenderer::RenderScene(
                 if (a.mesh != b.mesh) return a.mesh < b.mesh;
                 if (a.shadingModel != b.shadingModel) return a.shadingModel < b.shadingModel;
                 if (a.bucket != b.bucket) return a.bucket < b.bucket;
+                if (a.castShadows != b.castShadows) return a.castShadows < b.castShadows;
                 if (a.matKey.sampler != b.matKey.sampler) return a.matKey.sampler < b.matKey.sampler;
                 if (a.matKey.tex != b.matKey.tex) return a.matKey.tex < b.matKey.tex;
                 return a.matHash < b.matHash;
@@ -2652,6 +2654,7 @@ void SceneRenderer::RenderScene(
             while (runEnd < order.size()) {
                 const auto& kr = m_autoInstCandidates[order[runEnd]];
                 if (kr.mesh != k0.mesh || kr.shadingModel != k0.shadingModel || kr.bucket != k0.bucket ||
+                    kr.castShadows != k0.castShadows ||
                     kr.matKey.sampler != k0.matKey.sampler || kr.matKey.tex != k0.matKey.tex || kr.matHash != k0.matHash) {
                     break;
                 }
@@ -2682,7 +2685,7 @@ void SceneRenderer::RenderScene(
                     mixHash(&c.worldMatrix, sizeof(c.worldMatrix));
                 }
 
-                const PersistentAutoBatchKey bKey{k0.mesh, k0.shadingModel, k0.bucket, k0.matKey, k0.matHash};
+                const PersistentAutoBatchKey bKey{k0.mesh, k0.shadingModel, k0.bucket, k0.castShadows, k0.matKey, k0.matHash};
                 auto& batch = m_persistentAutoBatches[bKey];
                 batch.lastUsedFrame = m_renderFrameIndex;
                 const bool cacheHit = batch.buffer &&

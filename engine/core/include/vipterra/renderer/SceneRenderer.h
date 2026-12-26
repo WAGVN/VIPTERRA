@@ -437,17 +437,20 @@ private:
         const GpuMesh* mesh = nullptr;
         std::uint8_t shadingModel = 0;
         std::uint8_t bucket = 0;
+        bool castShadows = true;
         MaterialTexKey matKey{};
         std::uint64_t matHash = 0;
         bool operator==(const PersistentAutoBatchKey& o) const noexcept {
             return mesh == o.mesh && shadingModel == o.shadingModel && bucket == o.bucket &&
-                   matKey == o.matKey && matHash == o.matHash;
+                   castShadows == o.castShadows && matKey == o.matKey && matHash == o.matHash;
         }
     };
     struct PersistentAutoBatchKeyHash {
         std::size_t operator()(const PersistentAutoBatchKey& k) const noexcept {
             std::size_t h = std::hash<const void*>{}(k.mesh);
-            h ^= (static_cast<std::size_t>(k.shadingModel) << 8) ^ (static_cast<std::size_t>(k.bucket) << 16);
+            h ^= (static_cast<std::size_t>(k.shadingModel) << 8) ^
+                 (static_cast<std::size_t>(k.bucket) << 16) ^
+                 (static_cast<std::size_t>(k.castShadows) << 24);
             h ^= MaterialTexKeyHash{}(k.matKey) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
             h ^= std::hash<std::uint64_t>{}(k.matHash) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
             return h;

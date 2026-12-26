@@ -720,3 +720,70 @@ TEST_CASE("REN-06: 实体渲染句柄缓存与持久静态合批稳态零 SSBO �
     renderer.Shutdown();
     ctx.Shutdown();
 }
+
+TEST_CASE("REN-02: 自动合批按 castShadows 分组，非投影实例不得被同组投影实例传染") {
+    VulkanContextConfig cfg;
+    cfg.headless = true;
+    cfg.enableValidation = true;
+    VulkanContext ctx;
+    REQUIRE(ctx.Initialize(nullptr, cfg));
+    AssetManager assets;
+    SceneRenderer renderer;
+    REQUIRE(renderer.Initialize(&ctx, &assets, 320, 180));
+
+    World world;
+    Entity cam = world.CreateEntity("Cam");
+    world.GetComponent<TransformComponent>(cam)->position = {0.0f, 9.0f, 12.0f};
+    world.GetComponent<TransformComponent>(cam)->SetEulerDegrees({-38.0f, 0.0f, 0.0f});
+    world.AddComponent<CameraComponent>(cam).isPrimary = true;
+
+    Entity sun = world.CreateEntity("Sun");
+    world.GetComponent<TransformComponent>(sun)->SetEulerDegrees({-75.0f, 0.0f, 0.0f});
+    auto& sl = world.AddComponent<LightComponent>(sun);
+    sl.type = LightType::Directional;
+    sl.intensity = 4.5f;
+    sl.castShadows = true;
+
+    Entity ground = world.CreateEntity("Ground");
+    world.GetComponent<TransformComponent>(ground)->scale = {24.0f, 1.0f, 24.0f};
+    auto& gmr = world.AddComponent<MeshRendererComponent>(ground);
+    gmr.primitive = PrimitiveMeshType::Plane;
+    gmr.material.baseColorFactor = Vec4(0.85f, 0.85f, 0.85f, 1.0f);
+    gmr.castShadows = false;
+    gmr.receiveShadows = true;
+
+    // 仅 1 个投射阴影的立方体，先测基线 shadowDrawCalls
+    Entity caster = world.CreateEntity("CubeCaster");
+    world.GetComponent<TransformComponent>(caster)->position = {-3.5f, 2.0f, 0.0f};
+    auto& cmr = world.AddComponent<MeshRendererComponent>(caster);
+    cmr.primitive = PrimitiveMeshType::Cube;
+    cmr.material.baseColorFactor = Vec4(0.8f, 0.3f, 0.2f, 1.0f);
+    cmr.castShadows = true;
+
+    TransformSystem::UpdateAll(world);
+    renderer.InvalidateShadowCascades();
+    renderer.RenderScene(world);
+    const std::uint32_t baseShadowDraws = renderer.GetStats().shadowDrawCalls;
+    CHECK(baseShadowDraws > 0u);
+
+    // 再添加 5 个同网格同材质但 castShadows=false 的立方体
+    for (int i = 0; i < 5; ++i) {
+        Entity nc = world.CreateEntity("NonCaster_" + std::to_string(i));
+        world.GetComponent<TransformComponent>(nc)->position = {-1.0f + static_cast<float>(i) * 1.5f, 2.0f, 0.0f};
+        auto& nmr = world.AddComponent<MeshRendererComponent>(nc);
+        nmr.primitive = PrimitiveMeshType::Cube;
+        nmr.material.baseColorFactor = Vec4(0.8f, 0.3f, 0.2f, 1.0f);
+        nmr.castShadows = false;
+    }
+    TransformSystem::UpdateAll(world);
+    renderer.InvalidateShadowCascades();
+    renderer.RenderScene(world);
+
+    // 5 个非投影实例独立合批且不增加任何阴影 DrawCall
+    CHECK(renderer.GetStats().autoInstancedInstances == 5u);
+    CHECK(renderer.GetStats().shadowDrawCalls == baseShadowDraws);
+    CHECK(ctx.GetValidationErrorCount() == 0);
+
+    renderer.Shutdown();
+    ctx.Shutdown();
+}
