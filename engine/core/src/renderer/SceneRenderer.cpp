@@ -12,6 +12,7 @@
 
 #include "vipterra/renderer/SceneRenderer.h"
 #include "vipterra/animation/AnimationSystem.h"
+#include "vipterra/asset/AssetPipeline.h"
 #include "vipterra/asset/HdriLoader.h"
 #include "vipterra/core/FileSystem.h"
 #include "vipterra/core/Log.h"
@@ -1333,6 +1334,56 @@ void SceneRenderer::InvalidateTexture(const std::string& key) {
         ++m_resourceCacheEpoch;
         RetireBindingSetsForCacheReset();
     }
+}
+
+bool SceneRenderer::UploadVtexTexture(const std::string& key, const VtexAsset& vtex) {
+    if (!m_initialized || !m_device || key.empty() || vtex.width == 0 || vtex.height == 0 || vtex.mips.empty()) {
+        return false;
+    }
+    nvrhi::Format fmt = nvrhi::Format::BC7_UNORM_SRGB;
+    bool hwSrgb = true;
+    switch (vtex.format) {
+        case VtexFormat::BC1_UNORM:      fmt = nvrhi::Format::BC1_UNORM;      hwSrgb = false; break;
+        case VtexFormat::BC1_UNORM_SRGB: fmt = nvrhi::Format::BC1_UNORM_SRGB; hwSrgb = true;  break;
+        case VtexFormat::BC5_UNORM:      fmt = nvrhi::Format::BC5_UNORM;      hwSrgb = false; break;
+        case VtexFormat::BC7_UNORM:      fmt = nvrhi::Format::BC7_UNORM;      hwSrgb = false; break;
+        case VtexFormat::BC7_UNORM_SRGB: fmt = nvrhi::Format::BC7_UNORM_SRGB; hwSrgb = true;  break;
+    }
+
+    InvalidateTexture(key);
+
+    nvrhi::TextureDesc td;
+    td.width = vtex.width;
+    td.height = vtex.height;
+    td.mipLevels = static_cast<std::uint32_t>(vtex.mips.size());
+    td.format = fmt;
+    td.initialState = nvrhi::ResourceStates::ShaderResource;
+    td.keepInitialState = true;
+    td.debugName = key.c_str();
+
+    nvrhi::TextureHandle tex = m_device->createTexture(td);
+    if (!tex) return false;
+
+    EnsureUploadCmdOpen();
+    for (std::uint32_t m = 0; m < static_cast<std::uint32_t>(vtex.mips.size()); ++m) {
+        const auto& mip = vtex.mips[m];
+        if (mip.offset + mip.byteSize > vtex.data.size()) return false;
+        m_uploadCmd->writeTexture(tex, 0, m, vtex.data.data() + mip.offset, mip.rowPitch);
+    }
+    FlushUploadCmd();
+
+    const TextureCacheKey ck{key, hwSrgb, vtex.mips.size() > 1u};
+    CachedTextureEntry entry;
+    entry.texture = tex;
+    entry.format = fmt;
+    entry.width = vtex.width;
+    entry.height = vtex.height;
+    entry.approxBytes = vtex.data.size();
+    entry.lastUsedFrame = m_renderFrameIndex;
+    m_totalTextureBytes += entry.approxBytes;
+    m_textureCache[ck] = std::move(entry);
+    ++m_resourceCacheEpoch;
+    return true;
 }
 
 void SceneRenderer::UpdateTextureInPlace(const std::string& key, const ImageDataRGBA8& img, bool hwSrgb) {

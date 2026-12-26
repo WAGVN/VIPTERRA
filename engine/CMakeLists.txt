@@ -135,6 +135,16 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/main_runtime.cpp")
 endif()
 
 # ==============================================================================
+# 离线资产烘焙与区域检查工具：vipterra_cook（零 ImGui / 编辑器依赖）
+# ==============================================================================
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/vipterra_cook.cpp")
+    add_executable(vipterra_cook "${CMAKE_CURRENT_SOURCE_DIR}/tools/vipterra_cook.cpp")
+    vipterra_configure_target(vipterra_cook)
+    target_link_libraries(vipterra_cook PRIVATE vipterra_core)
+    set_target_properties(vipterra_cook PROPERTIES FOLDER "Tools")
+endif()
+
+# ==============================================================================
 # 自动化测试体系（doctest + CTest）
 # ==============================================================================
 if(VIPTERRA_BUILD_TESTS)

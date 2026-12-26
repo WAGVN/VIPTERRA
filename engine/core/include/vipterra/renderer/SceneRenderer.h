@@ -29,6 +29,8 @@
 
 namespace vipterra {
 
+struct VtexAsset;
+
 class SceneRenderer {
 public:
     SceneRenderer() = default;
@@ -80,6 +82,9 @@ public:
 
     /// 原地更新同尺寸 RGBA8 纹理像素内容（尺寸与格式一致时不重建纹理与 BindingSet）
     void UpdateTextureInPlace(const std::string& key, const ImageDataRGBA8& img, bool hwSrgb);
+
+    /// 上传已烘焙的 .vtex BC1/BC5/BC7 块压缩纹理（支持按需 Mip 切片）
+    bool UploadVtexTexture(const std::string& key, const VtexAsset& vtex);
 
     /// 原地更新单通道 R8_UNORM 字体字形图集纹理（节省 75% 显存与上传带宽）
     void UpdateAlpha8TextureInPlace(

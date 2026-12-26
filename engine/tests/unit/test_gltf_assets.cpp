@@ -6,11 +6,19 @@
 #include <doctest/doctest.h>
 
 #include "vipterra/asset/AssetManager.h"
+#include "vipterra/asset/AssetPipeline.h"
 #include "vipterra/asset/GltfLoader.h"
 #include "vipterra/asset/HdriLoader.h"
 #include "vipterra/asset/ProceduralAudio.h"
 #include "vipterra/asset/ProceduralMesh.h"
 #include "vipterra/core/FileSystem.h"
+#include "vipterra/renderer/SceneRenderer.h"
+#include "vipterra/rhi/VulkanContext.h"
+
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 
 using namespace vipterra;
 
@@ -174,4 +182,119 @@ TEST_CASE("Assets - 按需图元、EvictUnused 淘汰与 glTF 零拷贝别名共
 
     std::error_code ec;
     fs::remove_all("test_output", ec);
+}
+
+TEST_CASE("T3-04: 离线资产烘焙 (.vtex BC1/BC5/BC7, QEM LOD .vmesh, AssetDependencyGraph & vipterra_cook)") {
+    namespace fs = std::filesystem;
+    const fs::path rootDir = fs::temp_directory_path() / "vipterra_test_t3_04";
+    std::error_code ec;
+    fs::remove_all(rootDir, ec);
+    fs::create_directories(rootDir, ec);
+
+    // 1. 构造 64x64 渐变 RGBA8 纹理，分别烘焙为 BC1 / BC5 / BC7 .vtex，验证压缩比、PSNR 与按需 Mip 流送
+    ImageDataRGBA8 srcTex;
+    srcTex.width = 64;
+    srcTex.height = 64;
+    srcTex.srgb = true;
+    srcTex.pixels.resize(64u * 64u * 4u);
+    for (int y = 0; y < 64; ++y) {
+        for (int x = 0; x < 64; ++x) {
+            const std::size_t idx = (static_cast<std::size_t>(y) * 64u + x) * 4u;
+            srcTex.pixels[idx + 0] = static_cast<std::uint8_t>(x * 4);
+            srcTex.pixels[idx + 1] = static_cast<std::uint8_t>(y * 4);
+            srcTex.pixels[idx + 2] = static_cast<std::uint8_t>((x + y) * 2);
+            srcTex.pixels[idx + 3] = 255u;
+        }
+    }
+
+    const std::string bc1Path = (rootDir / "grad_bc1.vtex").string();
+    const std::string bc5Path = (rootDir / "grad_bc5.vtex").string();
+    const std::string bc7Path = (rootDir / "grad_bc7.vtex").string();
+    REQUIRE(CookTextureToVtex(srcTex, VtexFormat::BC1_UNORM_SRGB, bc1Path, true));
+    REQUIRE(CookTextureToVtex(srcTex, VtexFormat::BC5_UNORM, bc5Path, true));
+    REQUIRE(CookTextureToVtex(srcTex, VtexFormat::BC7_UNORM_SRGB, bc7Path, true));
+
+    VtexAsset bc1, bc5, bc7, bc7StreamMip2;
+    REQUIRE(LoadVtexFile(bc1Path, bc1));
+    REQUIRE(LoadVtexFile(bc5Path, bc5));
+    REQUIRE(LoadVtexFile(bc7Path, bc7));
+    REQUIRE(LoadVtexMipRange(bc7Path, 2u, bc7StreamMip2));
+
+    CHECK(bc1.mips[0].byteSize == 2048u);
+    CHECK(bc7.mips[0].byteSize == 4096u);
+    CHECK(bc7StreamMip2.width == 16u);
+    CHECK(bc7StreamMip2.height == 16u);
+    CHECK(bc7StreamMip2.data.size() < bc7.data.size());
+
+    ImageDataRGBA8 decBc7;
+    REQUIRE(DecodeVtexMipToRgba8(bc7, 0u, decBc7));
+    double mse = 0.0;
+    for (std::size_t i = 0; i < srcTex.pixels.size(); ++i) {
+        const double d = static_cast<double>(srcTex.pixels[i]) - static_cast<double>(decBc7.pixels[i]);
+        mse += d * d;
+    }
+    mse /= static_cast<double>(srcTex.pixels.size());
+    const double psnr = (mse > 1e-6) ? (10.0 * std::log10((255.0 * 255.0) / mse)) : 99.0;
+    CHECK(psnr > 28.0);
+
+    // 验证真实 Vulkan GPU 上传 BC1/BC5/BC7 零验证错误
+    {
+        VulkanContext ctx;
+        VulkanContextConfig cfg;
+        cfg.headless = true;
+        cfg.enableValidation = true;
+        if (ctx.Initialize(nullptr, cfg)) {
+            AssetManager assets;
+            SceneRenderer renderer;
+            REQUIRE(renderer.Initialize(&ctx, &assets, 128, 128));
+            CHECK(renderer.UploadVtexTexture("vtex://bc1", bc1));
+            CHECK(renderer.UploadVtexTexture("vtex://bc5", bc5));
+            CHECK(renderer.UploadVtexTexture("vtex://bc7", bc7));
+            CHECK(ctx.GetValidationErrorCount() == 0);
+            renderer.Shutdown();
+            ctx.Shutdown();
+        }
+    }
+
+    // 2. QEM 网格简化 + 12B 量化 .vmesh 多级 LOD 往返
+    MeshData sphere = ProceduralMesh::CreateSphere(1.5f, 32, 16);
+    const std::size_t baseTris = sphere.indices.size() / 3u;
+    const std::string vmeshPath = (rootDir / "sphere.vmesh").string();
+    REQUIRE(CookMeshToVmesh(sphere, vmeshPath, {1.0f, 0.5f, 0.25f}));
+
+    MeshData lod0, lod1, lod2;
+    std::uint32_t totalLods = 0;
+    REQUIRE(LoadVmeshLod(vmeshPath, 0u, lod0, &totalLods));
+    REQUIRE(LoadVmeshLod(vmeshPath, 1u, lod1));
+    REQUIRE(LoadVmeshLod(vmeshPath, 2u, lod2));
+    CHECK(totalLods == 3u);
+    CHECK(lod0.indices.size() / 3u == baseTris);
+    CHECK(lod1.indices.size() / 3u < baseTris);
+    CHECK(lod2.indices.size() / 3u < lod1.indices.size() / 3u);
+    CHECK(glm::length(lod2.bounds.max - sphere.bounds.max) < 0.2f);
+
+    // 3. AssetDependencyGraph 增量脏检查与热重载失效
+    const std::string pngSrc = (rootDir / "src.png").string();
+    REQUIRE(ImageIO::SavePngRGBA8(pngSrc, srcTex.width, srcTex.height, srcTex.pixels.data()));
+    AssetDependencyGraph graph;
+    graph.RegisterAsset(pngSrc, bc7Path);
+    CHECK(graph.ComputeDirtySources().size() == 1u);
+    graph.MarkCooked(pngSrc);
+    CHECK(graph.ComputeDirtySources().empty());
+
+    srcTex.pixels[0] ^= 0xFFu;
+    REQUIRE(ImageIO::SavePngRGBA8(pngSrc, srcTex.width, srcTex.height, srcTex.pixels.data()));
+    CHECK(graph.ComputeDirtySources().size() == 1u);
+
+    // 4. vipterra_cook.exe CLI 端到端验证
+    const fs::path cookExe = fs::path(VIPTERRA_BINARY_DIR) / "bin" / "Release" / "vipterra_cook.exe";
+    if (fs::exists(cookExe)) {
+        const std::string cliOut = (rootDir / "cli.vtex").string();
+        const std::string cmdCook = "\"\"" + cookExe.string() + "\" cook-tex \"" + pngSrc + "\" \"" + cliOut + "\" --format bc7\"";
+        CHECK(std::system(cmdCook.c_str()) == 0);
+        const std::string cmdVerify = "\"\"" + cookExe.string() + "\" verify \"" + cliOut + "\"\"";
+        CHECK(std::system(cmdVerify.c_str()) == 0);
+    }
+
+    fs::remove_all(rootDir, ec);
 }
