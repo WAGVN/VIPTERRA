@@ -1655,8 +1655,8 @@ void VoxelWorld::UpdateStreaming(
     bool strictCircle
 ) {
     const IVec2 center = WorldToChunk(
-        static_cast<int>(std::floor(viewerPos.x + m_worldOriginOffset.x)),
-        static_cast<int>(std::floor(viewerPos.z + m_worldOriginOffset.z))
+        static_cast<int>(std::floor(static_cast<double>(viewerPos.x) + m_worldOriginOffset.x)),
+        static_cast<int>(std::floor(static_cast<double>(viewerPos.z) + m_worldOriginOffset.z))
     );
     unloadRadiusChunks = std::max(loadRadiusChunks + 1, unloadRadiusChunks);
     auto& dim = CurrentDim();
@@ -2320,16 +2320,25 @@ void VoxelWorld::RebuildChunkMeshes(
 }
 
 void VoxelWorld::SetWorldOriginOffset(const Vec3& offset, World* ecsWorld) {
-    const Vec3 delta = offset - m_worldOriginOffset;
-    if (glm::length2(delta) < 1e-8f) return;
+    SetWorldOriginOffsetD(glm::dvec3(offset), ecsWorld);
+}
+
+void VoxelWorld::SetWorldOriginOffsetD(const glm::dvec3& offset, World* ecsWorld) {
+    const glm::dvec3 delta = offset - m_worldOriginOffset;
+    if (glm::length2(delta) < 1e-12) return;
     m_worldOriginOffset = offset;
+    m_worldOriginOffsetF = Vec3(
+        static_cast<float>(m_worldOriginOffset.x),
+        static_cast<float>(m_worldOriginOffset.y),
+        static_cast<float>(m_worldOriginOffset.z)
+    );
     if (!ecsWorld) return;
     for (auto& kv : CurrentDim().chunks) {
         VoxelChunk& ch = *kv.second;
         const Vec3 origin(
-            static_cast<float>(ch.cx * VoxelChunk::kSizeX) - m_worldOriginOffset.x,
-            -m_worldOriginOffset.y,
-            static_cast<float>(ch.cz * VoxelChunk::kSizeZ) - m_worldOriginOffset.z
+            static_cast<float>(static_cast<double>(ch.cx * VoxelChunk::kSizeX) - m_worldOriginOffset.x),
+            static_cast<float>(-m_worldOriginOffset.y),
+            static_cast<float>(static_cast<double>(ch.cz * VoxelChunk::kSizeZ) - m_worldOriginOffset.z)
         );
         for (Entity e : {ch.opaqueEntity, ch.cutoutEntity, ch.liquidEntity, ch.emissiveEntity}) {
             if (!e.IsNull() && ecsWorld->IsAlive(e)) {
@@ -2369,9 +2378,9 @@ void VoxelWorld::SyncToWorld(
     if (maxChunksPerFrame > 0 && static_cast<int>(dirtyChunks.size()) > maxChunksPerFrame) {
         const Vec3 refPos = priorityPos ? *priorityPos : Vec3(0.0f);
         auto distFn = [&](const VoxelChunk* c) -> float {
-            const float x = static_cast<float>(c->cx * VoxelChunk::kSizeX + 8) - m_worldOriginOffset.x - refPos.x;
-            const float z = static_cast<float>(c->cz * VoxelChunk::kSizeZ + 8) - m_worldOriginOffset.z - refPos.z;
-            return x * x + z * z;
+            const double x = static_cast<double>(c->cx * VoxelChunk::kSizeX + 8) - m_worldOriginOffset.x - static_cast<double>(refPos.x);
+            const double z = static_cast<double>(c->cz * VoxelChunk::kSizeZ + 8) - m_worldOriginOffset.z - static_cast<double>(refPos.z);
+            return static_cast<float>(x * x + z * z);
         };
         auto nth = dirtyChunks.begin() + static_cast<std::ptrdiff_t>(maxChunksPerFrame);
         std::nth_element(dirtyChunks.begin(), nth, dirtyChunks.end(), [&](const VoxelChunk* a, const VoxelChunk* b) {
@@ -2448,9 +2457,9 @@ void VoxelWorld::SyncToWorld(
         const std::string emissiveKey = "voxel_chunk://" + tagBase + "_emissive";
         const std::string collisionKey = "voxel_chunk://" + tagBase + "_collision";
         const Vec3 chunkOrigin(
-            static_cast<float>(ch.cx * VoxelChunk::kSizeX) - m_worldOriginOffset.x,
-            -m_worldOriginOffset.y,
-            static_cast<float>(ch.cz * VoxelChunk::kSizeZ) - m_worldOriginOffset.z
+            static_cast<float>(static_cast<double>(ch.cx * VoxelChunk::kSizeX) - m_worldOriginOffset.x),
+            static_cast<float>(-m_worldOriginOffset.y),
+            static_cast<float>(static_cast<double>(ch.cz * VoxelChunk::kSizeZ) - m_worldOriginOffset.z)
         );
 
         auto setupMaterial = [&](PbrMaterialData& mat, bool isLiquid, bool isCutout, bool isEmissive = false) {
@@ -2629,9 +2638,11 @@ VoxelRaycastHit VoxelWorld::Raycast(const Vec3& origin, const Vec3& direction, f
     if (dirLen < 1e-6f || maxDistance <= 0.0f) return hit;
     const Vec3 dir = direction / dirLen;
 
-    int x = static_cast<int>(std::floor(origin.x));
-    int y = static_cast<int>(std::floor(origin.y));
-    int z = static_cast<int>(std::floor(origin.z));
+    // 使用双精度将渲染空间射线起点换算回体素绝对坐标空间，避免百公里原点偏移量化误差
+    const glm::dvec3 vOrigin = glm::dvec3(origin) + m_worldOriginOffset;
+    int x = static_cast<int>(std::floor(vOrigin.x));
+    int y = static_cast<int>(std::floor(vOrigin.y));
+    int z = static_cast<int>(std::floor(vOrigin.z));
 
     const int stepX = (dir.x > 0.0f) ? 1 : ((dir.x < 0.0f) ? -1 : 0);
     const int stepY = (dir.y > 0.0f) ? 1 : ((dir.y < 0.0f) ? -1 : 0);
@@ -2642,15 +2653,15 @@ VoxelRaycastHit VoxelWorld::Raycast(const Vec3& origin, const Vec3& direction, f
     const float tDeltaY = (stepY != 0) ? std::fabs(1.0f / dir.y) : kInf;
     const float tDeltaZ = (stepZ != 0) ? std::fabs(1.0f / dir.z) : kInf;
 
-    auto initialTMax = [](float orig, float d, int cell, int step) -> float {
+    auto initialTMax = [](double orig, float d, int cell, int step) -> float {
         if (step == 0) return kInf;
-        const float nextBoundary = static_cast<float>(cell + ((step > 0) ? 1 : 0));
-        return (nextBoundary - orig) / d;
+        const double nextBoundary = static_cast<double>(cell + ((step > 0) ? 1 : 0));
+        return static_cast<float>((nextBoundary - orig) / static_cast<double>(d));
     };
 
-    float tMaxX = initialTMax(origin.x, dir.x, x, stepX);
-    float tMaxY = initialTMax(origin.y, dir.y, y, stepY);
-    float tMaxZ = initialTMax(origin.z, dir.z, z, stepZ);
+    float tMaxX = initialTMax(vOrigin.x, dir.x, x, stepX);
+    float tMaxY = initialTMax(vOrigin.y, dir.y, y, stepY);
+    float tMaxZ = initialTMax(vOrigin.z, dir.z, z, stepZ);
 
     float dist = 0.0f;
     IVec3 normal(0, 0, 0);

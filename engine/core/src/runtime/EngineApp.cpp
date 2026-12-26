@@ -126,6 +126,8 @@ bool EngineApp::Initialize(const EngineConfig& config) {
             m_streamer.Configure(st.cellSize, st.worldLoadRadius, st.worldUnloadRadius, st.worldMaxLoadsPerFrame);
             m_streamer.SetStreamShape(st.worldCircleShape ? StreamShape::Circle : StreamShape::Square);
         }
+        m_autoOriginShift = st.autoOriginShift;
+        m_originShiftThreshold = std::max(64.0f, st.originShiftThreshold);
     }
 
     // 7. 设置当前游戏项目根目录并加载初始场景
@@ -200,6 +202,7 @@ void EngineApp::ShiftWorldOrigin(const Vec3& shiftDelta) {
     targets.navigation = &m_navigation;
     targets.ballistics = &m_ballistics;
     targets.particles = &m_particles;
+    targets.renderer = &m_renderer;
     m_streamer.ShiftWorldOrigin(m_world, shiftDelta, &m_physics, &targets);
 }
 
@@ -328,6 +331,19 @@ bool EngineApp::TickFrame(float fixedDtOverride) {
             m_scripts.OnUpdate(dt);
         }
         TransformSystem::UpdateAll(m_world);
+        if (m_autoOriginShift && m_originShiftThreshold > 0.0f) {
+            Vec3 viewerPos(0.0f);
+            bool foundCam = false;
+            m_world.ForEach<TransformComponent, CameraComponent>([&](Entity, const TransformComponent& ctf, const CameraComponent& cam) {
+                if (!foundCam || cam.isPrimary) {
+                    viewerPos = ctf.GetWorldPosition();
+                    foundCam = true;
+                }
+            });
+            if (foundCam && std::hypot(viewerPos.x, viewerPos.z) >= m_originShiftThreshold) {
+                ShiftWorldOrigin(Vec3(std::floor(viewerPos.x), 0.0f, std::floor(viewerPos.z)));
+            }
+        }
         {
             VIPTERRA_PROFILE_SCOPE(ProfileBucket::Particles);
             m_particles.Update(m_world, dt);

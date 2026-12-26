@@ -475,6 +475,24 @@ void WorldStreamer::Clear(World* world) {
     m_queueDirty = true;
 }
 
+void WorldStreamer::RegisterOriginListener(IWorldOriginAware* listener) {
+    if (!listener) return;
+    if (std::find(m_originListeners.begin(), m_originListeners.end(), listener) == m_originListeners.end()) {
+        m_originListeners.push_back(listener);
+    }
+}
+
+void WorldStreamer::UnregisterOriginListener(IWorldOriginAware* listener) {
+    m_originListeners.erase(
+        std::remove(m_originListeners.begin(), m_originListeners.end(), listener),
+        m_originListeners.end()
+    );
+}
+
+void WorldStreamer::AddOriginShiftCallback(std::function<void(const Vec3&, const glm::dvec3&)> cb) {
+    if (cb) m_originCallbacks.push_back(std::move(cb));
+}
+
 void WorldStreamer::ShiftWorldOrigin(
     World& world,
     const Vec3& shiftDelta,
@@ -492,12 +510,14 @@ void WorldStreamer::ShiftWorldOrigin(
             tf->InvalidateLocalCache();
         }
     }
+    world.ForEach<AnimatorComponent>([&](Entity, AnimatorComponent& anim) {
+        if (anim.lookAtEnabled) {
+            anim.lookAtWorldTarget -= shiftDelta;
+        }
+    });
 
     if (targets && targets->voxels) {
-        targets->voxels->SetWorldOriginOffset(
-            Vec3(static_cast<float>(m_originOffset.x), static_cast<float>(m_originOffset.y), static_cast<float>(m_originOffset.z)),
-            &world
-        );
+        targets->voxels->SetWorldOriginOffsetD(m_originOffset, &world);
     }
 
     TransformSystem::UpdateAll(world);
@@ -510,8 +530,16 @@ void WorldStreamer::ShiftWorldOrigin(
     if (targets) {
         if (targets->ai) targets->ai->ShiftOrigin(world, shiftDelta);
         if (targets->navigation) targets->navigation->ShiftOrigin(world, shiftDelta);
+        if (targets->navGrid) targets->navGrid->ShiftOrigin(shiftDelta);
         if (targets->ballistics) targets->ballistics->ShiftOrigin(shiftDelta);
         if (targets->particles) targets->particles->ShiftOrigin(shiftDelta);
+        if (targets->renderer) targets->renderer->OnWorldOriginShifted(shiftDelta, m_originOffset);
+    }
+    for (IWorldOriginAware* listener : m_originListeners) {
+        if (listener) listener->OnWorldOriginShifted(shiftDelta, m_originOffset);
+    }
+    for (const auto& cb : m_originCallbacks) {
+        if (cb) cb(shiftDelta, m_originOffset);
     }
 }
 

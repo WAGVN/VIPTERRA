@@ -507,7 +507,9 @@ public:
 
     bool HasPhysicsCollisionSynced() const noexcept { return m_hasSyncedPhysicsCollision; }
     void SetWorldOriginOffset(const Vec3& offset, World* ecsWorld = nullptr);
-    const Vec3& GetWorldOriginOffset() const noexcept { return m_worldOriginOffset; }
+    void SetWorldOriginOffsetD(const glm::dvec3& offset, World* ecsWorld = nullptr);
+    const Vec3& GetWorldOriginOffset() const noexcept { return m_worldOriginOffsetF; }
+    glm::dvec3 GetWorldOriginOffsetD() const noexcept { return m_worldOriginOffset; }
 
     /// Amanatides-Woo 3D 体素精确 DDA 射线检测
     VoxelRaycastHit Raycast(
@@ -609,7 +611,8 @@ private:
     std::uint64_t m_cacheEpoch = 1;
     bool m_defaultAtlasBuilt = false;
     bool m_hasSyncedPhysicsCollision = false;
-    Vec3 m_worldOriginOffset{0.0f};
+    glm::dvec3 m_worldOriginOffset{0.0};
+    Vec3 m_worldOriginOffsetF{0.0f};
 
     std::string m_atlasTextureKey = "voxel://default_atlas";
     std::string m_atlasNormalKey;

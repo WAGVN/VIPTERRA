@@ -1277,6 +1277,11 @@ void SceneRenderer::InvalidateShadowCascades() {
     m_cachedCascadeCasterHash.fill(0);
 }
 
+void SceneRenderer::OnWorldOriginShifted(const Vec3&, const glm::dvec3&) {
+    InvalidateShadowCascades();
+    ++m_resourceCacheEpoch;
+}
+
 void SceneRenderer::InvalidatePassBindingSets() {
     m_ssaoBs = nullptr;
     m_blurBs = nullptr;

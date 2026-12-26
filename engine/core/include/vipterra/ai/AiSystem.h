@@ -79,6 +79,14 @@ public:
     void Remove(const std::string& key) { m_data.erase(key); }
     void Clear() { m_data.clear(); m_btState.Clear(); }
 
+    void ShiftOrigin(const Vec3& shiftDelta) {
+        for (auto& kv : m_data) {
+            if (auto* v = std::get_if<Vec3>(&kv.second)) {
+                *v -= shiftDelta;
+            }
+        }
+    }
+
     BtRuntimeState& GetBtState() noexcept { return m_btState; }
     const BtRuntimeState& GetBtState() const noexcept { return m_btState; }
 

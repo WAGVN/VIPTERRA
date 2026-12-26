@@ -152,6 +152,8 @@ public:
 private:
     EngineConfig m_config;
     VoxelStreamingConfig m_voxelStreaming;
+    bool m_autoOriginShift = false;
+    float m_originShiftThreshold = 1024.0f;
     std::string m_activeScenePath;
 
     EventBus m_eventBus;

@@ -318,17 +318,19 @@ void BallisticsSystem::ShiftOrigin(const Vec3& shiftDelta) {
     if (glm::length2(shiftDelta) < 1e-8f) return;
     for (auto& p : m_projectiles) {
         p.position -= shiftDelta;
+        p.desc.origin -= shiftDelta;
     }
     for (auto& tr : m_traces) {
         tr.prevPos -= shiftDelta;
         tr.curPos -= shiftDelta;
     }
-    if (m_playZone.active) {
-        const Vec2 d2(shiftDelta.x, shiftDelta.z);
-        m_playZone.currentCenter -= d2;
-        m_playZone.startCenter -= d2;
-        m_playZone.targetCenter -= d2;
+    for (auto& ev : m_pendingHits) {
+        ev.hitPoint -= shiftDelta;
     }
+    const Vec2 d2(shiftDelta.x, shiftDelta.z);
+    m_playZone.currentCenter -= d2;
+    m_playZone.startCenter -= d2;
+    m_playZone.targetCenter -= d2;
 }
 
 std::vector<ProjectileHitEvent> BallisticsSystem::DrainHitEvents() {

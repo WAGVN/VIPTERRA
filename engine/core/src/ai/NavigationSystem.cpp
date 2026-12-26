@@ -324,11 +324,16 @@ std::vector<Vec3> NavigationSystem::FindVoxelPath(
     }
 
     if (goalNodeIdx < 0) return {};
+    const glm::dvec3 voxelOriginOff = voxels.GetWorldOriginOffsetD();
     std::vector<Vec3> path;
     int trace = goalNodeIdx;
     while (trace >= 0) {
         const auto& rec = ws.nodes[static_cast<std::size_t>(trace)];
-        path.emplace_back(static_cast<float>(rec.pos.x) + 0.5f, static_cast<float>(rec.pos.y), static_cast<float>(rec.pos.z) + 0.5f);
+        path.emplace_back(
+            static_cast<float>(static_cast<double>(rec.pos.x) + 0.5 - voxelOriginOff.x),
+            static_cast<float>(static_cast<double>(rec.pos.y) - voxelOriginOff.y),
+            static_cast<float>(static_cast<double>(rec.pos.z) + 0.5 - voxelOriginOff.z)
+        );
         if (trace == startIdx) break;
         trace = rec.parentIdx;
     }
@@ -376,15 +381,8 @@ void NavigationSystem::ShiftOrigin(World& world, const Vec3& shiftDelta) {
             }
         }
     }
-    const IVec3 iDelta(
-        static_cast<int>(std::round(shiftDelta.x)),
-        static_cast<int>(std::round(shiftDelta.y)),
-        static_cast<int>(std::round(shiftDelta.z))
-    );
-    for (auto& req : m_pendingRequests) {
-        req.start -= iDelta;
-        req.goal -= iDelta;
-    }
+    // 注：m_pendingRequests 中存储的是体素网格整数坐标，严禁随渲染浮点原点平移；
+    // FindVoxelPath 返回世界航点时会自动减去 voxels.GetWorldOriginOffsetD()。
 }
 
 void NavigationSystem::Clear() {

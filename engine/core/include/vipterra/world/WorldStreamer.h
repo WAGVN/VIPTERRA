@@ -26,10 +26,18 @@ class PhysicsWorld;
 class VoxelWorld;
 class AiSystem;
 class NavigationSystem;
+class NavGrid;
 class BallisticsSystem;
 class ParticleSystem;
 class AssetManager;
 class SceneRenderer;
+
+/// 大世界浮点原点平移监听接口（供内置与游戏自定义子系统接入）
+class IWorldOriginAware {
+public:
+    virtual ~IWorldOriginAware() = default;
+    virtual void OnWorldOriginShifted(const Vec3& shiftDelta, const glm::dvec3& totalOriginOffset) = 0;
+};
 
 enum class StreamShape : std::uint8_t {
     Square = 0, // 方形区块网格（默认，保证 3x3 严格网格语义兼容）
@@ -40,8 +48,10 @@ struct WorldShiftTargets {
     VoxelWorld* voxels = nullptr;
     AiSystem* ai = nullptr;
     NavigationSystem* navigation = nullptr;
+    NavGrid* navGrid = nullptr;
     BallisticsSystem* ballistics = nullptr;
     ParticleSystem* particles = nullptr;
+    SceneRenderer* renderer = nullptr;
 };
 
 /// 流式分区状态持久化存储抽象接口
@@ -91,6 +101,10 @@ public:
     );
     glm::dvec3 GetWorldOriginOffset() const noexcept { return m_originOffset; }
     void ResetOriginOffset() noexcept { m_originOffset = glm::dvec3(0.0); }
+
+    void RegisterOriginListener(IWorldOriginAware* listener);
+    void UnregisterOriginListener(IWorldOriginAware* listener);
+    void AddOriginShiftCallback(std::function<void(const Vec3&, const glm::dvec3&)> cb);
 
     IVec2 WorldToCell(const Vec3& pos) const noexcept;
 
@@ -143,6 +157,8 @@ private:
     glm::dvec3 m_originOffset{0.0};
     AssetManager* m_assets = nullptr;
     SceneRenderer* m_renderer = nullptr;
+    std::vector<IWorldOriginAware*> m_originListeners;
+    std::vector<std::function<void(const Vec3&, const glm::dvec3&)>> m_originCallbacks;
     bool m_enabled = false;
 };
 

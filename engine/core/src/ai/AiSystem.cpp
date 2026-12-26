@@ -143,6 +143,9 @@ void AiSystem::ShiftOrigin(World& world, const Vec3& shiftDelta) {
             if (ai.hasHome) ai.homePosition -= shiftDelta;
         }
     }
+    for (auto& kv : m_agents) {
+        kv.second.blackboard.ShiftOrigin(shiftDelta);
+    }
 }
 
 void AiSystem::Update(World& world, float deltaTime, float timeOfDay01) {

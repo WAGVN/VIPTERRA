@@ -5,13 +5,17 @@
 
 #include <doctest/doctest.h>
 
+#include "vipterra/ai/AiSystem.h"
 #include "vipterra/ai/NavigationSystem.h"
 #include "vipterra/asset/AssetManager.h"
 #include "vipterra/core/EventBus.h"
 #include "vipterra/ecs/TransformSystem.h"
 #include "vipterra/ecs/World.h"
+#include "vipterra/gameplay/BallisticsSystem.h"
 #include "vipterra/gameplay/CameraSystem.h"
 #include "vipterra/physics/PhysicsWorld.h"
+#include "vipterra/renderer/ParticleSystem.h"
+#include "vipterra/voxel/VoxelWorld.h"
 #include "vipterra/world/WorldStreamer.h"
 
 #include <cmath>
@@ -123,6 +127,135 @@ TEST_CASE("FLO-01 - ShiftWorldOrigin 对根/子 CharacterController 仅单次平
         physics.Step(world, 1.0f / 60.0f);
     }
     CHECK(glm::length(world.GetComponent<TransformComponent>(player)->position - (posBefore100 - accum)) < 1e-2f);
+
+    physics.Shutdown();
+}
+
+namespace {
+class CustomOriginListener final : public IWorldOriginAware {
+public:
+    void OnWorldOriginShifted(const Vec3& shiftDelta, const glm::dvec3& totalOriginOffset) override {
+        ++calls;
+        lastDelta = shiftDelta;
+        lastTotal = totalOriginOffset;
+        trackedWorldPos -= shiftDelta;
+    }
+    int calls = 0;
+    Vec3 lastDelta{0.0f};
+    glm::dvec3 lastTotal{0.0};
+    Vec3 trackedWorldPos{50.0f, 10.0f, 25.0f};
+};
+} // namespace
+
+TEST_CASE("FLO-02: 百公里 100 次 ShiftWorldOrigin 全子系统无漂移与 IWorldOriginAware 监听验证") {
+    World world;
+    AssetManager assets;
+    EventBus bus;
+    PhysicsWorld physics;
+    REQUIRE(physics.Initialize(&bus, &assets));
+
+    VoxelWorld voxels;
+    voxels.BuildDefaultAtlas(assets);
+    voxels.GetOrCreateChunk(0, 0);
+    for (int z = 0; z < 16; ++z) {
+        for (int x = 0; x < 16; ++x) {
+            voxels.SetBlock(x, 4, z, 3);
+        }
+    }
+    voxels.SyncToWorld(world, assets, nullptr, nullptr);
+
+    NavGrid navGrid;
+    navGrid.InitEmpty(Vec3(0.0f, 5.0f, 0.0f), 16, 16, 2.0f);
+
+    AiSystem ai;
+    NavigationSystem nav;
+    BallisticsSystem ballistics;
+    ParticleSystem particles;
+    WorldStreamer streamer;
+
+    CustomOriginListener listener;
+    streamer.RegisterOriginListener(&listener);
+    int cbCount = 0;
+    streamer.AddOriginShiftCallback([&](const Vec3&, const glm::dvec3&) { ++cbCount; });
+
+    Entity agent = world.CreateEntity("AiAgent");
+    world.GetComponent<TransformComponent>(agent)->position = {5.0f, 5.0f, 5.0f};
+    auto& aiPerc = world.AddComponent<AiPerceptionComponent>(agent);
+    aiPerc.hasHome = true;
+    aiPerc.homePosition = {5.0f, 5.0f, 5.0f};
+    ai.GetBlackboard(agent).Set<Vec3>("targetPos", Vec3(12.0f, 5.0f, 8.0f));
+
+    auto& anim = world.AddComponent<AnimatorComponent>(agent);
+    anim.lookAtEnabled = true;
+    anim.lookAtWorldTarget = {20.0f, 6.0f, 15.0f};
+
+    Entity voxWalker = world.CreateEntity("VoxWalker");
+    world.GetComponent<TransformComponent>(voxWalker)->position = {2.5f, 5.0f, 2.5f};
+    world.AddComponent<NavAgentComponent>(voxWalker);
+    // 入队体素整数坐标寻路请求（在 shift 后才执行 Update）
+    nav.RequestVoxelPath(world, voxWalker, &voxels, IVec3(2, 5, 2), IVec3(10, 5, 2));
+
+    Entity camRig = world.CreateEntity("CamRig");
+    world.GetComponent<TransformComponent>(camRig)->position = {10.0f, 8.0f, 10.0f};
+    auto& rigComp = world.AddComponent<CameraRigComponent>(camRig);
+    rigComp.hasSmoothedPivot = true;
+    rigComp.smoothedPivot = Vec3(10.0f, 8.0f, 10.0f);
+
+    // 发射弹丸 + 设置未激活的安全区（验证非激活态也必须同步平移）
+    ProjectileDesc pdesc;
+    pdesc.origin = Vec3(0.0f, 20.0f, 0.0f);
+    pdesc.direction = Vec3(1.0f, 0.0f, 0.0f);
+    pdesc.muzzleSpeed = 100.0f;
+    ballistics.SpawnProjectile(pdesc);
+    ballistics.GetPlayZone().currentCenter = Vec2(100.0f, 50.0f);
+    ballistics.GetPlayZone().targetCenter = Vec2(120.0f, 60.0f);
+
+    WorldShiftTargets targets;
+    targets.voxels = &voxels;
+    targets.ai = &ai;
+    targets.navigation = &nav;
+    targets.navGrid = &navGrid;
+    targets.ballistics = &ballistics;
+    targets.particles = &particles;
+
+    // 连续 100 次每次平移 1000m = 100 km
+    constexpr double kStepX = 1000.0;
+    constexpr double kTotalX = 100.0 * kStepX;
+    for (int i = 0; i < 100; ++i) {
+        streamer.ShiftWorldOrigin(world, Vec3(static_cast<float>(kStepX), 0.0f, 0.0f), &physics, &targets);
+    }
+
+    CHECK(streamer.GetWorldOriginOffset().x == doctest::Approx(kTotalX));
+    CHECK(voxels.GetWorldOriginOffsetD().x == doctest::Approx(kTotalX));
+    CHECK(listener.calls == 100);
+    CHECK(cbCount == 100);
+    CHECK(listener.trackedWorldPos.x == doctest::Approx(50.0f - static_cast<float>(kTotalX)));
+
+    // 验证 AI 黑板 Vec3、LookAt 目标、CameraRig、安全区均精确平移 -100 km
+    CHECK(ai.GetBlackboard(agent).Get<Vec3>("targetPos").x == doctest::Approx(12.0f - static_cast<float>(kTotalX)));
+    CHECK(world.GetComponent<AnimatorComponent>(agent)->lookAtWorldTarget.x == doctest::Approx(20.0f - static_cast<float>(kTotalX)));
+    CHECK(world.GetComponent<CameraRigComponent>(camRig)->smoothedPivot.x == doctest::Approx(10.0f - static_cast<float>(kTotalX)));
+    CHECK(ballistics.GetPlayZone().currentCenter.x == doctest::Approx(100.0f - static_cast<float>(kTotalX)));
+
+    // 验证 NavGrid 平移后世界<->网格转换仍精确有效
+    int gx = -1, gz = -1;
+    CHECK(navGrid.WorldToGrid(Vec3(4.0f - static_cast<float>(kTotalX), 5.0f, 4.0f), gx, gz));
+    CHECK(gx == 2);
+    CHECK(gz == 2);
+
+    // 验证 100 km 偏移下 VoxelWorld::Raycast 仍精确命中体素 (8, 4, 8)
+    const Vec3 rayOrigin(8.5f - static_cast<float>(kTotalX), 10.0f, 8.5f);
+    const VoxelRaycastHit vhit = voxels.Raycast(rayOrigin, Vec3(0.0f, -1.0f, 0.0f), 20.0f);
+    CHECK(vhit.hit);
+    CHECK(vhit.blockPos == IVec3(8, 4, 8));
+
+    // 验证此前入队的体素寻路在 100 km 偏移后执行仍能成功找到路径，且航点位于正确的偏移后渲染坐标
+    nav.Update(world, &physics, 0.016f);
+    const auto* voxNav = world.GetComponent<NavAgentComponent>(voxWalker);
+    CHECK(voxNav->hasPath);
+    REQUIRE(!voxNav->waypoints.empty());
+    CHECK(voxNav->waypoints.front().x == doctest::Approx(2.5f - static_cast<float>(kTotalX)));
+    CHECK(voxNav->waypoints.back().x == doctest::Approx(10.5f - static_cast<float>(kTotalX)));
 
     physics.Shutdown();
 }

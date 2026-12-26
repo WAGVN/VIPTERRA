@@ -1579,6 +1579,7 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
             targets.navigation = m_ctx.navigation;
             targets.ballistics = m_ctx.ballistics;
             targets.particles = m_ctx.particles;
+            targets.renderer = m_ctx.renderer;
             m_ctx.streamer->ShiftWorldOrigin(*m_ctx.world, delta, m_ctx.physics, &targets);
         }
     };

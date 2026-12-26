@@ -72,6 +72,7 @@ public:
 
     /// 使 CSM 级联阴影缓存失效（切换场景/移动大世界原点/更改投影时调用）
     void InvalidateShadowCascades();
+    void OnWorldOriginShifted(const Vec3& shiftDelta, const glm::dvec3& totalOriginOffset);
 
     /// 原地更新同尺寸 RGBA8 纹理像素内容（尺寸与格式一致时不重建纹理与 BindingSet）
     void UpdateTextureInPlace(const std::string& key, const ImageDataRGBA8& img, bool hwSrgb);
