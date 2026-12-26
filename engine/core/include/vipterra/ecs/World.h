@@ -257,6 +257,37 @@ public:
         }
     }
 
+    /// 零堆分配只读热路径遍历（const 重载，自动以最小组件池驱动外层循环）
+    template <typename TFirst, typename... TRest, typename Fn>
+    void ForEach(Fn&& fn) const {
+        const auto* p0 = FindPool<TFirst>();
+        if (!p0 || p0->Size() == 0) return;
+        auto restPools = std::make_tuple(FindPool<TRest>()...);
+        if (( (std::get<const ComponentPool<TRest>*>(restPools) == nullptr ||
+               std::get<const ComponentPool<TRest>*>(restPools)->Size() == 0) || ... )) {
+            return;
+        }
+
+        const std::vector<Entity>* driverEntities = &p0->Entities();
+        std::size_t minSize = p0->Size();
+        auto pickMin = [&](const auto* pool) {
+            if (pool->Size() < minSize) {
+                minSize = pool->Size();
+                driverEntities = &pool->Entities();
+            }
+        };
+        (pickMin(std::get<const ComponentPool<TRest>*>(restPools)), ...);
+
+        for (Entity e : *driverEntities) {
+            const TFirst* c0 = p0->Get(e);
+            if (!c0) continue;
+            auto ptrTuple = std::make_tuple(std::get<const ComponentPool<TRest>*>(restPools)->Get(e)...);
+            if (((std::get<const TRest*>(ptrTuple) != nullptr) && ...)) {
+                fn(e, *c0, *std::get<const TRest*>(ptrTuple)...);
+            }
+        }
+    }
+
     /// 收集同时拥有指定组件的实体集合（自动选择最小池驱动并预分配容量）
     template <typename TFirst, typename... TRest>
     std::vector<Entity> View() const {

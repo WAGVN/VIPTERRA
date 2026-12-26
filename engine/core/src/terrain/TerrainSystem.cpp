@@ -106,9 +106,9 @@ void TerrainSystem::Update(World& world, AssetManager& assets, SceneRenderer* re
     const auto* pool = world.GetPool<TerrainComponent>();
     if (!pool || pool->Size() == 0) return;
 
-    for (Entity e : world.View<TransformComponent, TerrainComponent>()) {
-        auto* tc = world.GetComponent<TerrainComponent>(e);
-        if (!tc->dirty) continue;
+    world.ForEach<TransformComponent, TerrainComponent>([&](Entity e, TransformComponent&, TerrainComponent& tcComp) {
+        auto* tc = &tcComp;
+        if (!tc->dirty) return;
 
         // 1. 如指定了磁盘高度图文件则解码 8/16-bit PNG；否则使用程序化/自定义 heights 阵列
         if (!tc->heightmapPath.empty() && tc->heights.empty()) {
@@ -230,7 +230,7 @@ void TerrainSystem::Update(World& world, AssetManager& assets, SceneRenderer* re
         }
 
         tc->dirty = false;
-    }
+    });
 }
 
 float TerrainSystem::SampleHeight(const TerrainComponent& tc, const Vec3& origin, float worldX, float worldZ) {

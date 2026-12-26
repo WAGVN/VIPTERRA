@@ -170,3 +170,42 @@ TEST_CASE("ECS-01 - 非递归销毁父实体后子孙 Transform 缓存标脏并�
     CHECK(glm::length(world.GetComponent<TransformComponent>(child)->GetWorldPosition() - Vec3(1.0f, 2.0f, 3.0f)) < 1e-4f);
     CHECK(glm::length(world.GetComponent<TransformComponent>(grandChild)->GetWorldPosition() - Vec3(1.0f, 7.0f, 3.0f)) < 1e-4f);
 }
+
+TEST_CASE("ECS-02: 可变与 const ForEach 零分配遍历与局部匹配") {
+    World world;
+    for (int i = 0; i < 1000; ++i) {
+        Entity e = world.CreateEntity("E_" + std::to_string(i));
+        world.GetComponent<TransformComponent>(e)->position = Vec3(static_cast<float>(i), 0.0f, 0.0f);
+        if ((i % 2) == 0) {
+            auto& mr = world.AddComponent<MeshRendererComponent>(e);
+            mr.visible = (i % 4) == 0;
+        }
+        if ((i % 5) == 0) {
+            world.AddComponent<LightComponent>(e).intensity = 2.0f;
+        }
+    }
+
+    int mutCount = 0;
+    world.ForEach<TransformComponent, MeshRendererComponent, LightComponent>(
+        [&](Entity, TransformComponent& tf, MeshRendererComponent& mr, LightComponent& lc) {
+            if (mr.visible) {
+                lc.intensity += 1.0f;
+                tf.position.y = 1.0f;
+                ++mutCount;
+            }
+        }
+    );
+    CHECK(mutCount == 50); // i % 20 == 0 -> 1000 / 20 = 50
+
+    const World& cWorld = world;
+    int constCount = 0;
+    float sumIntensity = 0.0f;
+    cWorld.ForEach<TransformComponent, LightComponent>(
+        [&](Entity, const TransformComponent&, const LightComponent& lc) {
+            ++constCount;
+            sumIntensity += lc.intensity;
+        }
+    );
+    CHECK(constCount == 200);
+    CHECK(sumIntensity == doctest::Approx(200.0f * 2.0f + 50.0f * 1.0f));
+}

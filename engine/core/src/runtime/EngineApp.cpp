@@ -392,7 +392,8 @@ bool EngineApp::TickFrame(float fixedDtOverride) {
             camOverride.enabled ? &camOverride : nullptr,
             &debugDraw,
             &m_particles,
-            &m_uiCanvas
+            &m_uiCanvas,
+            false
         );
     }
 

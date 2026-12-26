@@ -52,7 +52,8 @@ public:
         const CameraViewOverride* cameraOverride = nullptr,
         DebugDraw* debugDraw = nullptr,
         const ParticleSystem* particles = nullptr,
-        UiCanvas* uiCanvas = nullptr
+        UiCanvas* uiCanvas = nullptr,
+        bool updateTransforms = true
     );
 
     /// 获取最终色调映射后的 RGBA8 LDR 视口纹理（可直接供编辑器 ImGui::Image 显示或 Blit 到交换链）

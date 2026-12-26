@@ -654,14 +654,14 @@ void NavigationSystem::Update(World& world, PhysicsWorld* physics, float deltaTi
     const auto* navPool = world.GetPool<NavAgentComponent>();
     if (!navPool || navPool->Size() == 0) return;
 
-    for (Entity e : world.View<TransformComponent, NavAgentComponent>()) {
-        auto* tf = world.GetComponent<TransformComponent>(e);
-        auto* nav = world.GetComponent<NavAgentComponent>(e);
+    world.ForEach<TransformComponent, NavAgentComponent>([&](Entity e, TransformComponent& tfComp, NavAgentComponent& navComp) {
+        auto* tf = &tfComp;
+        auto* nav = &navComp;
         if (!nav->autoMove || !nav->hasPath || nav->currentWaypoint >= nav->waypoints.size()) {
             if (physics && world.HasComponent<CharacterControllerComponent>(e)) {
                 physics->MoveCharacter(world, e, Vec3(0.0f), false);
             }
-            continue;
+            return;
         }
 
         const Vec3 target = nav->waypoints[nav->currentWaypoint];
@@ -677,7 +677,7 @@ void NavigationSystem::Update(World& world, PhysicsWorld* physics, float deltaTi
                     physics->MoveCharacter(world, e, Vec3(0.0f), false);
                 }
             }
-            continue;
+            return;
         }
 
         const Vec3 dir = flatDelta / dist;
@@ -697,7 +697,7 @@ void NavigationSystem::Update(World& world, PhysicsWorld* physics, float deltaTi
                 tf->dirty = false;
             }
         }
-    }
+    });
 }
 
 } // namespace vipterra

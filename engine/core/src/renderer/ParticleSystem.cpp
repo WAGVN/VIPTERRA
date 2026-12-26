@@ -51,11 +51,10 @@ void ParticleSystem::Update(World& world, float deltaTime) {
     }
 
     if (deltaTime <= 0.0f) return;
-    TransformSystem::UpdateAll(world);
 
-    for (Entity e : world.View<TransformComponent, ParticleEmitterComponent>()) {
-        const auto* tf = world.GetComponent<TransformComponent>(e);
-        auto* pe = world.GetComponent<ParticleEmitterComponent>(e);
+    world.ForEach<TransformComponent, ParticleEmitterComponent>([&](Entity e, TransformComponent& tfComp, ParticleEmitterComponent& peComp) {
+        const TransformComponent* tf = &tfComp;
+        ParticleEmitterComponent* pe = &peComp;
         auto& pool = m_emitters[e.Pack()];
         if (pool.rngState == 0) pool.rngState = static_cast<std::uint32_t>(e.Pack() | 1u);
 
@@ -106,12 +105,12 @@ void ParticleSystem::Update(World& world, float deltaTime) {
             p.age = 0.0f;
             pool.particles.push_back(p);
         }
-    }
+    });
 
     // 推进所有刀光/轨迹拖尾节点
-    for (Entity e : world.View<TransformComponent, TrailRendererComponent>()) {
-        const auto* tf = world.GetComponent<TransformComponent>(e);
-        const auto* tr = world.GetComponent<TrailRendererComponent>(e);
+    world.ForEach<TransformComponent, TrailRendererComponent>([&](Entity e, TransformComponent& tfComp, TrailRendererComponent& trComp) {
+        const TransformComponent* tf = &tfComp;
+        const TrailRendererComponent* tr = &trComp;
         auto& pool = m_trails[e.Pack()];
 
         for (std::size_t i = 0; i < pool.count; ++i) {
@@ -129,7 +128,7 @@ void ParticleSystem::Update(World& world, float deltaTime) {
                 pool.PushFront({curPos, 0.0f});
             }
         }
-    }
+    });
 }
 
 void ParticleSystem::BuildFlatRenderData(
@@ -143,12 +142,12 @@ void ParticleSystem::BuildFlatRenderData(
     outVertices.clear();
     outRanges.clear();
 
-    for (Entity e : world.View<TransformComponent, ParticleEmitterComponent>()) {
+    world.ForEach<TransformComponent, ParticleEmitterComponent>([&](Entity e, const TransformComponent&, const ParticleEmitterComponent& peComp) {
         const auto* tag = world.GetComponent<TagComponent>(e);
-        if (tag && !tag->active) continue;
-        const auto* pe = world.GetComponent<ParticleEmitterComponent>(e);
+        if (tag && !tag->active) return;
+        const auto* pe = &peComp;
         auto it = m_emitters.find(e.Pack());
-        if (it == m_emitters.end() || it->second.particles.empty()) continue;
+        if (it == m_emitters.end() || it->second.particles.empty()) return;
 
         const std::uint32_t firstVertex = static_cast<std::uint32_t>(outVertices.size());
         const int cols = std::max(1, pe->atlasCols);
@@ -184,14 +183,14 @@ void ParticleSystem::BuildFlatRenderData(
         }
         outRanges.push_back({pe->texturePath, pe->additive, firstVertex,
                              static_cast<std::uint32_t>(outVertices.size()) - firstVertex});
-    }
+    });
 
-    for (Entity e : world.View<TransformComponent, TrailRendererComponent>()) {
+    world.ForEach<TransformComponent, TrailRendererComponent>([&](Entity e, const TransformComponent&, const TrailRendererComponent& trComp) {
         const auto* tag = world.GetComponent<TagComponent>(e);
-        if (tag && !tag->active) continue;
-        const auto* tr = world.GetComponent<TrailRendererComponent>(e);
+        if (tag && !tag->active) return;
+        const auto* tr = &trComp;
         auto it = m_trails.find(e.Pack());
-        if (it == m_trails.end() || it->second.count < 2) continue;
+        if (it == m_trails.end() || it->second.count < 2) return;
 
         const auto& pool = it->second;
         const float maxLife = std::max(0.02f, tr->lifetime);
@@ -234,7 +233,7 @@ void ParticleSystem::BuildFlatRenderData(
         }
         outRanges.push_back({tr->texturePath, tr->additive, firstVertex,
                              static_cast<std::uint32_t>(outVertices.size()) - firstVertex});
-    }
+    });
 }
 
 void ParticleSystem::BuildRenderBatches(

@@ -183,16 +183,15 @@ void AiSystem::Update(World& world, float deltaTime, float timeOfDay01) {
         auto ensureTargetIndex = [&]() {
             if (targetIndexBuilt) return;
             targetIndexBuilt = true;
-            for (Entity cand : world.View<TransformComponent, TagComponent>()) {
-                const auto* cTag = world.GetComponent<TagComponent>(cand);
-                if (!cTag || !cTag->active) continue;
-                const Vec3 cPos = world.GetComponent<TransformComponent>(cand)->GetWorldPosition();
+            world.ForEach<TransformComponent, TagComponent>([&](Entity cand, TransformComponent& tf, TagComponent& cTag) {
+                if (!cTag.active) return;
+                const Vec3 cPos = tf.GetWorldPosition();
                 TargetEntry entry{cand, cPos};
                 allBucket.push_back(entry);
-                if (!cTag->tag.empty()) {
-                    buckets[cTag->tag].list.push_back(entry);
+                if (!cTag.tag.empty()) {
+                    buckets[cTag.tag].list.push_back(entry);
                 }
-            }
+            });
             for (auto& kv : buckets) {
                 if (kv.second.list.size() > 16) {
                     kv.second.hasGrid = true;
@@ -206,11 +205,11 @@ void AiSystem::Update(World& world, float deltaTime, float timeOfDay01) {
             }
         };
 
-        for (Entity e : world.View<TransformComponent, AiPerceptionComponent>()) {
-            const auto* tf = world.GetComponent<TransformComponent>(e);
-            auto* ai = world.GetComponent<AiPerceptionComponent>(e);
+        world.ForEach<TransformComponent, AiPerceptionComponent>([&](Entity e, TransformComponent& tfComp, AiPerceptionComponent& aiComp) {
+            const auto* tf = &tfComp;
+            auto* ai = &aiComp;
             const auto* selfTag = world.GetComponent<TagComponent>(e);
-            if (selfTag && !selfTag->active) continue;
+            if (selfTag && !selfTag->active) return;
 
             if (!ai->hasHome) {
                 ai->homePosition = tf->position;
@@ -309,7 +308,7 @@ void AiSystem::Update(World& world, float deltaTime, float timeOfDay01) {
                 else ++it;
             }
             ai->primaryTarget = ai->GetHighestThreatTarget(world);
-        }
+        });
     }
 
     // 推进全部挂接了行为树的实体（复用成员变量切片缓冲，消除每帧容器分配）

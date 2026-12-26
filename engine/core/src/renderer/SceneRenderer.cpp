@@ -1931,7 +1931,8 @@ void SceneRenderer::RenderScene(
     const CameraViewOverride* cameraOverride,
     DebugDraw* debugDraw,
     const ParticleSystem* particles,
-    UiCanvas* uiCanvas
+    UiCanvas* uiCanvas,
+    bool updateTransforms
 ) {
     if (!m_initialized) return;
 
@@ -2022,7 +2023,9 @@ void SceneRenderer::RenderScene(
         if (!EnsureBloomPipeline() || !EnsureBloomTargets()) return;
     }
 
-    TransformSystem::UpdateAll(world);
+    if (updateTransforms) {
+        TransformSystem::UpdateAll(world);
+    }
 
     // 3. 确定相机矩阵（使用输出宽高比保证 3D/2D 比例一致）
     const float aspect = static_cast<float>(m_outputWidth) / static_cast<float>(std::max(1u, m_outputHeight));
@@ -2036,15 +2039,15 @@ void SceneRenderer::RenderScene(
         proj = cameraOverride->proj;
     } else {
         Entity primaryCam = Entity::Null();
-        for (Entity e : world.View<TransformComponent, CameraComponent>()) {
-            const auto* tag = world.GetComponent<TagComponent>(e);
-            if (tag && !tag->active) continue;
-            const auto* cam = world.GetComponent<CameraComponent>(e);
-            if (cam->isPrimary || primaryCam.IsNull()) {
+        bool foundPrimary = false;
+        world.ForEach<TransformComponent, CameraComponent>([&](Entity e, TransformComponent&, CameraComponent& cam) {
+            if (foundPrimary) return;
+            if (const auto* tag = world.GetComponent<TagComponent>(e); tag && !tag->active) return;
+            if (cam.isPrimary || primaryCam.IsNull()) {
                 primaryCam = e;
-                if (cam->isPrimary) break;
+                if (cam.isPrimary) foundPrimary = true;
             }
-        }
+        });
         if (!primaryCam.IsNull()) {
             const auto* tf = world.GetComponent<TransformComponent>(primaryCam);
             const auto* cam = world.GetComponent<CameraComponent>(primaryCam);
@@ -2070,19 +2073,20 @@ void SceneRenderer::RenderScene(
     float envRotRad = 0.0f;
     bool drawSkybox = m_settings.drawSkybox;
     float skyExposure = m_settings.exposure;
-    for (Entity e : world.View<EnvironmentComponent>()) {
+    bool appliedEnv = false;
+    world.ForEach<EnvironmentComponent>([&](Entity e, EnvironmentComponent& env) {
+        if (appliedEnv) return;
         const auto* tag = world.GetComponent<TagComponent>(e);
-        if (tag && !tag->active) continue;
-        const auto* env = world.GetComponent<EnvironmentComponent>(e);
-        if (!env->hdriPath.empty() && env->hdriPath != m_ibl.sourceHdriPath) {
-            LoadHdriEnvironment(env->hdriPath);
+        if (tag && !tag->active) return;
+        if (!env.hdriPath.empty() && env.hdriPath != m_ibl.sourceHdriPath) {
+            LoadHdriEnvironment(env.hdriPath);
         }
-        iblIntensity = m_settings.enableIBL ? env->intensity : 0.0f;
-        envRotRad = glm::radians(env->rotationYawDeg);
-        drawSkybox = env->drawSkybox && m_settings.drawSkybox;
-        skyExposure = env->skyboxExposure;
-        break;
-    }
+        iblIntensity = m_settings.enableIBL ? env.intensity : 0.0f;
+        envRotRad = glm::radians(env.rotationYawDeg);
+        drawSkybox = env.drawSkybox && m_settings.drawSkybox;
+        skyExposure = env.skyboxExposure;
+        appliedEnv = true;
+    });
     if (!m_ibl.valid) {
         if (!m_iblBaker.BakeFallback(m_ibl)) {
             VIPTERRA_LOG_ERROR("SceneRenderer", "Failed to bake fallback IBL");
@@ -2108,17 +2112,17 @@ void SceneRenderer::RenderScene(
     float shadowBias = m_settings.shadowBias;
     float shadowNormalBias = 0.02f;
 
-    for (Entity e : world.View<TransformComponent, LightComponent>()) {
+    world.ForEach<TransformComponent, LightComponent>([&](Entity e, TransformComponent& tfComp, LightComponent& lcComp) {
         const auto* tag = world.GetComponent<TagComponent>(e);
-        if (tag && !tag->active) continue;
-        const auto* lc = world.GetComponent<LightComponent>(e);
-        const auto* tf = world.GetComponent<TransformComponent>(e);
+        if (tag && !tag->active) return;
+        const auto* lc = &lcComp;
+        const auto* tf = &tfComp;
         const Vec3 worldPos = tf->GetWorldPosition();
         const Vec3 worldDir = glm::normalize(Mat3(tf->worldMatrix) * Vec3(0.0f, 0.0f, -1.0f));
 
         const bool isDir = (lc->type == LightType::Directional);
         if (!isDir && !SphereInFrustum(viewFrustum, worldPos, std::max(lc->range, 0.1f))) {
-            continue;
+            return;
         }
 
         CollectedLight cl;
@@ -2149,7 +2153,7 @@ void SceneRenderer::RenderScene(
             cl.score = lc->intensity / (1.0f + d2 * 0.01f);
         }
         candidateLights.push_back(cl);
-    }
+    });
 
     if (candidateLights.size() > 16u) {
         std::partial_sort(candidateLights.begin(), candidateLights.begin() + 16u, candidateLights.end(),
@@ -2734,14 +2738,14 @@ void SceneRenderer::RenderScene(
     }
 
     // 7C. 收集显式 InstancedMeshComponent
-    for (Entity e : world.View<TransformComponent, InstancedMeshComponent>()) {
+    world.ForEach<TransformComponent, InstancedMeshComponent>([&](Entity e, TransformComponent& tfComp, InstancedMeshComponent& icComp) {
         const auto* tag = world.GetComponent<TagComponent>(e);
-        if (tag && !tag->active) continue;
-        auto* ic = world.GetComponent<InstancedMeshComponent>(e);
-        if (!ic->visible || ic->transforms.empty()) continue;
+        if (tag && !tag->active) return;
+        auto* ic = &icComp;
+        if (!ic->visible || ic->transforms.empty()) return;
 
         const GpuMesh* gpuMesh = GetOrUploadMesh(ic->meshPath, ic->primitive);
-        if (!gpuMesh || gpuMesh->indexCount == 0) continue;
+        if (!gpuMesh || gpuMesh->indexCount == 0) return;
 
         auto& ib = m_instanceBufferCache[e.Pack()];
         ib.lastUsedFrame = m_renderFrameIndex;
@@ -2777,11 +2781,11 @@ void SceneRenderer::RenderScene(
             ib.localBounds = localInstBounds;
             ic->dirty = false;
         }
-        if (!ib.buffer) continue;
+        if (!ib.buffer) return;
 
-        const auto* tf = world.GetComponent<TransformComponent>(e);
+        const auto* tf = &tfComp;
         const AABB worldBounds = TransformAabb(ib.localBounds, tf->worldMatrix);
-        if (!AabbInFrustum(viewFrustum, worldBounds) && !ic->castShadows) continue;
+        if (!AabbInFrustum(viewFrustum, worldBounds) && !ic->castShadows) return;
 
         const std::uint32_t objIdx = static_cast<std::uint32_t>(m_frameObjects.size());
         m_frameObjects.emplace_back();
@@ -2803,21 +2807,21 @@ void SceneRenderer::RenderScene(
         idi.isAlphaMask = (ic->material.alphaMode == AlphaMode::Mask);
         idi.worldBounds = worldBounds;
         m_instancedDraws.push_back(idi);
-    }
+    });
 
     // 7D. 收集 TerrainComponent（同步压入 ObjectSSBO 以支持阴影与 DepthNormal + 块级视锥裁剪）
-    for (Entity e : world.View<TransformComponent, TerrainComponent>()) {
+    world.ForEach<TransformComponent, TerrainComponent>([&](Entity e, TransformComponent& tfComp, TerrainComponent& tcComp) {
         const auto* tag = world.GetComponent<TagComponent>(e);
-        if (tag && !tag->active) continue;
-        const auto* tc = world.GetComponent<TerrainComponent>(e);
-        if (tc->meshKey.empty()) continue;
+        if (tag && !tag->active) return;
+        const auto* tc = &tcComp;
+        if (tc->meshKey.empty()) return;
 
         const GpuMesh* tMesh = GetOrUploadMesh(tc->meshKey, PrimitiveMeshType::None);
-        if (!tMesh || tMesh->indexCount == 0) continue;
+        if (!tMesh || tMesh->indexCount == 0) return;
 
-        const auto* tf = world.GetComponent<TransformComponent>(e);
+        const auto* tf = &tfComp;
         const AABB worldBounds = TransformAabb(tMesh->bounds, tf->worldMatrix);
-        if (!AabbInFrustum(viewFrustum, worldBounds) && !tc->castShadows) continue;
+        if (!AabbInFrustum(viewFrustum, worldBounds) && !tc->castShadows) return;
 
         const std::uint32_t objIdx = static_cast<std::uint32_t>(m_frameObjects.size());
         m_frameObjects.emplace_back();
@@ -2850,7 +2854,7 @@ void SceneRenderer::RenderScene(
         tdi.castShadows = tc->castShadows;
         tdi.worldBounds = worldBounds;
         m_terrainDraws.push_back(std::move(tdi));
-    }
+    });
 
     // 排序不透明绘制（减少着色器变体/网格/材质绑定切换），透明按距相机由远到近排序
     std::sort(m_opaqueDraws.begin(), m_opaqueDraws.end(), [](const DrawItem& a, const DrawItem& b) {
