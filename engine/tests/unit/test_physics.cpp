@@ -98,3 +98,73 @@ TEST_CASE("Physics - Trigger 触发器进入回调") {
 
     physics.Shutdown();
 }
+
+TEST_CASE("PHY-01 & PHY-02 - Kinematic 平台同步与 Collider/RigidBody/Scale 数据变化自动生效") {
+    PhysicsWorld physics;
+    REQUIRE(physics.Initialize());
+
+    World world;
+
+    // 1. Kinematic 平台移动后无需手动 InvalidateBody，新位置立即命中且旧位置不命中
+    Entity platform = world.CreateEntity("KinematicPlatform");
+    world.GetComponent<TransformComponent>(platform)->position = Vec3(0.0f, 2.0f, 0.0f);
+    world.AddComponent<ColliderComponent>(platform).boxHalfExtents = Vec3(1.0f, 0.25f, 1.0f);
+    world.AddComponent<RigidBodyComponent>(platform).motionType = BodyMotionType::Kinematic;
+
+    physics.SyncBodies(world);
+    CHECK(physics.Raycast(Vec3(0.0f, 5.0f, 0.0f), Vec3(0.0f, -1.0f, 0.0f), 4.0f).hit);
+
+    world.GetComponent<TransformComponent>(platform)->position = Vec3(10.0f, 2.0f, 0.0f);
+    physics.Step(world, 1.0f / 60.0f);
+    CHECK(physics.Raycast(Vec3(10.0f, 5.0f, 0.0f), Vec3(0.0f, -1.0f, 0.0f), 4.0f).hit);
+    CHECK_FALSE(physics.Raycast(Vec3(0.0f, 5.0f, 0.0f), Vec3(0.0f, -1.0f, 0.0f), 4.0f).hit);
+
+    // 2. 碰撞体尺寸扩大/缩小、Transform.scale 变更、切换形状类型、切换层掩码、Static -> Dynamic
+    Entity block = world.CreateEntity("MutatingCollider");
+    world.GetComponent<TransformComponent>(block)->position = Vec3(20.0f, 2.0f, 0.0f);
+    {
+        auto& col = world.AddComponent<ColliderComponent>(block);
+        col.boxHalfExtents = Vec3(0.5f, 0.5f, 0.5f);
+        col.collisionLayer = 0x0001;
+    }
+    world.AddComponent<RigidBodyComponent>(block).motionType = BodyMotionType::Static;
+
+    physics.SyncBodies(world);
+    CHECK_FALSE(physics.Raycast(Vec3(24.0f, 5.0f, 0.0f), Vec3(0.0f, -1.0f, 0.0f), 4.0f).hit);
+
+    // 扩大 boxHalfExtents 至 5.0
+    world.GetComponent<ColliderComponent>(block)->boxHalfExtents = Vec3(5.0f, 0.5f, 0.5f);
+    physics.SyncBodies(world);
+    CHECK(physics.Raycast(Vec3(24.0f, 5.0f, 0.0f), Vec3(0.0f, -1.0f, 0.0f), 4.0f).hit);
+
+    // 缩回 0.5，再通过 Transform.scale.x = 10 放大
+    world.GetComponent<ColliderComponent>(block)->boxHalfExtents = Vec3(0.5f, 0.5f, 0.5f);
+    physics.SyncBodies(world);
+    CHECK_FALSE(physics.Raycast(Vec3(24.0f, 5.0f, 0.0f), Vec3(0.0f, -1.0f, 0.0f), 4.0f).hit);
+
+    world.GetComponent<TransformComponent>(block)->scale.x = 10.0f;
+    physics.SyncBodies(world);
+    CHECK(physics.Raycast(Vec3(24.0f, 5.0f, 0.0f), Vec3(0.0f, -1.0f, 0.0f), 4.0f).hit);
+
+    // 切换碰撞层掩码：仅 layer 0x0002 可命中
+    world.GetComponent<ColliderComponent>(block)->collisionLayer = 0x0002;
+    physics.SyncBodies(world);
+    CHECK_FALSE(physics.Raycast(Vec3(24.0f, 5.0f, 0.0f), Vec3(0.0f, -1.0f, 0.0f), 4.0f, true, 0x0001).hit);
+    CHECK(physics.Raycast(Vec3(24.0f, 5.0f, 0.0f), Vec3(0.0f, -1.0f, 0.0f), 4.0f, true, 0x0002).hit);
+
+    // 切换为 Dynamic 并验证受重力下落
+    world.GetComponent<TransformComponent>(block)->scale = Vec3(1.0f);
+    world.GetComponent<RigidBodyComponent>(block)->motionType = BodyMotionType::Dynamic;
+    const float yBeforeFall = world.GetComponent<TransformComponent>(block)->position.y;
+    for (int i = 0; i < 30; ++i) {
+        physics.Step(world, 1.0f / 60.0f);
+    }
+    CHECK(world.GetComponent<TransformComponent>(block)->position.y < yBeforeFall - 0.5f);
+
+    // InvalidateBody 仍可用
+    CHECK(physics.InvalidateBody(block));
+    physics.SyncBodies(world);
+    CHECK(physics.HasBody(block));
+
+    physics.Shutdown();
+}

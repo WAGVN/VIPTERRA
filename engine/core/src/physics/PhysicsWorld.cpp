@@ -266,11 +266,126 @@ struct PhysicsWorld::Impl {
     std::unique_ptr<VipterraJoltJobSystem> jobSystem;
     std::unique_ptr<JPH::PhysicsSystem> physicsSystem;
 
+    struct SyncedBodyState {
+        std::uint64_t configHash = 0;
+        BodyMotionType motionType = BodyMotionType::Dynamic;
+        bool isTrigger = false;
+        Vec3 centerOffset{0.0f};
+    };
+
     // 预分配到 maxBodies 的扁平 O(1) 槽位表：仅主线程修改结构，工作线程可无锁读取 layer/mask
     std::vector<BodySlot> bodySlots;
     std::unordered_map<std::uint64_t, JPH::BodyID> entityToBody;
+    std::unordered_map<std::uint64_t, SyncedBodyState> bodyStates;
+    std::vector<std::uint64_t> kinematicEntities;
     std::unordered_map<std::uint64_t, CharacterRuntime> characters;
+    std::unordered_map<std::uint64_t, std::uint64_t> characterConfigHashes;
     std::unordered_map<std::uint64_t, VehicleRuntime> vehicles;
+    std::unordered_map<std::uint64_t, std::uint64_t> vehicleConfigHashes;
+
+    static void HashBytes(std::uint64_t& h, const void* ptr, std::size_t len) noexcept {
+        const auto* p = static_cast<const std::uint8_t*>(ptr);
+        for (std::size_t i = 0; i < len; ++i) {
+            h ^= static_cast<std::uint64_t>(p[i]);
+            h *= 1099511628211ULL;
+        }
+    }
+
+    static void HashString(std::uint64_t& h, const std::string& s) noexcept {
+        const std::uint64_t len = s.size();
+        HashBytes(h, &len, sizeof(len));
+        if (!s.empty()) HashBytes(h, s.data(), s.size());
+    }
+
+    static std::uint64_t ComputeBodyConfigHash(
+        const RigidBodyComponent& rb,
+        const ColliderComponent& col,
+        const Vec3& absScale,
+        std::uint64_t meshRev
+    ) noexcept {
+        std::uint64_t h = 14695981039346656037ULL;
+        HashBytes(h, &rb.motionType, sizeof(rb.motionType));
+        HashBytes(h, &rb.mass, sizeof(rb.mass));
+        HashBytes(h, &rb.linearDamping, sizeof(rb.linearDamping));
+        HashBytes(h, &rb.angularDamping, sizeof(rb.angularDamping));
+        HashBytes(h, &rb.friction, sizeof(rb.friction));
+        HashBytes(h, &rb.restitution, sizeof(rb.restitution));
+        HashBytes(h, &rb.gravityFactor, sizeof(rb.gravityFactor));
+        HashBytes(h, &rb.useGravity, sizeof(rb.useGravity));
+        HashBytes(h, &rb.allowSleep, sizeof(rb.allowSleep));
+        HashBytes(h, &rb.enableCCD, sizeof(rb.enableCCD));
+        HashBytes(h, &col.shapeType, sizeof(col.shapeType));
+        HashBytes(h, &col.boxHalfExtents, sizeof(col.boxHalfExtents));
+        HashBytes(h, &col.sphereRadius, sizeof(col.sphereRadius));
+        HashBytes(h, &col.capsuleHalfHeight, sizeof(col.capsuleHalfHeight));
+        HashBytes(h, &col.capsuleRadius, sizeof(col.capsuleRadius));
+        HashBytes(h, &col.cylinderHalfHeight, sizeof(col.cylinderHalfHeight));
+        HashBytes(h, &col.cylinderRadius, sizeof(col.cylinderRadius));
+        HashBytes(h, &col.centerOffset, sizeof(col.centerOffset));
+        HashBytes(h, &col.isTrigger, sizeof(col.isTrigger));
+        HashBytes(h, &col.collisionLayer, sizeof(col.collisionLayer));
+        HashBytes(h, &col.collisionMask, sizeof(col.collisionMask));
+        HashBytes(h, &absScale, sizeof(absScale));
+        HashBytes(h, &meshRev, sizeof(meshRev));
+        HashString(h, col.meshAssetKey);
+        HashString(h, col.hitboxTag);
+        return h;
+    }
+
+    static std::uint64_t ComputeCharConfigHash(const CharacterControllerComponent& cc) noexcept {
+        std::uint64_t h = 14695981039346656037ULL;
+        HashBytes(h, &cc.radius, sizeof(cc.radius));
+        HashBytes(h, &cc.standingHeight, sizeof(cc.standingHeight));
+        HashBytes(h, &cc.crouchHeight, sizeof(cc.crouchHeight));
+        HashBytes(h, &cc.proneHeight, sizeof(cc.proneHeight));
+        HashBytes(h, &cc.swimHeight, sizeof(cc.swimHeight));
+        HashBytes(h, &cc.maxSlopeAngleDeg, sizeof(cc.maxSlopeAngleDeg));
+        HashBytes(h, &cc.mass, sizeof(cc.mass));
+        HashBytes(h, &cc.collisionLayer, sizeof(cc.collisionLayer));
+        HashBytes(h, &cc.collisionMask, sizeof(cc.collisionMask));
+        return h;
+    }
+
+    static std::uint64_t ComputeVehicleConfigHash(const VehicleComponent& vc) noexcept {
+        std::uint64_t h = 14695981039346656037ULL;
+        HashBytes(h, &vc.chassisHalfExtents, sizeof(vc.chassisHalfExtents));
+        HashBytes(h, &vc.chassisMass, sizeof(vc.chassisMass));
+        HashBytes(h, &vc.centerOfMassDrop, sizeof(vc.centerOfMassDrop));
+        HashBytes(h, &vc.maxEngineTorque, sizeof(vc.maxEngineTorque));
+        HashBytes(h, &vc.maxRpm, sizeof(vc.maxRpm));
+        HashBytes(h, &vc.maxSteerAngleDeg, sizeof(vc.maxSteerAngleDeg));
+        HashBytes(h, &vc.collisionLayer, sizeof(vc.collisionLayer));
+        HashBytes(h, &vc.collisionMask, sizeof(vc.collisionMask));
+        return h;
+    }
+
+    void SyncKinematicBodiesImpl(World& world) {
+        if (kinematicEntities.empty()) return;
+        auto& bi = BodyIface();
+        for (std::uint64_t packed : kinematicEntities) {
+            const Entity e = Entity::Unpack(packed);
+            if (!world.IsAlive(e)) continue;
+            auto bIt = entityToBody.find(packed);
+            if (bIt == entityToBody.end() || bIt->second.IsInvalid()) continue;
+            const auto* col = world.GetComponent<ColliderComponent>(e);
+            if (!col) continue;
+
+            const Mat4 worldMat = TransformSystem::ComputeWorldMatrix(world, e);
+            Vec3 worldPos{0.0f}, worldScale{1.0f};
+            Quat worldRot{1.0f, 0.0f, 0.0f, 0.0f};
+            TransformSystem::DecomposeMatrix(worldMat, worldPos, worldRot, worldScale);
+            const Vec3 finalPos = worldPos + worldRot * col->centerOffset;
+
+            JPH::RVec3 curPos;
+            JPH::Quat curRot;
+            bi.GetPositionAndRotation(bIt->second, curPos, curRot);
+            const Vec3 curP = FromJph(curPos);
+            const Quat curQ = FromJph(curRot);
+            if (glm::length2(finalPos - curP) > 1e-8f || std::abs(glm::dot(worldRot, curQ)) < 0.999999f) {
+                bi.SetPositionAndRotation(bIt->second, ToJph(finalPos), ToJph(worldRot), JPH::EActivation::Activate);
+            }
+        }
+    }
 
     // 无锁休眠追踪位图：记录本步从活跃转入休眠的刚体以完成最终静止位姿回写
     std::unique_ptr<std::atomic<std::uint64_t>[]> justDeactivatedWords;
@@ -552,6 +667,10 @@ void PhysicsWorld::ResetBodies() {
     for (std::size_t i = 0; i < m_impl->justDeactivatedWordCount; ++i) {
         m_impl->justDeactivatedWords[i].store(0, std::memory_order_relaxed);
     }
+    m_impl->bodyStates.clear();
+    m_impl->kinematicEntities.clear();
+    m_impl->characterConfigHashes.clear();
+    m_impl->vehicleConfigHashes.clear();
     m_impl->failedMeshColVersions.clear();
     m_impl->needsSync = true;
     {
@@ -571,17 +690,124 @@ void PhysicsWorld::SyncBodies(World& world) {
     const std::uint64_t terrainVer = world.GetPoolStructureVersion<TerrainComponent>();
     const std::uint64_t assetGen = m_impl->assets ? m_impl->assets->GetGeneration() : 0;
 
-    if (!m_impl->needsSync &&
+    auto& bi = m_impl->BodyIface();
+    struct PreservedVelocity {
+        Vec3 linear{0.0f};
+        Vec3 angular{0.0f};
+    };
+    std::unordered_map<std::uint64_t, PreservedVelocity> preservedVelocities;
+
+    // 0. 即使组件池结构版本号未变，也必须检测已有 RigidBody/Collider/Transform.scale/Character/Vehicle 的数据字段修改
+    bool dataMutated = false;
+    if (!m_impl->entityToBody.empty()) {
+        std::vector<std::uint64_t> mutatedEntities;
+        for (const auto& kv : m_impl->entityToBody) {
+            const std::uint64_t packed = kv.first;
+            auto stIt = m_impl->bodyStates.find(packed);
+            if (stIt == m_impl->bodyStates.end()) continue; // HeightField / CompoundShape 另行管理
+            const Entity e = Entity::Unpack(packed);
+            if (!world.IsAlive(e)) continue;
+            const auto* rb = world.GetComponent<RigidBodyComponent>(e);
+            const auto* col = world.GetComponent<ColliderComponent>(e);
+            const auto* tf = world.GetComponent<TransformComponent>(e);
+            if (!rb || !col || !tf) continue;
+
+            Vec3 absScale = glm::abs(tf->scale);
+            if (!world.GetParent(e).IsNull()) {
+                Vec3 wp{0.0f}, ws{1.0f};
+                Quat wr{1.0f, 0.0f, 0.0f, 0.0f};
+                TransformSystem::DecomposeMatrix(TransformSystem::ComputeWorldMatrix(world, e), wp, wr, ws);
+                absScale = glm::abs(ws);
+            }
+            std::uint64_t meshRev = 0;
+            if (col->shapeType == ColliderShapeType::Mesh && m_impl->assets) {
+                std::string mKey = col->meshAssetKey;
+                if (mKey.empty()) {
+                    if (const auto* mr = world.GetComponent<MeshRendererComponent>(e)) mKey = mr->meshPath;
+                }
+                if (auto md = m_impl->assets->GetMesh(mKey)) meshRev = md->revision;
+            }
+            const std::uint64_t curHash = Impl::ComputeBodyConfigHash(*rb, *col, absScale, meshRev);
+            if (curHash != stIt->second.configHash) {
+                mutatedEntities.push_back(packed);
+            }
+        }
+        if (!mutatedEntities.empty()) {
+            dataMutated = true;
+            std::vector<JPH::BodyID> destroyIds;
+            destroyIds.reserve(mutatedEntities.size());
+            for (std::uint64_t packed : mutatedEntities) {
+                auto bIt = m_impl->entityToBody.find(packed);
+                if (bIt != m_impl->entityToBody.end() && !bIt->second.IsInvalid()) {
+                    const Entity e = Entity::Unpack(packed);
+                    if (const auto* rb = world.GetComponent<RigidBodyComponent>(e); rb && rb->motionType == BodyMotionType::Dynamic) {
+                        preservedVelocities[packed] = {
+                            FromJphVec(bi.GetLinearVelocity(bIt->second)),
+                            FromJphVec(bi.GetAngularVelocity(bIt->second))
+                        };
+                    }
+                    m_impl->ClearSlot(bIt->second);
+                    destroyIds.push_back(bIt->second);
+                    m_impl->entityToBody.erase(bIt);
+                }
+                m_impl->bodyStates.erase(packed);
+            }
+            if (!destroyIds.empty()) {
+                bi.RemoveBodies(destroyIds.data(), static_cast<int>(destroyIds.size()));
+                bi.DestroyBodies(destroyIds.data(), static_cast<int>(destroyIds.size()));
+            }
+        }
+    }
+
+    for (auto it = m_impl->characters.begin(); it != m_impl->characters.end(); ) {
+        const Entity e = Entity::Unpack(it->first);
+        if (const auto* cc = world.GetComponent<CharacterControllerComponent>(e)) {
+            const std::uint64_t h = Impl::ComputeCharConfigHash(*cc);
+            auto hIt = m_impl->characterConfigHashes.find(it->first);
+            if (hIt != m_impl->characterConfigHashes.end() && hIt->second != h) {
+                if (it->second.virtualChar) m_impl->ClearSlot(it->second.virtualChar->GetInnerBodyID());
+                m_impl->characterConfigHashes.erase(it->first);
+                it = m_impl->characters.erase(it);
+                dataMutated = true;
+                continue;
+            }
+        }
+        ++it;
+    }
+    for (auto it = m_impl->vehicles.begin(); it != m_impl->vehicles.end(); ) {
+        const Entity e = Entity::Unpack(it->first);
+        if (const auto* vc = world.GetComponent<VehicleComponent>(e)) {
+            const std::uint64_t h = Impl::ComputeVehicleConfigHash(*vc);
+            auto hIt = m_impl->vehicleConfigHashes.find(it->first);
+            if (hIt != m_impl->vehicleConfigHashes.end() && hIt->second != h) {
+                if (it->second.constraint) {
+                    m_impl->physicsSystem->RemoveStepListener(it->second.constraint.GetPtr());
+                    m_impl->physicsSystem->RemoveConstraint(it->second.constraint.GetPtr());
+                }
+                if (!it->second.chassisBodyId.IsInvalid()) {
+                    m_impl->ClearSlot(it->second.chassisBodyId);
+                    bi.RemoveBody(it->second.chassisBodyId);
+                    bi.DestroyBody(it->second.chassisBodyId);
+                }
+                m_impl->vehicleConfigHashes.erase(it->first);
+                it = m_impl->vehicles.erase(it);
+                dataMutated = true;
+                continue;
+            }
+        }
+        ++it;
+    }
+
+    if (!m_impl->needsSync && !dataMutated &&
         rbVer == m_impl->syncedRbVer &&
         colVer == m_impl->syncedColVer &&
         charVer == m_impl->syncedCharVer &&
         vehVer == m_impl->syncedVehVer &&
         terrainVer == m_impl->syncedTerrainVer &&
         assetGen == m_impl->syncedAssetGen) {
+        m_impl->SyncKinematicBodiesImpl(world);
         return;
     }
-
-    auto& bi = m_impl->BodyIface();
 
     // 1. 批量收集并销毁已失效的常规刚体
     std::vector<JPH::BodyID> removeIds;
@@ -595,6 +821,7 @@ void PhysicsWorld::SyncBodies(World& world) {
                 removeIds.push_back(it->second);
             }
             m_impl->failedMeshColVersions.erase(it->first);
+            m_impl->bodyStates.erase(it->first);
             it = m_impl->entityToBody.erase(it);
         } else {
             ++it;
@@ -612,6 +839,7 @@ void PhysicsWorld::SyncBodies(World& world) {
             if (it->second.virtualChar) {
                 m_impl->ClearSlot(it->second.virtualChar->GetInnerBodyID());
             }
+            m_impl->characterConfigHashes.erase(it->first);
             it = m_impl->characters.erase(it);
         } else {
             ++it;
@@ -629,6 +857,7 @@ void PhysicsWorld::SyncBodies(World& world) {
                 bi.RemoveBody(it->second.chassisBodyId);
                 bi.DestroyBody(it->second.chassisBodyId);
             }
+            m_impl->vehicleConfigHashes.erase(it->first);
             it = m_impl->vehicles.erase(it);
         } else {
             ++it;
@@ -672,6 +901,7 @@ void PhysicsWorld::SyncBodies(World& world) {
             TransformSystem::DecomposeMatrix(worldMat, worldPos, worldRot, worldScale);
 
             JPH::ShapeRefC shape;
+            std::uint64_t meshRev = 0;
             if (col->shapeType == ColliderShapeType::Mesh) {
                 std::string mKey = col->meshAssetKey;
                 if (mKey.empty()) {
@@ -684,6 +914,7 @@ void PhysicsWorld::SyncBodies(World& world) {
                     m_impl->failedMeshColVersions[packed] = (colVer ^ assetGen);
                     continue;
                 }
+                meshRev = meshData->revision;
 
                 JPH::ShapeRefC unitShape;
                 auto cacheIt = m_impl->meshShapeCache.find(mKey);
@@ -770,6 +1001,10 @@ void PhysicsWorld::SyncBodies(World& world) {
             if (motion == JPH::EMotionType::Dynamic) {
                 bcs.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
                 bcs.mMassPropertiesOverride.mMass = std::max(0.01f, rb->mass);
+                if (auto pvIt = preservedVelocities.find(packed); pvIt != preservedVelocities.end()) {
+                    bcs.mLinearVelocity = ToJphVec(pvIt->second.linear);
+                    bcs.mAngularVelocity = ToJphVec(pvIt->second.angular);
+                }
             }
 
             JPH::Body* body = bi.CreateBody(bcs);
@@ -782,6 +1017,12 @@ void PhysicsWorld::SyncBodies(World& world) {
                 addActiveIds.push_back(id);
             }
             m_impl->entityToBody[packed] = id;
+            m_impl->bodyStates[packed] = Impl::SyncedBodyState{
+                Impl::ComputeBodyConfigHash(*rb, *col, glm::abs(worldScale), meshRev),
+                rb->motionType,
+                col->isTrigger,
+                col->centerOffset
+            };
             m_impl->RegisterSlot(id, BodySlot{
                 packed, id.GetSequenceNumber(), col->collisionLayer, col->collisionMask, col->isTrigger, true, col->hitboxTag
             });
@@ -838,6 +1079,7 @@ void PhysicsWorld::SyncBodies(World& world) {
             }
 
             m_impl->characters.emplace(packed, CharacterRuntime{std::move(cv), cc->stance, cc->radius, totalH, charPos.y, true, false});
+            m_impl->characterConfigHashes[packed] = Impl::ComputeCharConfigHash(*cc);
         }
     }
 
@@ -936,8 +1178,17 @@ void PhysicsWorld::SyncBodies(World& world) {
             vr.constraint = std::move(constraint);
             vr.tester = std::move(tester);
             m_impl->vehicles.emplace(packed, std::move(vr));
+            m_impl->vehicleConfigHashes[packed] = Impl::ComputeVehicleConfigHash(*vc);
         }
     }
+
+    m_impl->kinematicEntities.clear();
+    for (const auto& kv : m_impl->bodyStates) {
+        if (kv.second.motionType == BodyMotionType::Kinematic) {
+            m_impl->kinematicEntities.push_back(kv.first);
+        }
+    }
+    m_impl->SyncKinematicBodiesImpl(world);
 
     m_impl->syncedRbVer = rbVer;
     m_impl->syncedColVer = colVer;
@@ -950,17 +1201,41 @@ void PhysicsWorld::SyncBodies(World& world) {
 
 bool PhysicsWorld::InvalidateBody(Entity entity) {
     if (!m_impl->initialized) return false;
-    auto it = m_impl->entityToBody.find(entity.Pack());
-    if (it == m_impl->entityToBody.end()) return false;
+    const std::uint64_t packed = entity.Pack();
+    bool removedAny = false;
     auto& bi = m_impl->BodyIface();
-    if (!it->second.IsInvalid()) {
-        m_impl->ClearSlot(it->second);
-        bi.RemoveBody(it->second);
-        bi.DestroyBody(it->second);
+    if (auto it = m_impl->entityToBody.find(packed); it != m_impl->entityToBody.end()) {
+        if (!it->second.IsInvalid()) {
+            m_impl->ClearSlot(it->second);
+            bi.RemoveBody(it->second);
+            bi.DestroyBody(it->second);
+        }
+        m_impl->entityToBody.erase(it);
+        m_impl->bodyStates.erase(packed);
+        removedAny = true;
     }
-    m_impl->entityToBody.erase(it);
-    m_impl->needsSync = true;
-    return true;
+    if (auto cit = m_impl->characters.find(packed); cit != m_impl->characters.end()) {
+        if (cit->second.virtualChar) m_impl->ClearSlot(cit->second.virtualChar->GetInnerBodyID());
+        m_impl->characters.erase(cit);
+        m_impl->characterConfigHashes.erase(packed);
+        removedAny = true;
+    }
+    if (auto vit = m_impl->vehicles.find(packed); vit != m_impl->vehicles.end()) {
+        if (vit->second.constraint) {
+            m_impl->physicsSystem->RemoveStepListener(vit->second.constraint.GetPtr());
+            m_impl->physicsSystem->RemoveConstraint(vit->second.constraint.GetPtr());
+        }
+        if (!vit->second.chassisBodyId.IsInvalid()) {
+            m_impl->ClearSlot(vit->second.chassisBodyId);
+            bi.RemoveBody(vit->second.chassisBodyId);
+            bi.DestroyBody(vit->second.chassisBodyId);
+        }
+        m_impl->vehicles.erase(vit);
+        m_impl->vehicleConfigHashes.erase(packed);
+        removedAny = true;
+    }
+    if (removedAny) m_impl->needsSync = true;
+    return removedAny;
 }
 
 int PhysicsWorld::Step(World& world, float deltaTime) {
@@ -974,6 +1249,9 @@ int PhysicsWorld::Step(World& world, float deltaTime) {
     const JPH::Vec3 gravity = m_impl->physicsSystem->GetGravity();
 
     while (m_accumulator >= m_fixedTimeStep && steps < kMaxSubSteps) {
+        // 0. 每步推进前同步 Kinematic 刚体（确保移动平台位姿变化实时生效）
+        m_impl->SyncKinematicBodiesImpl(world);
+
         // 1. 推进全部载具控制器输入
         for (auto& kv : m_impl->vehicles) {
             const Entity e = Entity::Unpack(kv.first);
