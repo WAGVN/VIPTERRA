@@ -810,6 +810,11 @@ void PhysicsWorld::SyncBodies(World& world) {
             const auto* tf = world.GetComponent<TransformComponent>(e);
             if (!tf) continue;
             const auto* cc = &cData[i];
+            const Mat4 charWorldMat = TransformSystem::ComputeWorldMatrix(world, e);
+            Vec3 charPos{0.0f}, charScale{1.0f};
+            Quat charRot{1.0f, 0.0f, 0.0f, 0.0f};
+            TransformSystem::DecomposeMatrix(charWorldMat, charPos, charRot, charScale);
+
             const float totalH = GetStanceTotalHeight(*cc, cc->stance);
             auto capShape = MakeCharacterCapsuleShape(cc->radius, totalH);
 
@@ -822,7 +827,7 @@ void PhysicsWorld::SyncBodies(World& world) {
             settings->mInnerBodyLayer = Layers::MOVING;
 
             JPH::Ref<JPH::CharacterVirtual> cv = new JPH::CharacterVirtual(
-                settings, ToJph(tf->position), ToJph(tf->rotation), m_impl->physicsSystem.get()
+                settings, ToJph(charPos), ToJph(charRot), m_impl->physicsSystem.get()
             );
 
             const JPH::BodyID innerId = cv->GetInnerBodyID();
@@ -832,7 +837,7 @@ void PhysicsWorld::SyncBodies(World& world) {
                 });
             }
 
-            m_impl->characters.emplace(packed, CharacterRuntime{std::move(cv), cc->stance, cc->radius, totalH, tf->position.y, true, false});
+            m_impl->characters.emplace(packed, CharacterRuntime{std::move(cv), cc->stance, cc->radius, totalH, charPos.y, true, false});
         }
     }
 
@@ -1216,12 +1221,19 @@ int PhysicsWorld::Step(World& world, float deltaTime) {
         auto* cc = world.GetComponent<CharacterControllerComponent>(e);
         const auto* cv = kv.second.virtualChar.GetPtr();
         if (!tf || !cc || !cv) continue;
-        tf->position = FromJph(cv->GetPosition());
-        tf->dirty = true;
-        if (world.GetParent(e).IsNull()) {
+        const Vec3 worldPos = FromJph(cv->GetPosition());
+        const Entity parent = world.GetParent(e);
+        if (parent.IsNull()) {
+            tf->position = worldPos;
+            tf->dirty = true;
             tf->RefreshLocalCache();
             tf->worldMatrix = tf->cachedLocalMatrix;
             tf->dirty = false;
+        } else {
+            const Mat4 parentWorld = TransformSystem::ComputeWorldMatrix(world, parent);
+            tf->position = Vec3(glm::inverse(parentWorld) * Vec4(worldPos, 1.0f));
+            tf->InvalidateLocalCache();
+            tf->worldMatrix = parentWorld * tf->GetLocalMatrix();
         }
         cc->isGrounded = (cv->GetGroundState() == JPH::CharacterVirtual::EGroundState::OnGround);
         cc->groundNormal = FromJphVec(cv->GetGroundNormal());
@@ -1612,12 +1624,21 @@ bool PhysicsWorld::TeleportCharacter(World& world, Entity entity, const Vec3& po
     if (!m_impl->initialized || !world.IsAlive(entity)) return false;
     SyncBodies(world);
     if (auto* tf = world.GetComponent<TransformComponent>(entity)) {
-        tf->position = position;
-        tf->dirty = true;
+        const Entity parent = world.GetParent(entity);
+        if (parent.IsNull()) {
+            tf->position = position;
+            tf->InvalidateLocalCache();
+        } else {
+            const Mat4 parentWorld = TransformSystem::ComputeWorldMatrix(world, parent);
+            tf->position = Vec3(glm::inverse(parentWorld) * Vec4(position, 1.0f));
+            tf->InvalidateLocalCache();
+        }
     }
     auto it = m_impl->characters.find(entity.Pack());
     if (it == m_impl->characters.end() || !it->second.virtualChar) return false;
     it->second.virtualChar->SetPosition(ToJph(position));
+    it->second.prevY = position.y;
+    it->second.hasPrevY = true;
     return true;
 }
 

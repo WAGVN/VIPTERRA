@@ -179,20 +179,22 @@ void WorldStreamer::ShiftWorldOrigin(
     if (glm::length2(shiftDelta) < 1e-8f) return;
     m_originOffset += glm::dvec3(shiftDelta);
 
+    // 仅平移根实体局部位置；CharacterController 与刚体由 physics->ShiftOrigin 统一原地平移，避免双重偏移与速度丢失
     for (Entity e : world.GetAliveEntities()) {
         if (!world.GetParent(e).IsNull()) continue;
         if (auto* tf = world.GetComponent<TransformComponent>(e)) {
             tf->position -= shiftDelta;
-            tf->dirty = true;
-            if (physics) {
-                if (world.HasComponent<CharacterControllerComponent>(e)) {
-                    physics->TeleportCharacter(world, e, tf->position);
-                } else if (world.HasComponent<RigidBodyComponent>(e)) {
-                    physics->InvalidateBody(e);
-                }
-            }
+            tf->InvalidateLocalCache();
         }
     }
+
+    if (targets && targets->voxels) {
+        targets->voxels->SetWorldOriginOffset(
+            Vec3(static_cast<float>(m_originOffset.x), static_cast<float>(m_originOffset.y), static_cast<float>(m_originOffset.z)),
+            &world
+        );
+    }
+
     TransformSystem::UpdateAll(world);
 
     if (physics) {
@@ -201,12 +203,6 @@ void WorldStreamer::ShiftWorldOrigin(
     }
     CameraSystem::ShiftOrigin(world, shiftDelta);
     if (targets) {
-        if (targets->voxels) {
-            targets->voxels->SetWorldOriginOffset(
-                Vec3(static_cast<float>(m_originOffset.x), static_cast<float>(m_originOffset.y), static_cast<float>(m_originOffset.z)),
-                &world
-            );
-        }
         if (targets->ai) targets->ai->ShiftOrigin(world, shiftDelta);
         if (targets->navigation) targets->navigation->ShiftOrigin(world, shiftDelta);
         if (targets->ballistics) targets->ballistics->ShiftOrigin(shiftDelta);
