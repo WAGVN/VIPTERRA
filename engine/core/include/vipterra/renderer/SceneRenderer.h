@@ -70,6 +70,9 @@ public:
     /// 使指定纹理的 GPU 缓存失效（供运行时重绘体素图集或地形权重贴图）
     void InvalidateTexture(const std::string& key);
 
+    /// 使 CSM 级联阴影缓存失效（切换场景/移动大世界原点/更改投影时调用）
+    void InvalidateShadowCascades();
+
     /// 原地更新同尺寸 RGBA8 纹理像素内容（尺寸与格式一致时不重建纹理与 BindingSet）
     void UpdateTextureInPlace(const std::string& key, const ImageDataRGBA8& img, bool hwSrgb);
 
@@ -372,9 +375,17 @@ private:
     std::array<Mat4, 4> m_cachedCascadeViewProj{Mat4(1.0f), Mat4(1.0f), Mat4(1.0f), Mat4(1.0f)};
     std::array<Vec3, 4> m_cachedShadowCamPos{};
     std::array<Vec3, 4> m_cachedShadowCamFwd{};
+    std::array<Vec3, 4> m_cachedShadowCamUp{};
     std::array<std::uint64_t, 4> m_shadowCascadeLastRenderFrame{};
+    std::array<std::uint64_t, 4> m_cachedCascadeCasterHash{};
     std::array<bool, 4> m_shadowCascadeValid{};
     Vec3 m_cachedShadowLightDir{0.0f, -1.0f, 0.0f};
+    Mat4 m_cachedShadowProj{1.0f};
+    Vec4 m_cachedCsmSplits{0.0f};
+    int m_cachedCsmCascadeCount = 0;
+    float m_cachedShadowBias = -1.0f;
+    float m_cachedShadowOrthoSize = -1.0f;
+    const World* m_cachedShadowWorldPtr = nullptr;
 
     // 可复用每帧收集容器（稳态零堆分配）
     std::vector<GpuVertex> m_vertexPackScratch;

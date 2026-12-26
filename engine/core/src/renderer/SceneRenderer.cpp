@@ -1226,6 +1226,11 @@ void SceneRenderer::UpdateAlpha8TextureInPlace(
     m_textureCache.emplace(ck, CachedTextureEntry{tex, nvrhi::Format::R8_UNORM, td.width, td.height, approxBytes, m_renderFrameIndex});
 }
 
+void SceneRenderer::InvalidateShadowCascades() {
+    m_shadowCascadeValid.fill(false);
+    m_cachedCascadeCasterHash.fill(0);
+}
+
 void SceneRenderer::InvalidatePassBindingSets() {
     m_ssaoBs = nullptr;
     m_blurBs = nullptr;
@@ -1366,6 +1371,7 @@ bool SceneRenderer::CreateOutputTargets(std::uint32_t width, std::uint32_t heigh
 
 bool SceneRenderer::CreateSceneTargets(std::uint32_t width, std::uint32_t height) {
     InvalidatePassBindingSets();
+    InvalidateShadowCascades();
     m_sceneWidth = std::max(2u, width);
     m_sceneHeight = std::max(2u, height);
 
@@ -1982,17 +1988,34 @@ void SceneRenderer::RenderScene(
         candidateLights.resize(16u);
     }
 
-    // 6. 4 级级联阴影矩阵计算与远景级联 2/3 跳帧缓存决策
+    // 6. 4 级级联阴影矩阵计算与缓存键校验（投射者变化将在收集完成后校验）
     const int activeCascadeCount = (m_settings.enableShadows && hasShadowLight)
         ? std::clamp(m_settings.csmCascadeCount, 1, 4)
         : 0;
     std::array<bool, 4> renderCascade{false, false, false, false};
+    std::array<Mat4, 4> candidateCascadeViewProj = m_cachedCascadeViewProj;
 
     if (activeCascadeCount > 0) {
-        const float dirDot = glm::dot(glm::normalize(shadowLightDir), glm::normalize(m_cachedShadowLightDir));
-        if (dirDot < 0.99995f) {
-            m_shadowCascadeValid.fill(false);
-            m_cachedShadowLightDir = glm::normalize(shadowLightDir);
+        const Vec3 normLightDir = glm::normalize(shadowLightDir);
+        const float dirDot = glm::dot(normLightDir, glm::normalize(m_cachedShadowLightDir));
+        const bool globalShadowKeyChanged =
+            (dirDot < 0.99995f) ||
+            (m_cachedShadowWorldPtr != &world) ||
+            (m_cachedCsmCascadeCount != activeCascadeCount) ||
+            (m_cachedCsmSplits != m_settings.csmSplitDistances) ||
+            (m_cachedShadowBias != m_settings.shadowBias) ||
+            (m_cachedShadowOrthoSize != m_settings.shadowOrthoSize) ||
+            (std::memcmp(&m_cachedShadowProj, &proj, sizeof(Mat4)) != 0);
+
+        if (globalShadowKeyChanged) {
+            InvalidateShadowCascades();
+            m_cachedShadowLightDir = normLightDir;
+            m_cachedShadowWorldPtr = &world;
+            m_cachedCsmCascadeCount = activeCascadeCount;
+            m_cachedCsmSplits = m_settings.csmSplitDistances;
+            m_cachedShadowBias = m_settings.shadowBias;
+            m_cachedShadowOrthoSize = m_settings.shadowOrthoSize;
+            m_cachedShadowProj = proj;
         }
 
         const Mat4 invVp = glm::inverse(viewProj);
@@ -2014,26 +2037,32 @@ void SceneRenderer::RenderScene(
             }
         }
 
-        const float splits[5] = {
+        float splits[5] = {
             std::max(0.05f, zNearView),
             std::max(1.0f, m_settings.csmSplitDistances.x),
             std::max(2.0f, m_settings.csmSplitDistances.y),
             std::max(4.0f, m_settings.csmSplitDistances.z),
             std::max(8.0f, m_settings.csmSplitDistances.w)
         };
+        for (int s = 1; s < 5; ++s) {
+            splits[s] = std::max(splits[s], splits[s - 1] + 0.5f);
+        }
         const float denom = std::max(zFarView - zNearView, 1e-3f);
-        const Vec3 safeUp = (std::abs(glm::dot(shadowLightDir, Vec3(0.0f, 1.0f, 0.0f))) > 0.98f)
+        const Vec3 safeUp = (std::abs(glm::dot(normLightDir, Vec3(0.0f, 1.0f, 0.0f))) > 0.98f)
             ? Vec3(0.0f, 0.0f, 1.0f)
             : Vec3(0.0f, 1.0f, 0.0f);
         const float layerRes = static_cast<float>(m_shadowLayerResolution);
 
         for (int c = 0; c < activeCascadeCount; ++c) {
-            const std::uint64_t cadence = (c == 2) ? 2u : ((c == 3) ? 4u : 1u);
-            const bool canReuse = (c >= 2) && m_shadowCascadeValid[c] &&
-                                  ((m_renderFrameIndex - m_shadowCascadeLastRenderFrame[c]) < cadence) &&
-                                  glm::length2(camPos - m_cachedShadowCamPos[c]) < 4.0f &&
-                                  glm::dot(camForward, m_cachedShadowCamFwd[c]) > 0.999f;
-            if (canReuse) continue;
+            const std::uint64_t cadence = (c == 2)
+                ? std::max<std::uint64_t>(1u, m_settings.csmFarCascade2Cadence)
+                : ((c == 3) ? std::max<std::uint64_t>(1u, m_settings.csmFarCascade3Cadence) : 1u);
+            const bool canReuseCam = (c >= 2) && m_shadowCascadeValid[c] &&
+                                     ((m_renderFrameIndex - m_shadowCascadeLastRenderFrame[c]) < cadence) &&
+                                     glm::length2(camPos - m_cachedShadowCamPos[c]) < 4.0f &&
+                                     glm::dot(camForward, m_cachedShadowCamFwd[c]) > 0.999f &&
+                                     glm::dot(camUp, m_cachedShadowCamUp[c]) > 0.999f;
+            if (canReuseCam) continue;
 
             renderCascade[c] = true;
             const float t0 = std::clamp((splits[c] - zNearView) / denom, 0.0f, 1.0f);
@@ -2053,7 +2082,7 @@ void SceneRenderer::RenderScene(
             }
             radius = std::ceil(radius * 16.0f) / 16.0f;
 
-            const Mat4 lightView = glm::lookAtRH(center - shadowLightDir * (radius + 60.0f), center, safeUp);
+            const Mat4 lightView = glm::lookAtRH(center - normLightDir * (radius + 60.0f), center, safeUp);
             const Mat4 lightProj = BuildVulkanOrtho(-radius, radius, -radius, radius, 0.5f, radius * 2.0f + 120.0f);
             Mat4 lvProj = lightProj * lightView;
             Vec4 shadowOrigin = lvProj * Vec4(0.0f, 0.0f, 0.0f, 1.0f);
@@ -2063,14 +2092,10 @@ void SceneRenderer::RenderScene(
             lvProj[3][0] += offset.x;
             lvProj[3][1] += offset.y;
 
-            m_cachedCascadeViewProj[c] = lvProj;
-            m_shadowCascadeValid[c] = true;
-            m_shadowCascadeLastRenderFrame[c] = m_renderFrameIndex;
-            m_cachedShadowCamPos[c] = camPos;
-            m_cachedShadowCamFwd[c] = camForward;
+            candidateCascadeViewProj[c] = lvProj;
         }
     } else {
-        m_shadowCascadeValid.fill(false);
+        InvalidateShadowCascades();
     }
 
     // 7. 重置可复用帧收集容器（稳态零堆分配）
@@ -2698,6 +2723,60 @@ void SceneRenderer::RenderScene(
     // ==================== Pass 1: 4 层 CSM Texture2DArray 阴影深度 ====================
     m_renderCmd->beginTimerQuery(tfSlot.shadow);
     if (activeCascadeCount > 0) {
+        auto hashBytes = [](std::uint64_t h, const void* ptr, std::size_t len) noexcept {
+            const auto* p = static_cast<const std::uint8_t*>(ptr);
+            for (std::size_t i = 0; i < len; ++i) {
+                h ^= static_cast<std::uint64_t>(p[i]);
+                h *= 1099511628211ULL;
+            }
+            return h;
+        };
+
+        for (int c = 0; c < activeCascadeCount; ++c) {
+            const Mat4& testVp = renderCascade[c] ? candidateCascadeViewProj[c] : m_cachedCascadeViewProj[c];
+            const Frustum6 testFrustum = ExtractFrustum(testVp);
+            std::uint64_t casterHash = 14695981039346656037ULL;
+            for (const auto& item : m_opaqueDraws) {
+                if (!item.castShadows) continue;
+                if (!AabbInFrustum(testFrustum, item.worldBounds)) continue;
+                casterHash = hashBytes(casterHash, &item.mesh, sizeof(item.mesh));
+                casterHash = hashBytes(casterHash, &item.worldBounds.min, sizeof(Vec3) * 2);
+                if (item.objectIdx < m_frameObjects.size()) {
+                    casterHash = hashBytes(casterHash, &m_frameObjects[item.objectIdx].model, sizeof(Mat4));
+                }
+                if (item.boneBase != kNoSkinBoneBase && item.boneBase < m_frameBones.size()) {
+                    casterHash = hashBytes(casterHash, &m_frameBones[item.boneBase], sizeof(Mat4));
+                }
+            }
+            for (const auto& idi : m_instancedDraws) {
+                if (!idi.castShadows || idi.instanceCount == 0) continue;
+                if (!AabbInFrustum(testFrustum, idi.worldBounds)) continue;
+                casterHash = hashBytes(casterHash, &idi.mesh, sizeof(idi.mesh));
+                casterHash = hashBytes(casterHash, &idi.instanceCount, sizeof(idi.instanceCount));
+                casterHash = hashBytes(casterHash, &idi.worldBounds.min, sizeof(Vec3) * 2);
+            }
+            for (const auto& td : m_terrainDraws) {
+                if (!td.castShadows) continue;
+                if (!AabbInFrustum(testFrustum, td.worldBounds)) continue;
+                casterHash = hashBytes(casterHash, &td.mesh, sizeof(td.mesh));
+                casterHash = hashBytes(casterHash, &td.worldMatrix, sizeof(Mat4));
+            }
+
+            if (!renderCascade[c] && m_settings.csmInvalidateOnDynamicCasters && casterHash != m_cachedCascadeCasterHash[c]) {
+                renderCascade[c] = true;
+                // 此时 candidateCascadeViewProj[c] 仍是 m_cachedCascadeViewProj[c]（因相机未变），直接重绘
+            }
+            if (renderCascade[c]) {
+                m_cachedCascadeViewProj[c] = candidateCascadeViewProj[c];
+                m_shadowCascadeValid[c] = true;
+                m_shadowCascadeLastRenderFrame[c] = m_renderFrameIndex;
+                m_cachedShadowCamPos[c] = camPos;
+                m_cachedShadowCamFwd[c] = camForward;
+                m_cachedShadowCamUp[c] = camUp;
+                m_cachedCascadeCasterHash[c] = casterHash;
+            }
+        }
+
         ShadowSceneUboData sUbo;
         for (int c = 0; c < 4; ++c) sUbo.cascadeViewProj[c] = m_cachedCascadeViewProj[c];
         m_renderCmd->writeBuffer(m_shadowUbo, &sUbo, sizeof(sUbo));
@@ -3459,6 +3538,12 @@ void SceneRenderer::Shutdown() {
     if (m_context) m_context->WaitIdle();
     FlushRetiredResources(true);
 
+    InvalidateShadowCascades();
+    m_renderFrameIndex = 0;
+    m_cachedShadowWorldPtr = nullptr;
+    m_cachedCsmCascadeCount = 0;
+    m_cachedShadowBias = -1.0f;
+    m_cachedShadowOrthoSize = -1.0f;
     m_iblBaker.Shutdown();
     m_ibl = {};
 

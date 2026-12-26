@@ -46,6 +46,9 @@ struct RenderSettings {
     float shadowBias = 0.002f;
     Vec4 csmSplitDistances{16.0f, 50.0f, 130.0f, 280.0f};
     float csmBiasScale = 1.0f;
+    std::uint32_t csmFarCascade2Cadence = 2; // 级联 2 跳帧更新周期（1=每帧更新）
+    std::uint32_t csmFarCascade3Cadence = 4; // 级联 3 跳帧更新周期（1=每帧更新）
+    bool csmInvalidateOnDynamicCasters = true; // 远级联内投射体移动/变形/增删时同帧立即失效重绘
 
     bool enableSSAO = true;
     bool ssaoHalfResolution = true;

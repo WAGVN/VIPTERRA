@@ -362,3 +362,89 @@ TEST_CASE("SceneRenderer Wave6 SSBO Growth, AutoInstancing, ShadingModels & Rend
     renderer.Shutdown();
     ctx.Shutdown();
 }
+
+TEST_CASE("REN-01 - CSM 远景级联在修改 FOV、分割距离或移动投射体时同帧立即失效重绘") {
+    VulkanContextConfig cfg;
+    cfg.headless = true;
+    cfg.enableValidation = true;
+    VulkanContext ctx;
+    REQUIRE(ctx.Initialize(nullptr, cfg));
+
+    AssetManager assets;
+    SceneRenderer renderer;
+    REQUIRE(renderer.Initialize(&ctx, &assets, 320, 180));
+    renderer.GetSettings().csmCascadeCount = 4;
+    renderer.GetSettings().csmSplitDistances = Vec4(8.0f, 20.0f, 60.0f, 180.0f);
+
+    World world;
+    Entity cam = world.CreateEntity("Cam");
+    world.GetComponent<TransformComponent>(cam)->position = {0.0f, 8.0f, 0.0f};
+    world.GetComponent<TransformComponent>(cam)->SetEulerDegrees({-15.0f, 0.0f, 0.0f});
+    auto& camComp = world.AddComponent<CameraComponent>(cam);
+    camComp.isPrimary = true;
+    camComp.fovDegrees = 60.0f;
+
+    Entity sun = world.CreateEntity("Sun");
+    world.GetComponent<TransformComponent>(sun)->SetEulerDegrees({-55.0f, 25.0f, 0.0f});
+    auto& sl = world.AddComponent<LightComponent>(sun);
+    sl.type = LightType::Directional;
+    sl.intensity = 4.0f;
+    sl.castShadows = true;
+
+    // 地面与远处（z=-85m，位于级联 2/3 内）的阴影投射物
+    Entity floor = world.CreateEntity("Floor");
+    world.GetComponent<TransformComponent>(floor)->position = {0.0f, 0.0f, -85.0f};
+    world.GetComponent<TransformComponent>(floor)->scale = {60.0f, 1.0f, 60.0f};
+    auto& fmr = world.AddComponent<MeshRendererComponent>(floor);
+    fmr.primitive = PrimitiveMeshType::Plane;
+    fmr.castShadows = false;
+
+    Entity farCaster = world.CreateEntity("FarCaster");
+    world.GetComponent<TransformComponent>(farCaster)->position = {-12.0f, 4.0f, -85.0f};
+    world.GetComponent<TransformComponent>(farCaster)->scale = {6.0f, 8.0f, 6.0f};
+    auto& cmr = world.AddComponent<MeshRendererComponent>(farCaster);
+    cmr.primitive = PrimitiveMeshType::Cube;
+    cmr.castShadows = true;
+
+    // 第 1 帧全绘制，第 2 帧静止应当复用级联 2/3（shadowDrawCalls 显著下降）
+    renderer.RenderScene(world);
+    const std::uint32_t frame1ShadowDraws = renderer.GetStats().shadowDrawCalls;
+    renderer.RenderScene(world);
+    const std::uint32_t frame2ShadowDraws = renderer.GetStats().shadowDrawCalls;
+    CHECK(frame1ShadowDraws > frame2ShadowDraws);
+
+    // 移动远景投射体，必须同帧触发重绘，且渲染画面产生变化
+    ImageDataRGBA8 beforeMove;
+    REQUIRE(renderer.ReadbackOutputRGBA8(beforeMove));
+
+    world.GetComponent<TransformComponent>(farCaster)->position.x = 12.0f;
+    renderer.RenderScene(world);
+    CHECK(renderer.GetStats().shadowDrawCalls == frame1ShadowDraws);
+
+    ImageDataRGBA8 afterMove;
+    REQUIRE(renderer.ReadbackOutputRGBA8(afterMove));
+    double moveDiff = 0.0;
+    for (std::size_t i = 0; i < beforeMove.pixels.size(); i += 4) {
+        moveDiff += std::abs(static_cast<int>(afterMove.pixels[i]) - static_cast<int>(beforeMove.pixels[i]));
+    }
+    moveDiff /= static_cast<double>(beforeMove.pixels.size() / 4);
+    CHECK(moveDiff > 0.1);
+
+    // 先静止一帧让级联再次缓存，然后修改 FOV 与 csmSplitDistances，必须同帧立即失效重绘
+    renderer.RenderScene(world);
+    CHECK(renderer.GetStats().shadowDrawCalls < frame1ShadowDraws);
+
+    world.GetComponent<CameraComponent>(cam)->fovDegrees = 35.0f;
+    renderer.RenderScene(world);
+    CHECK(renderer.GetStats().shadowDrawCalls == frame1ShadowDraws);
+
+    renderer.RenderScene(world);
+    CHECK(renderer.GetStats().shadowDrawCalls < frame1ShadowDraws);
+    renderer.GetSettings().csmSplitDistances = Vec4(10.0f, 30.0f, 90.0f, 200.0f);
+    renderer.RenderScene(world);
+    CHECK(renderer.GetStats().shadowDrawCalls == frame1ShadowDraws);
+
+    CHECK(ctx.GetValidationErrorCount() == 0);
+    renderer.Shutdown();
+    ctx.Shutdown();
+}
