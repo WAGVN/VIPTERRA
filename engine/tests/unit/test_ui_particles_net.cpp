@@ -273,3 +273,146 @@ TEST_CASE("NetworkManager UDP loopback 1 Server + 2 Clients, 24KB Reliable fragm
         CHECK(server.GetConnectedPeerCount() == 1u);
     }
 }
+
+TEST_CASE("NET-01: 背压限流、Challenge/Token 认证、ChaCha20-Poly1305 AEAD 与丢包乱序注入测试") {
+    using namespace vipterra;
+    const std::array<std::uint8_t, 32> kPsk = {
+        0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+        0x98, 0xA9, 0xBA, 0xCB, 0xDC, 0xED, 0xFE, 0x0F,
+        0x01, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67, 0x78,
+        0x89, 0x9A, 0xAB, 0xBC, 0xCD, 0xDE, 0xEF, 0xF0
+    };
+
+    // 1. ChaCha20-Poly1305 加密握手 + 32KB 分片可靠传输 + 错误密钥拒绝
+    {
+        NetworkManager srv, cli, badCli;
+        srv.SetPreSharedKey(kPsk);
+        cli.SetPreSharedKey(kPsk);
+        std::array<std::uint8_t, 32> wrongKey = kPsk;
+        wrongKey[0] ^= 0xFFu;
+        badCli.SetPreSharedKey(wrongKey);
+
+        REQUIRE(srv.StartServer(0, 8));
+        REQUIRE(cli.Connect("127.0.0.1", srv.GetBoundPort()));
+        REQUIRE(badCli.Connect("127.0.0.1", srv.GetBoundPort()));
+
+        for (int i = 0; i < 40; ++i) {
+            srv.Poll(0.01f);
+            cli.Poll(0.01f);
+            badCli.Poll(0.01f);
+            if (srv.GetConnectedPeerCount() == 1 && cli.GetConnectedPeerCount() == 1 && i > 10) break;
+        }
+        CHECK(srv.GetConnectedPeerCount() == 1u);
+        CHECK(cli.GetConnectedPeerCount() == 1u);
+        CHECK(badCli.GetConnectedPeerCount() == 0u);
+        CHECK(srv.GetStats().droppedAuthPackets > 0u);
+
+        (void)srv.DrainEvents();
+        (void)cli.DrainEvents();
+
+        std::vector<std::uint8_t> bigMsg(32768u);
+        for (std::size_t i = 0; i < bigMsg.size(); ++i) bigMsg[i] = static_cast<std::uint8_t>((i * 13u) & 0xFFu);
+        CHECK(cli.SendToServer(NetChannel::ReliableOrdered, bigMsg.data(), bigMsg.size()));
+
+        std::vector<std::uint8_t> got;
+        for (int i = 0; i < 60; ++i) {
+            srv.Poll(0.016f);
+            cli.Poll(0.016f);
+            for (auto& ev : srv.DrainEvents()) {
+                if (ev.type == NetEventType::Packet) got = std::move(ev.payload);
+            }
+            if (!got.empty() && cli.GetUnackedCount(0) == 0u) break;
+        }
+        CHECK(got == bigMsg);
+    }
+
+    // 2. 背压上限：sendOverflow / maxPendingReliable 满时返回 false 且计入 droppedBackpressure
+    {
+        NetworkManager srv, cli;
+        NetLimitsConfig lim;
+        lim.maxPendingReliable = 8u;
+        lim.maxSendOverflow = 4u;
+        cli.SetLimits(lim);
+        REQUIRE(srv.StartServer(0, 4));
+        REQUIRE(cli.Connect("127.0.0.1", srv.GetBoundPort()));
+        for (int i = 0; i < 25; ++i) {
+            srv.Poll(0.01f);
+            cli.Poll(0.01f);
+            if (cli.GetConnectedPeerCount() == 1u) break;
+        }
+        REQUIRE(cli.GetConnectedPeerCount() == 1u);
+
+        // 不轮询 srv 让窗口积压直至触发背压
+        bool rejected = false;
+        std::vector<std::uint8_t> small(64u, 0xAAu);
+        for (int i = 0; i < 32; ++i) {
+            if (!cli.SendToServer(NetChannel::ReliableOrdered, small.data(), small.size())) {
+                rejected = true;
+                break;
+            }
+        }
+        CHECK(rejected);
+        CHECK(cli.GetStats().droppedBackpressure > 0u);
+    }
+
+    // 3. 确定性故障注入（15% 丢包 + 15% 乱序 + 10% 重复）下 80 条有序可靠消息 100% 顺序到达
+    {
+        NetworkManager srv, cli;
+        srv.SetPreSharedKey(kPsk);
+        cli.SetPreSharedKey(kPsk);
+        REQUIRE(srv.StartServer(0, 4));
+        REQUIRE(cli.Connect("127.0.0.1", srv.GetBoundPort()));
+        for (int i = 0; i < 25; ++i) {
+            srv.Poll(0.01f);
+            cli.Poll(0.01f);
+            if (cli.GetConnectedPeerCount() == 1u && srv.GetConnectedPeerCount() == 1u) break;
+        }
+        (void)srv.DrainEvents();
+
+        NetFaultConfig fc;
+        fc.enabled = true;
+        fc.dropRate = 0.15f;
+        fc.reorderRate = 0.15f;
+        fc.duplicateRate = 0.10f;
+        fc.delayMs = 5.0f;
+        fc.seed = 2026u;
+        cli.SetFaultSimulation(fc);
+
+        for (std::uint32_t m = 0; m < 80u; ++m) {
+            ByteWriter w;
+            w.WriteU32(m);
+            const auto bytes = w.Take();
+            CHECK(cli.SendToServer(NetChannel::ReliableOrdered, bytes.data(), bytes.size()));
+            if ((m % 8u) == 7u) {
+                cli.Poll(0.016f);
+                srv.Poll(0.016f);
+            }
+        }
+
+        std::vector<std::uint32_t> receivedIds;
+        for (int i = 0; i < 500; ++i) {
+            cli.Poll(0.02f);
+            srv.Poll(0.02f);
+            for (const auto& ev : srv.DrainEvents()) {
+                if (ev.type == NetEventType::Packet) {
+                    ByteReader r(ev.payload.data(), ev.payload.size());
+                    std::uint32_t id = 0;
+                    if (r.ReadU32(id)) receivedIds.push_back(id);
+                }
+            }
+            if (receivedIds.size() == 80u && cli.GetUnackedCount(0) == 0u) break;
+        }
+        INFO("received=", receivedIds.size(),
+             " cliUnacked=", cli.GetUnackedCount(0),
+             " srvPeers=", srv.GetConnectedPeerCount(),
+             " cliPeers=", cli.GetConnectedPeerCount(),
+             " srvRx=", srv.GetStats().rxPackets,
+             " srvAuthDrop=", srv.GetStats().droppedAuthPackets,
+             " srvReplayDrop=", srv.GetStats().droppedReplay,
+             " srvMalDrop=", srv.GetStats().droppedMalformed);
+        REQUIRE(receivedIds.size() == 80u);
+        for (std::uint32_t m = 0; m < 80u; ++m) {
+            CHECK(receivedIds[m] == m);
+        }
+    }
+}

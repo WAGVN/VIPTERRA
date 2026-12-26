@@ -15,6 +15,7 @@
 #include "vipterra/core/Types.h"
 #include "vipterra/ecs/Entity.h"
 
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -46,6 +47,38 @@ struct NetEvent {
     std::uint32_t peerId = 0; // Server 收包时表示 ClientId；Client 恒为 0
     NetChannel channel = NetChannel::UnreliableSequenced;
     std::vector<std::uint8_t> payload;
+};
+
+/// 网络背压、包长与速率限制配置
+struct NetLimitsConfig {
+    std::size_t maxPendingReliable = 512u;
+    std::size_t maxSendOverflow = 256u;
+    std::size_t maxPacketBytes = 1232u;
+    std::size_t maxReassembledBytes = 65536u;
+    std::uint32_t maxConnectsPerIpPerSec = 16u;
+    float fragmentTimeoutSec = 2.0f;
+};
+
+/// 确定性网络故障注入配置（用于丢包/乱序/重复/篡改自动化压力测试）
+struct NetFaultConfig {
+    bool enabled = false;
+    float dropRate = 0.0f;
+    float duplicateRate = 0.0f;
+    float reorderRate = 0.0f;
+    float corruptRate = 0.0f;
+    float delayMs = 0.0f;
+    std::uint32_t seed = 1337u;
+};
+
+/// 网络收发与安全丢弃统计
+struct NetStats {
+    std::uint64_t txPackets = 0;
+    std::uint64_t rxPackets = 0;
+    std::uint64_t droppedBackpressure = 0;
+    std::uint64_t droppedRateLimit = 0;
+    std::uint64_t droppedAuthPackets = 0;
+    std::uint64_t droppedMalformed = 0;
+    std::uint64_t droppedReplay = 0;
 };
 
 /// 轻量字节流写入器
@@ -124,6 +157,14 @@ public:
     float GetPeerRttMs(std::uint32_t clientId = 0) const noexcept;
     std::size_t GetUnackedCount(std::uint32_t clientId = 0) const noexcept;
     void SetPeerTimeoutSeconds(float seconds) noexcept;
+
+    void SetLimits(const NetLimitsConfig& cfg) noexcept;
+    const NetLimitsConfig& GetLimits() const noexcept;
+    void SetPreSharedKey(const std::array<std::uint8_t, 32>& key) noexcept;
+    void ClearPreSharedKey() noexcept;
+    void SetFaultSimulation(const NetFaultConfig& cfg) noexcept;
+    const NetStats& GetStats() const noexcept;
+    void ResetStats() noexcept;
 
 private:
     struct Impl;

@@ -414,6 +414,43 @@ int main(int argc, char** argv) {
         }
         metrics.push_back(MakeMetricFromSamples("Net.Reliable64KiB", netSamples, FrameProfiler::GetProcessRssBytes(),
                                                 std::string("loopback zero-loss ") + (allOk ? "ok" : "incomplete")));
+
+        // 加密版 64KiB 可靠分片回环基准（ChaCha20-Poly1305 AEAD）
+        std::vector<double> encSamples;
+        bool encOk = true;
+        const std::array<std::uint8_t, 32> kBenchPsk{
+            1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32
+        };
+        for (int r = 0; r < repeats; ++r) {
+            NetworkManager srv, cli;
+            srv.SetPreSharedKey(kBenchPsk);
+            cli.SetPreSharedKey(kBenchPsk);
+            if (srv.StartServer(0, 8) && cli.Connect("127.0.0.1", srv.GetBoundPort())) {
+                for (int i = 0; i < 20; ++i) {
+                    srv.Poll(0.016f);
+                    cli.Poll(0.016f);
+                    if (srv.GetConnectedPeerCount() == 1 && cli.GetConnectedPeerCount() == 1) break;
+                }
+                (void)srv.DrainEvents();
+                (void)cli.DrainEvents();
+                std::vector<std::uint8_t> payload(65536u, 0xA5u);
+                bool done = false;
+                encSamples.push_back(MeasureMs([&]() {
+                    cli.SendToServer(NetChannel::ReliableOrdered, payload.data(), payload.size());
+                    for (int i = 0; i < 60; ++i) {
+                        srv.Poll(0.016f);
+                        cli.Poll(0.016f);
+                        for (const auto& ev : srv.DrainEvents()) {
+                            if (ev.type == NetEventType::Packet && ev.payload.size() == payload.size()) done = true;
+                        }
+                        if (done && cli.GetUnackedCount(0) == 0) break;
+                    }
+                }));
+                if (!done) encOk = false;
+            }
+        }
+        metrics.push_back(MakeMetricFromSamples("Net.ReliableEncrypted64KiB", encSamples, FrameProfiler::GetProcessRssBytes(),
+                                                std::string("ChaCha20-Poly1305 ") + (encOk ? "ok" : "incomplete")));
     }
 
     // 6. SceneSerializer 保存/加载 & Prefab 实例化基准
