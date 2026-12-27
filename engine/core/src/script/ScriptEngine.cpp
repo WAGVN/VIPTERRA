@@ -370,6 +370,7 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
         "jump_speed", &CharacterControllerComponent::jumpSpeed,
         "swim_speed", &CharacterControllerComponent::swimSpeed,
         "fly_speed", &CharacterControllerComponent::flySpeed,
+        "stance", &CharacterControllerComponent::stance,
         "movement_mode", &CharacterControllerComponent::movementMode,
         "sneak_edge_clamp", &CharacterControllerComponent::sneakEdgeClamp,
         "desired_vertical_velocity", &CharacterControllerComponent::desiredVerticalVelocity,

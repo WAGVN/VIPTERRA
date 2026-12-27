@@ -979,10 +979,10 @@ local function handleRightClickUse(eyePos, lookDir)
     if not hit.hit then return end
     local px, py, pz = hit.place_x, hit.place_y, hit.place_z
 
-    -- 避免方块卡入玩家自身包围盒
+    -- 避免方块卡入玩家自身包围盒（含头部区域与胶囊体半径裕量）
     local pPos = S.player:get_transform().position
     local dx, dz = math.abs((px + 0.5) - pPos.x), math.abs((pz + 0.5) - pPos.z)
-    if dx < 0.72 and dz < 0.72 and py >= math.floor(pPos.y) and py <= math.floor(pPos.y + 1.65) then
+    if dx < 0.84 and dz < 0.84 and py >= math.floor(pPos.y) and py <= math.floor(pPos.y + 1.78) then
         return
     end
 
@@ -1635,10 +1635,38 @@ function M:on_update(dt)
         if S.hungerTimer > 28.0 and S.hunger > 0 then S.hungerTimer = 0.0; S.hunger = S.hunger - 1 end
     end
 
-    -- 更新主相机位姿（下蹲平滑降眼高）与弓/疾跑 FOV 缩放
-    local targetEye = sneaking and 1.12 or 1.56
+    -- 更新主相机位姿（严格匹配实际物理姿态高度 + 防实心/冰块穿墙保护）与弓/疾跑 FOV 缩放
+    local targetEye = 1.54
+    if cc.stance == CharacterStance.Swimming then
+        targetEye = 0.48
+    elseif cc.stance == CharacterStance.Crouching then
+        targetEye = 1.05
+    end
     S.eyeHeight = lerp(S.eyeHeight, targetEye, clamp(dt * 12.0, 0.0, 1.0))
     local eyePos = pPos + Vec3(0, S.eyeHeight, 0)
+    local function isSolidBlock(bid)
+        return bid ~= B.AIR and bid ~= B.WATER and bid ~= B.LAVA and bid ~= B.TALL_GRASS
+           and bid ~= B.RED_FLOWER and bid ~= B.YELLOW_FLOWER and bid ~= B.TORCH
+           and bid ~= B.OAK_SAPLING and bid ~= B.SNOW_LAYER
+    end
+    local camMargin = 0.14
+    local ex, ey, ez = math.floor(eyePos.x), math.floor(eyePos.y), math.floor(eyePos.z)
+    if isSolidBlock(Voxel.get_block(ex, math.floor(eyePos.y + camMargin), ez)) then
+        eyePos.y = math.min(eyePos.y, math.floor(eyePos.y + camMargin) - camMargin)
+        ey = math.floor(eyePos.y)
+    end
+    if isSolidBlock(Voxel.get_block(math.floor(eyePos.x + camMargin), ey, ez)) then
+        eyePos.x = math.min(eyePos.x, math.floor(eyePos.x + camMargin) - camMargin)
+    end
+    if isSolidBlock(Voxel.get_block(math.floor(eyePos.x - camMargin), ey, ez)) then
+        eyePos.x = math.max(eyePos.x, math.floor(eyePos.x - camMargin) + 1.0 + camMargin)
+    end
+    if isSolidBlock(Voxel.get_block(ex, ey, math.floor(eyePos.z + camMargin))) then
+        eyePos.z = math.min(eyePos.z, math.floor(eyePos.z + camMargin) - camMargin)
+    end
+    if isSolidBlock(Voxel.get_block(ex, ey, math.floor(eyePos.z - camMargin))) then
+        eyePos.z = math.max(eyePos.z, math.floor(eyePos.z - camMargin) + 1.0 + camMargin)
+    end
     local lookDir = getLookDirection()
     S.cam:get_transform().position = eyePos
     S.cam:get_transform():set_euler_deg(Vec3(S.pitchDeg, S.yawDeg, 0.0))
@@ -1893,6 +1921,17 @@ function M:on_update(dt)
         elseif S.simFrame == 21 and not S.captureDone[7] then
             S.captureDone[7] = true
             Renderer.capture_screenshot(S.captureDir .. "/mc_settings_zh.png")
+        elseif S.simFrame == 23 and not S.captureDone[8] then
+            S.captureDone[8] = true
+            S.settingsOpen = false; S.seasonIdx = 1; S.isRaining = false; S.timeOfDay = 0.20
+            local oceanViewPos = Vec3(-34.0, 44.0, 4.0)
+            Physics.teleport_character(S.player, oceanViewPos)
+            Voxel.update_streaming(oceanViewPos, 4, 6, 2026, 0, false)
+            Voxel.sync_to_world()
+            S.yawDeg = 75.0; S.pitchDeg = -22.0
+        elseif S.simFrame == 25 and not S.captureDone[9] then
+            S.captureDone[9] = true
+            Renderer.capture_screenshot(S.captureDir .. "/mc_ocean_vista.png")
         end
     end
 end

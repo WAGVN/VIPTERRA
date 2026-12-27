@@ -843,5 +843,26 @@ TEST_CASE("VOX-ASYNC-STREAM: 后台异步流式生成与单帧限流同步无掉
     CHECK(maxJumpRise <= 1.50f);
     CHECK(airSteps <= 45);
 
+    // 校验冰/玻璃顶棚下游泳胶囊体不穿透上方顶棚，且禁止在 1 格高矮洞内强行站立
+    for (int dx = -1; dx <= 1; ++dx) {
+        for (int dz = -1; dz <= 1; ++dz) {
+            voxels.SetBlock(dx, 53, 12 + dz, 3); // 实心石底（顶面 y=54）
+            voxels.SetBlock(dx, 54, 12 + dz, 8); // 水体（y=54..55）
+            voxels.SetBlock(dx, 55, 12 + dz, 9); // 透明固体玻璃/冰顶棚（底面 y=55）
+        }
+    }
+    voxels.SyncToWorld(world, assets, nullptr, &physics);
+    REQUIRE(physics.TeleportCharacter(world, player, Vec3(0.5f, 54.05f, 12.5f)));
+    REQUIRE(physics.SetCharacterStance(world, player, CharacterStance::Swimming));
+    ccTest->movementMode = CharacterMovementMode::Swimming;
+    ccTest->desiredVerticalVelocity = 3.8f;
+    for (int step = 0; step < 30; ++step) {
+        physics.MoveCharacter(world, player, Vec3(0.0f), false);
+        physics.Step(world, 1.0f / 60.0f);
+    }
+    const Vec3 swimPos = world.GetComponent<TransformComponent>(player)->position;
+    CHECK(swimPos.y + 0.48f < 55.0f);
+    CHECK(!physics.SetCharacterStance(world, player, CharacterStance::Standing));
+
     physics.Shutdown();
 }

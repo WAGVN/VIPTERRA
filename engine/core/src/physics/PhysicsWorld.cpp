@@ -1085,6 +1085,7 @@ void PhysicsWorld::SyncBodies(World& world) {
             settings->mShape = capShape;
             settings->mMaxSlopeAngle = glm::radians(cc->maxSlopeAngleDeg);
             settings->mMass = cc->mass;
+            settings->mCharacterPadding = 0.04f;
             settings->mEnhancedInternalEdgeRemoval = true;
             settings->mInnerBodyShape = capShape;
             settings->mInnerBodyLayer = Layers::MOVING;

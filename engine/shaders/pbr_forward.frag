@@ -116,8 +116,9 @@ vec3 RotateY(vec3 v, float rad) {
 }
 
 vec2 LiquidHash2(vec2 p) {
-    p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
-    return -1.0 + 2.0 * fract(sin(p) * 43758.5453123);
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return -1.0 + 2.0 * fract((p3.xx + p3.yz) * p3.zy);
 }
 
 // 2D 平滑梯度噪声（带解析导数，供真实水波法线与熔岩流动共享）
@@ -150,10 +151,12 @@ vec3 LiquidNoiseGrad(vec2 p) {
 // 4 层旋转多尺度水波 FBM，返回 (高度, dH/dx, dH/dz)
 vec3 WaterWaveFbm(vec2 xz, float t) {
     const mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
+    const mat2 rotT = mat2(0.80, -0.60, 0.60, 0.80);
     vec2 p = xz * 0.65;
     float sumH = 0.0;
     vec2 sumD = vec2(0.0);
     float amp = 0.50;
+    float ampD = 0.50;
     mat2 m = mat2(1.0, 0.0, 0.0, 1.0);
 
     for (int i = 0; i < 4; ++i) {
@@ -161,10 +164,11 @@ vec3 WaterWaveFbm(vec2 xz, float t) {
         vec2 flow = vec2(0.45 * dirSign, 0.32) * t * (0.75 + 0.30 * float(i));
         vec3 ng = LiquidNoiseGrad(p + flow);
         sumH += amp * ng.x;
-        sumD += amp * (m * ng.yz);
+        sumD += ampD * (m * ng.yz);
         p = (rot * p) * 1.92;
-        m = m * rot * 1.92;
+        m = m * rotT;
         amp *= 0.52;
+        ampD *= 0.62;
     }
     return vec3(sumH, sumD);
 }
@@ -337,7 +341,8 @@ void main() {
 
     vec2 waveCoord = mix(inWorldPos.xz, vec2(inWorldPos.x + inWorldPos.z, inWorldPos.y + t * 3.4), isSide) * sc;
     vec3 wv = WaterWaveFbm(waveCoord, t);
-    float rippleAmp = mix(0.18, 0.24, isSide);
+    float distFade = clamp(1.0 - length(scene.cameraPos.xyz - inWorldPos) / 140.0, 0.18, 1.0);
+    float rippleAmp = mix(0.16, 0.22, isSide) * distFade;
     vec3 ripplePerturb = mix(vec3(wv.y, 0.0, wv.z), vec3(wv.y * 0.5, wv.z * 0.65, wv.y * 0.5), isSide) * rippleAmp;
     N = normalize(N + ripplePerturb);
     NdotV = max(dot(N, V), 1e-4);

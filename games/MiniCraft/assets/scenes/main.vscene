@@ -55,7 +55,7 @@
           "projectionType": 0,
           "fovDegrees": 72.0,
           "orthoSize": 10.0,
-          "nearPlane": 0.08,
+          "nearPlane": 0.05,
           "farPlane": 320.0,
           "isPrimary": true,
           "clearColor": [0.45, 0.72, 0.95, 1.0]

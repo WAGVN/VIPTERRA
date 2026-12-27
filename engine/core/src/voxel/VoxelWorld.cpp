@@ -2444,8 +2444,7 @@ void VoxelWorld::RebuildChunkMeshes(
                 const int cx = lx + dx - 1 + ox;
                 const int cz = lz + dz - 1 + oz;
                 const BlockId above = getBlockFast(cx, ly + 1, cz);
-                const BlockDef* aboveDef = getDefFast(above);
-                if (above == liquidId || (aboveDef && aboveDef->solid && !aboveDef->opaque)) {
+                if (above == liquidId) {
                     return 1.0f;
                 }
                 const BlockId bid = getBlockFast(cx, ly, cz);
