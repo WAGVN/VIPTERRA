@@ -1401,6 +1401,9 @@ int PhysicsWorld::Step(World& world, float deltaTime) {
                         cc->coyoteTimer = 0.0f;
                         cc->fallDistance = 0.0f;
                     }
+                    if (cc->verticalVelocity > 0.01f) {
+                        extSettings.mStickToFloorStepDown = JPH::Vec3::sZero();
+                    }
                     if (!grounded) {
                         cc->verticalVelocity += gravity.GetY() * cc->gravityScale * m_fixedTimeStep;
                     }
@@ -1447,9 +1450,13 @@ int PhysicsWorld::Step(World& world, float deltaTime) {
                 std::uint16_t m_mask;
             } charFilter(m_impl.get(), cv->GetInnerBodyID(), cc->collisionLayer, cc->collisionMask);
 
+            const JPH::Vec3 effGravity = (cc->movementMode == CharacterMovementMode::Walking)
+                ? (gravity * cc->gravityScale)
+                : ((cc->movementMode == CharacterMovementMode::Gliding) ? (gravity * cc->glideGravityScale) : JPH::Vec3::sZero());
             cv->ExtendedUpdate(
-                m_fixedTimeStep, gravity, extSettings, bpFilter, olFilter, charFilter, {}, *m_impl->tempAllocator
+                m_fixedTimeStep, effGravity, extSettings, bpFilter, olFilter, charFilter, {}, *m_impl->tempAllocator
             );
+            cc->verticalVelocity = cv->GetLinearVelocity().GetY();
         }
 
         // 3. 推进 Jolt 物理世界主步长

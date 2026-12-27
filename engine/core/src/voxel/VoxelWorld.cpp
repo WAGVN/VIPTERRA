@@ -3415,8 +3415,21 @@ bool VoxelWorld::StepFluidAt(int wx, int wy, int wz, std::vector<IVec3>* outChan
     const BlockDef* def = GetBlockDef(id);
     if (!def || !def->isFluid) return false;
 
+    // 元数据编码：bits[2:0]=渲染水位(0..7), bit[3]=垂直下落标志, bits[7:4]=累计水平扩散距离(跨瀑布保留)
+    auto fluidLevel = [](std::uint16_t m) noexcept -> int { return static_cast<int>(m & 0x07u); };
+    auto fluidFalling = [](std::uint16_t m) noexcept -> bool { return (m & 0x08u) != 0u; };
+    auto fluidHoriz = [](std::uint16_t m) noexcept -> int { return static_cast<int>((m >> 4) & 0x0Fu); };
+    auto fluidIsSource = [](std::uint16_t m) noexcept -> bool { return (m & 0x0Fu) == 0u; };
+    auto fluidEffDist = [&](std::uint16_t m) noexcept -> int {
+        if (fluidIsSource(m)) return 0;
+        return fluidFalling(m) ? fluidHoriz(m) : std::max(fluidLevel(m), fluidHoriz(m));
+    };
+    auto makeFluidMeta = [](int lvl, bool falling, int horiz) noexcept -> std::uint16_t {
+        const int h = std::clamp(horiz, 0, 15);
+        return static_cast<std::uint16_t>((lvl & 0x07) | (falling ? 0x08 : 0) | ((h & 0x0F) << 4));
+    };
+
     std::uint16_t meta = GetBlockMeta(wx, wy, wz);
-    int level = static_cast<int>(meta & 0x07u);
     const bool isWater = (def->fluidViscosity <= 1);
     const int maxSpread = isWater ? 7 : ((m_currentDimension == -1) ? 7 : 3);
     bool changed = false;
@@ -3439,7 +3452,7 @@ bool VoxelWorld::StepFluidAt(int wx, int wy, int wz, std::vector<IVec3>* outChan
                 SetBlockState(nx, ny, nz, resultId, 0);
                 recordChange(nx, ny, nz);
             } else if (!isWater && !nIsLava && d[1] == 1) {
-                const BlockId resultId = (level == 0) ? 14 : 4;
+                const BlockId resultId = fluidIsSource(meta) ? 14 : 4;
                 SetBlockState(wx, wy, wz, resultId, 0);
                 recordChange(wx, wy, wz);
                 return true;
@@ -3448,21 +3461,31 @@ bool VoxelWorld::StepFluidAt(int wx, int wy, int wz, std::vector<IVec3>* outChan
     }
 
     // 非源头格先校验上游支撑：无支撑则回退排空，等级变化则同步更新
-    if (level > 0 || (meta & 0x08u) != 0) {
+    if (!fluidIsSource(meta)) {
         std::uint16_t expectedMeta = 0xFFFFu;
         if (wy + 1 < VoxelChunk::kSizeY && GetBlock(wx, wy + 1, wz) == id) {
-            expectedMeta = 0x08u;
+            const std::uint16_t upMeta = GetBlockMeta(wx, wy + 1, wz);
+            const int upDist = fluidEffDist(upMeta);
+            expectedMeta = makeFluidMeta(std::min(7, upDist), true, upDist);
         } else {
-            int minNeighborLvl = 999;
+            int minNeighborDist = 999;
             int sourceNeighbors = 0;
             for (const auto& hd : kHorizDirs) {
                 const int nx = wx + hd[0];
                 const int nz = wz + hd[1];
                 if (GetBlock(nx, wy, nz) != id) continue;
                 const std::uint16_t nMeta = GetBlockMeta(nx, wy, nz);
-                if ((nMeta & 0x0Fu) == 0) ++sourceNeighbors;
-                const int nLvl = ((nMeta & 0x08u) != 0) ? 0 : static_cast<int>(nMeta & 0x07u);
-                if (nLvl < minNeighborLvl) minNeighborLvl = nLvl;
+                if (fluidIsSource(nMeta)) ++sourceNeighbors;
+                if (fluidFalling(nMeta)) {
+                    // 半空中的瀑布柱不向侧方水平供水，仅当其下方紧邻实体或静水池时才允许侧向支撑
+                    const BlockId nbId = (wy > 0) ? GetBlock(nx, wy - 1, nz) : kBlockAir;
+                    const BlockDef* nbDef = GetBlockDef(nbId);
+                    const bool nbResting = (nbDef && nbDef->solid)
+                        || (nbId == id && !fluidFalling(GetBlockMeta(nx, wy - 1, nz)));
+                    if (!nbResting) continue;
+                }
+                const int nDist = fluidEffDist(nMeta);
+                if (nDist < minNeighborDist) minNeighborDist = nDist;
             }
             if (isWater && sourceNeighbors >= 2) {
                 const BlockId bId = (wy > 0) ? GetBlock(wx, wy - 1, wz) : kBlockAir;
@@ -3471,8 +3494,9 @@ bool VoxelWorld::StepFluidAt(int wx, int wy, int wz, std::vector<IVec3>* outChan
                     expectedMeta = 0u;
                 }
             }
-            if (expectedMeta == 0xFFFFu && minNeighborLvl < maxSpread) {
-                expectedMeta = static_cast<std::uint16_t>(minNeighborLvl + 1);
+            if (expectedMeta == 0xFFFFu && minNeighborDist < maxSpread) {
+                const int nd = minNeighborDist + 1;
+                expectedMeta = makeFluidMeta(nd, false, nd);
             }
         }
         if (expectedMeta == 0xFFFFu) {
@@ -3481,56 +3505,73 @@ bool VoxelWorld::StepFluidAt(int wx, int wy, int wz, std::vector<IVec3>* outChan
             return true;
         }
         if (expectedMeta != meta) {
+            const int oldDist = fluidEffDist(meta);
+            const int newDist = fluidEffDist(expectedMeta);
+            const bool lostFall = fluidFalling(meta) && !fluidFalling(expectedMeta);
             SetBlockMeta(wx, wy, wz, expectedMeta);
             recordChange(wx, wy, wz);
-            if ((expectedMeta & 0x07u) > (meta & 0x07u)) {
+            if (newDist > oldDist || lostFall) {
                 return true; // 水位下降（退水）时不再向刚清空的邻格回流
             }
             meta = expectedMeta;
-            level = static_cast<int>(meta & 0x07u);
         }
     }
+
+    const int curDist = fluidEffDist(meta);
 
     if (wy > 0) {
         const BlockId belowId = GetBlock(wx, wy - 1, wz);
         const BlockDef* belowDef = GetBlockDef(belowId);
         const bool canFlowDown = (belowId == kBlockAir) || (belowDef && !belowDef->solid && !belowDef->isFluid);
         if (canFlowDown) {
-            SetBlockState(wx, wy - 1, wz, id, 0x08u);
+            SetBlockState(wx, wy - 1, wz, id, makeFluidMeta(std::min(7, curDist), true, curDist));
             recordChange(wx, wy - 1, wz);
             return true;
         }
+        // 半空中或正下方仍为下落瀑布柱时，禁止在半空水平炸开扩散
+        if (belowId == id && fluidFalling(GetBlockMeta(wx, wy - 1, wz))) {
+            return changed;
+        }
+        const bool resting = (belowDef && belowDef->solid)
+            || (belowId == id && !fluidFalling(GetBlockMeta(wx, wy - 1, wz)));
+        if (!resting) {
+            return changed;
+        }
     }
 
-    if (level < maxSpread) {
-        const std::uint16_t nextLevel = static_cast<std::uint16_t>(level + 1);
+    if (curDist < maxSpread) {
+        const int nextDist = curDist + 1;
+        const std::uint16_t nextMeta = makeFluidMeta(nextDist, false, nextDist);
         for (const auto& hd : kHorizDirs) {
             const int nx = wx + hd[0];
             const int nz = wz + hd[1];
+            const IVec2 ncc = WorldToChunk(nx, nz);
+            if (!HasChunk(ncc.x, ncc.y)) continue; // 未加载区块边界禁止触发新建空区块与无限蔓延
+
             const BlockId nId = GetBlock(nx, wy, nz);
             const BlockDef* nDef = GetBlockDef(nId);
             if (nId == kBlockAir || (nDef && !nDef->solid && !nDef->isFluid)) {
-                std::uint16_t spawnMeta = nextLevel;
+                std::uint16_t spawnMeta = nextMeta;
                 if (isWater) {
                     int sourceNeighbors = 0;
                     for (const auto& hd2 : kHorizDirs) {
                         const BlockId adjId = GetBlock(nx + hd2[0], wy, nz + hd2[1]);
-                        if (adjId == id && (GetBlockMeta(nx + hd2[0], wy, nz + hd2[1]) & 0x0Fu) == 0) {
+                        if (adjId == id && fluidIsSource(GetBlockMeta(nx + hd2[0], wy, nz + hd2[1]))) {
                             ++sourceNeighbors;
                         }
                     }
-                    const BlockId bId = GetBlock(nx, wy - 1, nz);
+                    const BlockId bId = (wy > 0) ? GetBlock(nx, wy - 1, nz) : kBlockAir;
                     const BlockDef* bDef = GetBlockDef(bId);
                     if (sourceNeighbors >= 2 && (bId == id || (bDef && bDef->solid))) {
-                        spawnMeta = 0;
+                        spawnMeta = 0u;
                     }
                 }
                 SetBlockState(nx, wy, nz, id, spawnMeta);
                 recordChange(nx, wy, nz);
             } else if (nId == id) {
-                const int nLvl = static_cast<int>(GetBlockMeta(nx, wy, nz) & 0x07u);
-                if (nLvl > static_cast<int>(nextLevel)) {
-                    SetBlockMeta(nx, wy, nz, nextLevel);
+                const std::uint16_t nMeta = GetBlockMeta(nx, wy, nz);
+                if (!fluidIsSource(nMeta) && !fluidFalling(nMeta) && fluidEffDist(nMeta) > nextDist) {
+                    SetBlockMeta(nx, wy, nz, nextMeta);
                     recordChange(nx, wy, nz);
                 }
             }

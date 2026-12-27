@@ -646,6 +646,38 @@ TEST_CASE("VOX-FLUID-STREAM: 水/岩浆多步流动与断源排空 + 无限流�
     CHECK(voxels.GetBlock(9, 5, 8) == 0);
     CHECK(voxels.GetBlock(10, 5, 8) == 0);
 
+    // 阶梯无限流向校验：12 级下降台阶上水最多流 7 格、岩浆最多流 3 格，不因高度落差无限重置流动距离
+    voxels.GetOrCreateChunk(1, 0);
+    for (int x = 0; x <= 11; ++x) {
+        voxels.SetBlock(x, 20 - x, 0, 3);
+        voxels.SetBlock(x, 20 - x, 6, 3);
+    }
+    voxels.SetBlockState(0, 21, 0, 8, 0);  // 水源
+    voxels.SetBlockState(0, 21, 6, 13, 0); // 岩浆源
+    voxels.ScheduleBlockTick(IVec3(0, 21, 0), 1, 0, "fluid");
+    voxels.ScheduleBlockTick(IVec3(0, 21, 6), 1, 0, "fluid");
+
+    // 半空瀑布柱不横向炸开校验：y=15 水源在空中垂直下落到 y=4 地面，空中 y=10 不应向邻格横向扩散
+    for (int x = 2; x <= 6; ++x) {
+        for (int z = 10; z <= 14; ++z) {
+            voxels.SetBlock(x, 4, z, 3);
+        }
+    }
+    voxels.SetBlockState(4, 15, 12, 8, 0);
+    voxels.ScheduleBlockTick(IVec3(4, 15, 12), 1, 0, "fluid");
+
+    for (int t = 0; t < 60; ++t) {
+        voxels.StepSimulationTick(0);
+    }
+    CHECK(voxels.GetBlock(8, 21 - 8, 0) == 0);
+    CHECK(voxels.GetBlock(9, 21 - 9, 0) == 0);
+    CHECK(voxels.GetBlock(4, 21 - 4, 6) == 0);
+    CHECK(voxels.GetBlock(5, 21 - 5, 6) == 0);
+    CHECK(voxels.GetBlock(4, 10, 12) == 8);
+    CHECK(voxels.GetBlock(5, 10, 12) == 0);
+    CHECK(voxels.GetBlock(3, 10, 12) == 0);
+    CHECK(voxels.GetBlock(4, 5, 12) == 8);
+
     // 无限世界卸载与恢复测试
     const std::string persistDir = "test_output/vox_fluid_stream";
     std::error_code ec;
@@ -753,6 +785,35 @@ TEST_CASE("VOX-ASYNC-STREAM: 后台异步流式生成与单帧限流同步无掉
         }
     }
     CHECK(maxFlowY <= 52.89f);
+
+    // 校验干脆紧凑的地球/MC 跳跃重力（gravityScale=2.85, jumpSpeed=8.45 -> 跳高 1.05~1.50m，<=45 步落地）
+    auto* ccTest = world.GetComponent<CharacterControllerComponent>(player);
+    REQUIRE(ccTest != nullptr);
+    ccTest->gravityScale = 2.85f;
+    ccTest->jumpSpeed = 8.45f;
+    for (int settle = 0; settle < 30; ++settle) {
+        physics.MoveCharacter(world, player, Vec3(0.0f), false);
+        physics.Step(world, 1.0f / 60.0f);
+    }
+    const float startY = world.GetComponent<TransformComponent>(player)->position.y;
+    float maxJumpRise = 0.0f;
+    int airSteps = 0;
+    bool landed = false;
+    for (int step = 0; step < 60; ++step) {
+        physics.MoveCharacter(world, player, Vec3(0.0f), step == 0);
+        physics.Step(world, 1.0f / 60.0f);
+        const float curY = world.GetComponent<TransformComponent>(player)->position.y;
+        maxJumpRise = std::max(maxJumpRise, curY - startY);
+        if (step > 2 && ccTest->isGrounded) {
+            airSteps = step + 1;
+            landed = true;
+            break;
+        }
+    }
+    CHECK(landed);
+    CHECK(maxJumpRise >= 1.05f);
+    CHECK(maxJumpRise <= 1.50f);
+    CHECK(airSteps <= 45);
 
     physics.Shutdown();
 }

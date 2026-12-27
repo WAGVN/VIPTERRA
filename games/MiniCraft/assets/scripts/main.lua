@@ -1349,7 +1349,8 @@ function M:on_start()
     cc.radius = 0.32
     cc.standing_height = 1.75
     cc.crouch_height = 1.25
-    cc.jump_speed = 6.9
+    cc.gravity_scale = 2.85
+    cc.jump_speed = 8.45
     cc.max_step_height = 0.58
     cc.swim_speed = 4.2
     Physics.teleport_character(S.player, Vec3(0.5, spawnY, 12.5))
@@ -1842,7 +1843,7 @@ function M:on_update(dt)
             end
 
             -- 简单重力贴地（按体素列坐标 + terrainVer 缓存地面高度）
-            pig.vy = pig.vy - 18.0 * dt
+            pig.vy = pig.vy - 24.0 * dt
             pp.y = pp.y + pig.vy * dt
             local gx, gz = math.floor(pp.x), math.floor(pp.z)
             local curVer = S.terrainVer or 0
