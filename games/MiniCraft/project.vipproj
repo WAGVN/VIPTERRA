@@ -5,11 +5,16 @@
   "entryScene": "assets/scenes/main.vscene",
   "windowWidth": 1280,
   "windowHeight": 720,
-  "vsync": true,
+  "vsync": false,
   "render": {
     "enableShadows": true,
+    "shadowMapResolution": 1536,
+    "csmCascadeCount": 3,
     "enableSSAO": true,
+    "ssaoHalfResolution": true,
+    "ssaoSampleCount": 8,
     "enableIBL": true,
+    "enableBloom": true,
     "exposure": 1.05,
     "tonemapMode": 0
   }

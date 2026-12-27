@@ -44,7 +44,7 @@ struct VulkanContextConfig {
 
 class VulkanContext {
 public:
-    static constexpr std::uint32_t kMaxFramesInFlight = 2;
+    static constexpr std::uint32_t kMaxFramesInFlight = 3;
 
     VulkanContext() = default;
     ~VulkanContext();
@@ -62,8 +62,11 @@ public:
     /// 开始一帧（窗口模式下 AcquireNextImage，Headless 模式下直接返回 true）
     bool BeginFrame(std::uint32_t& outImageIndex);
 
-    /// 结束一帧并呈现（窗口模式 Present；Headless 模式下等待 GPU 空闲或运行队列垃圾回收）
-    bool EndFrame();
+    /// 在主渲染命令列表提交前挂载交换链 Present 信号量，使渲染与 Present 合并为单次 QueueSubmit
+    void QueueSignalPresentSemaphore();
+
+    /// 结束一帧并呈现（presentAlreadySignaled=true 时跳过空同步提交直接 Present）
+    bool EndFrame(bool presentAlreadySignaled = false);
 
     /// 等待 GPU 全部队列执行完毕
     void WaitIdle();

@@ -860,19 +860,19 @@ bool SceneRenderer::CreatePipelines() {
     auto skyboxVS = ShaderCompiler::CreateShaderFromFile(m_device, "engine://shaders/skybox.vert", ShaderStage::Vertex);
     auto skyboxPS = ShaderCompiler::CreateShaderFromFile(m_device, "engine://shaders/skybox.frag", ShaderStage::Fragment);
     m_fullscreenVS = ShaderCompiler::CreateShaderFromFile(m_device, "engine://shaders/fullscreen.vert", ShaderStage::Vertex);
-    auto tonemapPS = ShaderCompiler::CreateShaderFromFile(m_device, "engine://shaders/tonemap.frag", ShaderStage::Fragment);
+    m_tonemapPS = ShaderCompiler::CreateShaderFromFile(m_device, "engine://shaders/tonemap.frag", ShaderStage::Fragment);
     m_blitPS = ShaderCompiler::CreateShaderFromFile(m_device, "engine://shaders/blit.frag", ShaderStage::Fragment);
     auto particleVS = ShaderCompiler::CreateShaderFromFile(m_device, "engine://shaders/particle.vert", ShaderStage::Vertex);
     auto particlePS = ShaderCompiler::CreateShaderFromFile(m_device, "engine://shaders/particle.frag", ShaderStage::Fragment);
-    auto uiVS = ShaderCompiler::CreateShaderFromFile(m_device, "engine://shaders/ui_canvas.vert", ShaderStage::Vertex);
-    auto uiPS = ShaderCompiler::CreateShaderFromFile(m_device, "engine://shaders/ui_canvas.frag", ShaderStage::Fragment);
+    m_uiVS = ShaderCompiler::CreateShaderFromFile(m_device, "engine://shaders/ui_canvas.vert", ShaderStage::Vertex);
+    m_uiPS = ShaderCompiler::CreateShaderFromFile(m_device, "engine://shaders/ui_canvas.frag", ShaderStage::Fragment);
     auto debugVS = ShaderCompiler::CreateShaderFromFile(m_device, "engine://shaders/debug_line.vert", ShaderStage::Vertex);
     auto debugPS = ShaderCompiler::CreateShaderFromFile(m_device, "engine://shaders/debug_line.frag", ShaderStage::Fragment);
 
     if (!m_shadowVS || !m_shadowPS || !m_depthNormalVS || !m_depthNormalPS ||
         !m_pbrVS || !m_pbrFragShaders[0] || !skyboxVS || !skyboxPS ||
-        !m_fullscreenVS || !tonemapPS || !m_blitPS || !particleVS || !particlePS ||
-        !uiVS || !uiPS || !debugVS || !debugPS) {
+        !m_fullscreenVS || !m_tonemapPS || !m_blitPS || !particleVS || !particlePS ||
+        !m_uiVS || !m_uiPS || !debugVS || !debugPS) {
         VIPTERRA_LOG_ERROR("SceneRenderer", "Core shader compilation failed");
         return false;
     }
@@ -942,7 +942,7 @@ bool SceneRenderer::CreatePipelines() {
         fbInfo.addColorFormat(nvrhi::Format::RGBA8_UNORM);
         nvrhi::GraphicsPipelineDesc pso;
         pso.VS = m_fullscreenVS;
-        pso.PS = tonemapPS;
+        pso.PS = m_tonemapPS;
         pso.bindingLayouts = {m_tonemapLayout};
         pso.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
         pso.renderState.depthStencilState.depthTestEnable = false;
@@ -985,8 +985,8 @@ bool SceneRenderer::CreatePipelines() {
         nvrhi::FramebufferInfo fbInfo;
         fbInfo.addColorFormat(nvrhi::Format::RGBA8_UNORM);
         nvrhi::GraphicsPipelineDesc pso;
-        pso.VS = uiVS;
-        pso.PS = uiPS;
+        pso.VS = m_uiVS;
+        pso.PS = m_uiPS;
         pso.inputLayout = m_uiInputLayout;
         pso.bindingLayouts = {m_uiLayout};
         pso.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
@@ -2315,7 +2315,8 @@ void SceneRenderer::RenderScene(
     DebugDraw* debugDraw,
     const ParticleSystem* particles,
     UiCanvas* uiCanvas,
-    bool updateTransforms
+    bool updateTransforms,
+    nvrhi::ITexture* directBackBuffer
 ) {
     if (!m_initialized) return;
 
@@ -2585,7 +2586,7 @@ void SceneRenderer::RenderScene(
     if (activeCascadeCount > 0) {
         const Vec3 normLightDir = glm::normalize(shadowLightDir);
         const float dirDot = glm::dot(normLightDir, glm::normalize(m_cachedShadowLightDir));
-        const bool globalShadowKeyChanged =
+        const bool nearGlobalChanged =
             (dirDot < 0.99995f) ||
             (m_cachedShadowWorldPtr != &world) ||
             (m_cachedCsmCascadeCount != activeCascadeCount) ||
@@ -2593,8 +2594,20 @@ void SceneRenderer::RenderScene(
             (m_cachedShadowBias != m_settings.shadowBias) ||
             (m_cachedShadowOrthoSize != m_settings.shadowOrthoSize) ||
             (std::memcmp(&m_cachedShadowProj, &proj, sizeof(Mat4)) != 0);
+        // 远景级联 2/3 允许昼夜太阳微弱连续旋转与 FOV 平滑过渡，避免每帧无意义重绘
+        const bool farGlobalChanged =
+            (dirDot < 0.99985f) ||
+            (m_cachedShadowWorldPtr != &world) ||
+            (m_cachedCsmCascadeCount != activeCascadeCount) ||
+            (m_cachedCsmSplits != m_settings.csmSplitDistances) ||
+            (m_cachedShadowBias != m_settings.shadowBias) ||
+            (m_cachedShadowOrthoSize != m_settings.shadowOrthoSize) ||
+            (std::abs(proj[1][1] - m_cachedShadowProj[1][1]) > 0.05f);
 
-        if (globalShadowKeyChanged) {
+        if (nearGlobalChanged) {
+            for (int c = 0; c < 2; ++c) m_shadowCascadeValid[c] = false;
+        }
+        if (farGlobalChanged) {
             InvalidateShadowCascades();
             m_cachedShadowLightDir = normLightDir;
             m_cachedShadowWorldPtr = &world;
@@ -2645,7 +2658,7 @@ void SceneRenderer::RenderScene(
                 ? std::max<std::uint64_t>(1u, m_settings.csmFarCascade2Cadence)
                 : ((c == 3) ? std::max<std::uint64_t>(1u, m_settings.csmFarCascade3Cadence) : 1u);
             const bool canReuseCam = (c >= 2) && m_shadowCascadeValid[c] &&
-                                     ((m_renderFrameIndex - m_shadowCascadeLastRenderFrame[c]) < cadence) &&
+                                     (((m_renderFrameIndex + static_cast<std::uint64_t>(c)) % cadence) != 0u) &&
                                      glm::length2(camPos - m_cachedShadowCamPos[c]) < 4.0f &&
                                      glm::dot(camForward, m_cachedShadowCamFwd[c]) > 0.999f &&
                                      glm::dot(camUp, m_cachedShadowCamUp[c]) > 0.999f;
@@ -3309,13 +3322,14 @@ void SceneRenderer::RenderScene(
         }
     }
 
-    // 排序不透明绘制（减少着色器变体/网格/材质绑定切换），透明按距相机由远到近排序
+    // 排序不透明绘制（按材质合批同时由近到远排序，提升 GPU Early-Z 剔除效率），透明按距相机由远到近排序
     std::sort(m_opaqueDraws.begin(), m_opaqueDraws.end(), [](const DrawItem& a, const DrawItem& b) {
         if (a.shadingModel != b.shadingModel) return a.shadingModel < b.shadingModel;
         if (a.bucket != b.bucket) return a.bucket < b.bucket;
-        if (a.mesh != b.mesh) return a.mesh < b.mesh;
         if (a.matKey.sampler != b.matKey.sampler) return a.matKey.sampler < b.matKey.sampler;
-        return a.matKey.tex < b.matKey.tex;
+        if (a.matKey.tex != b.matKey.tex) return a.matKey.tex < b.matKey.tex;
+        if (a.camDistSq != b.camDistSq) return a.camDistSq < b.camDistSq;
+        return a.mesh < b.mesh;
     });
     std::sort(m_blendDraws.begin(), m_blendDraws.end(), [](const DrawItem& a, const DrawItem& b) {
         return a.camDistSq > b.camDistSq;
@@ -3603,6 +3617,13 @@ void SceneRenderer::RenderScene(
         };
 
         for (int c = 0; c < activeCascadeCount; ++c) {
+            // 近景级联 0/1 每帧必重绘，仅对远景级联 2/3 执行投射体哈希失效检测
+            if (c < 2) {
+                m_cachedCascadeViewProj[c] = candidateCascadeViewProj[c];
+                m_shadowCascadeValid[c] = true;
+                m_shadowCascadeLastRenderFrame[c] = m_renderFrameIndex;
+                continue;
+            }
             const Mat4& testVp = renderCascade[c] ? candidateCascadeViewProj[c] : m_cachedCascadeViewProj[c];
             const Frustum6 testFrustum = ExtractFrustum(testVp);
             std::uint64_t casterHash = 14695981039346656037ULL;
@@ -3763,11 +3784,11 @@ void SceneRenderer::RenderScene(
     }
     m_renderCmd->endTimerQuery(tfSlot.shadow);
 
-    // ==================== Pass 2: Depth-Normal Prepass (sceneWidth x sceneHeight) ====================
+    // ==================== Pass 2: Depth-Normal Prepass（仅 SSAO 开启时执行，关闭时省去双倍几何绘制） ====================
     m_renderCmd->beginTimerQuery(tfSlot.depth);
-    m_renderCmd->clearTextureFloat(m_viewNormalTex, nvrhi::AllSubresources, nvrhi::Color(0.5f, 0.5f, 1.0f, 1.0f));
-    m_renderCmd->clearDepthStencilTexture(m_mainDepthTex, nvrhi::AllSubresources, true, 1.0f, false, 0);
-    {
+    if (m_settings.enableSSAO) {
+        m_renderCmd->clearTextureFloat(m_viewNormalTex, nvrhi::AllSubresources, nvrhi::Color(0.5f, 0.5f, 1.0f, 1.0f));
+        m_renderCmd->clearDepthStencilTexture(m_mainDepthTex, nvrhi::AllSubresources, true, 1.0f, false, 0);
         DepthNormalSceneUboData dnUbo{view, proj, viewProj};
         m_renderCmd->writeBuffer(m_depthNormalUbo, &dnUbo, sizeof(dnUbo));
 
@@ -3957,6 +3978,9 @@ void SceneRenderer::RenderScene(
     }
 
     m_renderCmd->beginTimerQuery(tfSlot.mainPbr);
+    if (!m_settings.enableSSAO) {
+        m_renderCmd->clearDepthStencilTexture(m_mainDepthTex, nvrhi::AllSubresources, true, 1.0f, false, 0);
+    }
     m_renderCmd->clearTextureFloat(m_hdrColorTex, nvrhi::AllSubresources, nvrhi::Color(0.04f, 0.05f, 0.08f, 1.0f));
     {
         SceneUboData sceneUbo;
@@ -4361,6 +4385,56 @@ void SceneRenderer::RenderScene(
         ++m_stats.postUiDrawCalls;
     }
 
+    nvrhi::FramebufferHandle finalOutFb = m_ldrFb;
+    nvrhi::GraphicsPipelineHandle activeTonemapPipe = m_tonemapPipeline;
+    nvrhi::GraphicsPipelineHandle activeUiPipe = m_uiPipeline;
+    bool usingDirectBackBuffer = false;
+    if (directBackBuffer) {
+        const auto& bbDesc = directBackBuffer->getDesc();
+        if (bbDesc.width == m_outputWidth && bbDesc.height == m_outputHeight) {
+            if (m_directTargetFormat != bbDesc.format || !m_directTonemapPipeline || !m_directUiPipeline) {
+                nvrhi::FramebufferInfo fbInfo;
+                fbInfo.addColorFormat(bbDesc.format);
+
+                nvrhi::GraphicsPipelineDesc tPso;
+                tPso.VS = m_fullscreenVS;
+                tPso.PS = m_tonemapPS;
+                tPso.bindingLayouts = {m_tonemapLayout};
+                tPso.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
+                tPso.renderState.depthStencilState.depthTestEnable = false;
+                tPso.renderState.depthStencilState.depthWriteEnable = false;
+                m_directTonemapPipeline = m_device->createGraphicsPipeline(tPso, fbInfo);
+
+                nvrhi::GraphicsPipelineDesc uPso;
+                uPso.VS = m_uiVS;
+                uPso.PS = m_uiPS;
+                uPso.inputLayout = m_uiInputLayout;
+                uPso.bindingLayouts = {m_uiLayout};
+                uPso.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
+                uPso.renderState.depthStencilState.depthTestEnable = false;
+                uPso.renderState.depthStencilState.depthWriteEnable = false;
+                uPso.renderState.blendState.targets[0]
+                    .setBlendEnable(true)
+                    .setSrcBlend(nvrhi::BlendFactor::SrcAlpha)
+                    .setDestBlend(nvrhi::BlendFactor::InvSrcAlpha)
+                    .setSrcBlendAlpha(nvrhi::BlendFactor::One)
+                    .setDestBlendAlpha(nvrhi::BlendFactor::InvSrcAlpha);
+                m_directUiPipeline = m_device->createGraphicsPipeline(uPso, fbInfo);
+                m_directTargetFormat = bbDesc.format;
+            }
+            auto& bbFb = m_backBufferFbs[directBackBuffer];
+            if (!bbFb) {
+                bbFb = m_device->createFramebuffer(nvrhi::FramebufferDesc().addColorAttachment(directBackBuffer));
+            }
+            if (bbFb && m_directTonemapPipeline && m_directUiPipeline) {
+                finalOutFb = bbFb;
+                activeTonemapPipe = m_directTonemapPipeline;
+                activeUiPipe = m_directUiPipeline;
+                usingDirectBackBuffer = true;
+            }
+        }
+    }
+
     {
         TonemapUboData tUbo;
         tUbo.params = Vec4(
@@ -4374,8 +4448,8 @@ void SceneRenderer::RenderScene(
         m_renderCmd->writeBuffer(m_tonemapUbo, &tUbo, sizeof(tUbo));
 
         nvrhi::GraphicsState state;
-        state.pipeline = m_tonemapPipeline;
-        state.framebuffer = m_ldrFb;
+        state.pipeline = activeTonemapPipe;
+        state.framebuffer = finalOutFb;
         state.bindings = {m_tonemapBs};
         state.viewport.addViewportAndScissorRect(nvrhi::Viewport(static_cast<float>(m_outputWidth), static_cast<float>(m_outputHeight)));
         m_renderCmd->setGraphicsState(state);
@@ -4425,8 +4499,8 @@ void SceneRenderer::RenderScene(
             if (scX1 <= scX0 || scY1 <= scY0) continue;
 
             nvrhi::GraphicsState state;
-            state.pipeline = m_uiPipeline;
-            state.framebuffer = m_ldrFb;
+            state.pipeline = activeUiPipe;
+            state.framebuffer = finalOutFb;
             state.bindings = {ubs};
             state.vertexBuffers = {{m_uiVertexBuffer, 0, 0}};
             state.viewport.viewports.push_back(nvrhi::Viewport(ow, oh));
@@ -4447,12 +4521,19 @@ void SceneRenderer::RenderScene(
     tfSlot.active = true;
     m_renderCmd->close();
     m_recordingMainCmd = false;
+    if (usingDirectBackBuffer && m_context) {
+        m_context->QueueSignalPresentSemaphore();
+    }
     m_device->executeCommandList(m_renderCmd);
 
     const auto cpuEnd = std::chrono::steady_clock::now();
     m_stats.cpuRenderMs = std::chrono::duration<float, std::milli>(cpuEnd - cpuStart).count();
     m_smoothedFrameMs = m_smoothedFrameMs * 0.85f + std::max(0.1f, m_stats.cpuRenderMs) * 0.15f;
-    EvictUnusedGpuResources(world);
+    if ((m_renderFrameIndex % 30u) == 0u ||
+        !m_morphMeshCache.empty() || !m_instanceBufferCache.empty() ||
+        m_totalMeshBytes > m_maxMeshBytes || m_totalTextureBytes > m_maxTextureBytes) {
+        EvictUnusedGpuResources(world);
+    }
 }
 
 void SceneRenderer::CopyToBackBuffer(nvrhi::ITexture* backBuffer) {
@@ -4610,7 +4691,10 @@ void SceneRenderer::Shutdown() {
     m_debugOverlayPipeline = nullptr;
     m_debugDepthPipeline = nullptr;
     m_debugLayout = nullptr;
+    m_directUiPipeline = nullptr;
     m_uiPipeline = nullptr;
+    m_uiVS = nullptr;
+    m_uiPS = nullptr;
     m_uiLayout = nullptr;
     m_particleAddPipeline = nullptr;
     m_particleAlphaPipeline = nullptr;
@@ -4618,9 +4702,12 @@ void SceneRenderer::Shutdown() {
     m_blitPipeline = nullptr;
     m_blitLayout = nullptr;
     m_blitCachedFormat = nvrhi::Format::UNKNOWN;
+    m_directTargetFormat = nvrhi::Format::UNKNOWN;
     m_blitPS = nullptr;
     m_fullscreenVS = nullptr;
+    m_directTonemapPipeline = nullptr;
     m_tonemapPipeline = nullptr;
+    m_tonemapPS = nullptr;
     m_tonemapLayout = nullptr;
     m_bloomPipeline = nullptr;
     m_bloomLayout = nullptr;

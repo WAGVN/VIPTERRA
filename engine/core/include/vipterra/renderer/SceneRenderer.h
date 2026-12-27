@@ -48,14 +48,15 @@ public:
     /// 加载并烘焙指定 Poly Haven HDRI 环境贴图
     bool LoadHdriEnvironment(const std::string& hdriPath);
 
-    /// 执行一帧完整场景渲染，结果写入内部 LDR 纹理 GetOutputTexture()
+    /// 执行一帧完整场景渲染；若传入 directBackBuffer，Tonemap 与 2D HUD 直出到交换链并免除 Blit
     void RenderScene(
         World& world,
         const CameraViewOverride* cameraOverride = nullptr,
         DebugDraw* debugDraw = nullptr,
         const ParticleSystem* particles = nullptr,
         UiCanvas* uiCanvas = nullptr,
-        bool updateTransforms = true
+        bool updateTransforms = true,
+        nvrhi::ITexture* directBackBuffer = nullptr
     );
 
     /// 获取最终色调映射后的 RGBA8 LDR 视口纹理（可直接供编辑器 ImGui::Image 显示或 Blit 到交换链）
@@ -635,10 +636,13 @@ private:
 
     nvrhi::BindingLayoutHandle m_tonemapLayout;
     nvrhi::GraphicsPipelineHandle m_tonemapPipeline;
+    nvrhi::GraphicsPipelineHandle m_directTonemapPipeline;
     nvrhi::BindingLayoutHandle m_blitLayout;
     nvrhi::GraphicsPipelineHandle m_blitPipeline;
     nvrhi::Format m_blitCachedFormat = nvrhi::Format::UNKNOWN;
+    nvrhi::Format m_directTargetFormat = nvrhi::Format::UNKNOWN;
     nvrhi::ShaderHandle m_fullscreenVS;
+    nvrhi::ShaderHandle m_tonemapPS;
     nvrhi::ShaderHandle m_blitPS;
 
     nvrhi::BindingLayoutHandle m_particleLayout;
@@ -647,6 +651,9 @@ private:
 
     nvrhi::BindingLayoutHandle m_uiLayout;
     nvrhi::GraphicsPipelineHandle m_uiPipeline;
+    nvrhi::GraphicsPipelineHandle m_directUiPipeline;
+    nvrhi::ShaderHandle m_uiVS;
+    nvrhi::ShaderHandle m_uiPS;
 
     nvrhi::BindingLayoutHandle m_debugLayout;
     nvrhi::GraphicsPipelineHandle m_debugDepthPipeline;

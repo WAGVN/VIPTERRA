@@ -8,6 +8,7 @@
 
 #include "vipterra/core/FileSystem.h"
 #include "vipterra/core/Log.h"
+#include "vipterra/core/Profiler.h"
 #include "vipterra/runtime/EngineApp.h"
 #include "vipterra/runtime/ProjectConfig.h"
 
@@ -49,6 +50,10 @@ int main(int argc, char** argv) {
     int validationOverride = -1;
     std::string qualityOverride;
     float renderScaleOverride = -1.0f;
+    int widthOverride = 0;
+    int heightOverride = 0;
+    int vsyncOverride = -1;
+    bool profileSummary = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -69,6 +74,18 @@ int main(int argc, char** argv) {
             cfg.maxFrames = std::atoi(argv[++i]);
             cfg.headless = true;
             cfg.enableAudioNullFallback = true;
+        } else if (arg == "--max-frames" && i + 1 < argc) {
+            cfg.maxFrames = std::atoi(argv[++i]);
+        } else if (arg == "--width" && i + 1 < argc) {
+            widthOverride = std::atoi(argv[++i]);
+        } else if (arg == "--height" && i + 1 < argc) {
+            heightOverride = std::atoi(argv[++i]);
+        } else if (arg == "--no-vsync") {
+            vsyncOverride = 0;
+        } else if (arg == "--vsync") {
+            vsyncOverride = 1;
+        } else if (arg == "--profile-summary") {
+            profileSummary = true;
         } else if (arg == "--max-fps" && i + 1 < argc) {
             cfg.maxFps = std::atoi(argv[++i]);
         } else if (arg == "--quality" && i + 1 < argc) {
@@ -100,6 +117,9 @@ int main(int argc, char** argv) {
         cfg.project.renderDefaults.qualityPreset = RenderQualityPreset::Custom;
         cfg.project.renderDefaults.renderScale = std::clamp(renderScaleOverride, 0.5f, 1.0f);
     }
+    if (widthOverride > 0) cfg.project.windowWidth = static_cast<std::uint32_t>(widthOverride);
+    if (heightOverride > 0) cfg.project.windowHeight = static_cast<std::uint32_t>(heightOverride);
+    if (vsyncOverride >= 0) cfg.project.vsync = (vsyncOverride == 1);
 
 #if VIPTERRA_SHIPPING
     cfg.enableValidation = (validationOverride == 1);
@@ -120,6 +140,20 @@ int main(int argc, char** argv) {
         return 1;
     }
     const int exitCode = app.Run();
+    if (profileSummary) {
+        const RenderStats& rs = app.GetRenderer().GetStats();
+        std::cout << FrameProfiler::Instance().DumpSummaryJson() << "\n";
+        std::cout << "[RenderStats] draws=" << rs.drawCalls
+                  << " tris=" << rs.triangleCount
+                  << " cpuRenderMs=" << rs.cpuRenderMs
+                  << " gpuTotalMs=" << rs.gpuTotalMs
+                  << " (shadow=" << rs.gpuShadowMs
+                  << " depthNrm=" << rs.gpuDepthNormalMs
+                  << " ssao=" << rs.gpuSsaoMs
+                  << " mainPbr=" << rs.gpuMainPbrMs
+                  << " post=" << rs.gpuPostMs
+                  << " ui=" << rs.gpuUiMs << ")\n";
+    }
     app.Shutdown();
     return exitCode;
 }

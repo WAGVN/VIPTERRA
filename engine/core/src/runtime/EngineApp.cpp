@@ -401,6 +401,9 @@ bool EngineApp::TickFrame(float fixedDtOverride) {
         m_overlay->OnBeforeSceneRender(camOverride, debugDraw);
     }
 
+    const bool directRenderToBb = !m_vulkan.IsHeadless() && (!m_overlay || m_overlay->ShouldRenderDirectlyToBackBuffer());
+    nvrhi::TextureHandle backBuffer = directRenderToBb ? m_vulkan.GetCurrentBackBuffer() : nullptr;
+
     {
         VIPTERRA_PROFILE_SCOPE(ProfileBucket::RenderSubmit);
         m_renderer.RenderScene(
@@ -409,25 +412,26 @@ bool EngineApp::TickFrame(float fixedDtOverride) {
             &debugDraw,
             &m_particles,
             &m_uiCanvas,
-            false
+            false,
+            directRenderToBb ? backBuffer.Get() : nullptr
         );
     }
 
     {
         VIPTERRA_PROFILE_SCOPE(ProfileBucket::Present);
-        if (!m_vulkan.IsHeadless()) {
-            nvrhi::TextureHandle backBuffer = m_vulkan.GetCurrentBackBuffer();
-            if (m_overlay && !m_overlay->ShouldRenderDirectlyToBackBuffer()) {
-                m_overlay->OnRenderUI(backBuffer);
+        if (!m_vulkan.IsHeadless() && !directRenderToBb) {
+            nvrhi::TextureHandle overlayBb = m_vulkan.GetCurrentBackBuffer();
+            if (m_overlay) {
+                m_overlay->OnRenderUI(overlayBb);
             } else {
-                m_renderer.CopyToBackBuffer(backBuffer);
+                m_renderer.CopyToBackBuffer(overlayBb);
             }
         }
 
         bool endOk = false;
         {
             VIPTERRA_PROFILE_SCOPE(ProfileBucket::GpuWait);
-            endOk = m_vulkan.EndFrame();
+            endOk = m_vulkan.EndFrame(directRenderToBb);
         }
         if (!endOk && !m_vulkan.IsHeadless()) {
             const std::uint32_t w = static_cast<std::uint32_t>(std::max(1, m_window.GetWidth()));

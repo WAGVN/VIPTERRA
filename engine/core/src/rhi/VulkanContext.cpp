@@ -551,7 +551,16 @@ bool VulkanContext::BeginFrame(std::uint32_t& outImageIndex) {
     return true;
 }
 
-bool VulkanContext::EndFrame() {
+void VulkanContext::QueueSignalPresentSemaphore() {
+    if (m_headless || m_swapChain == VK_NULL_HANDLE || !m_vkNvrhiDevice) return;
+    if (m_currentImageIndex < m_presentSemaphores.size()) {
+        m_vkNvrhiDevice->queueSignalSemaphore(
+            nvrhi::CommandQueue::Graphics, m_presentSemaphores[m_currentImageIndex], 0
+        );
+    }
+}
+
+bool VulkanContext::EndFrame(bool presentAlreadySignaled) {
     if (m_headless) {
         if (m_nvrhiDevice) {
             m_nvrhiDevice->waitForIdle();
@@ -563,12 +572,14 @@ bool VulkanContext::EndFrame() {
 
     const std::uint32_t slot = m_frameIndex % kMaxFramesInFlight;
     const VkSemaphore presentSem = m_presentSemaphores[m_currentImageIndex];
-    m_vkNvrhiDevice->queueSignalSemaphore(nvrhi::CommandQueue::Graphics, presentSem, 0);
+    if (!presentAlreadySignaled) {
+        m_vkNvrhiDevice->queueSignalSemaphore(nvrhi::CommandQueue::Graphics, presentSem, 0);
 
-    // 复用轻量空命令列表触发 present 信号量，并在队列末尾插入本帧 EventQuery 围栏
-    m_presentSyncCmd->open();
-    m_presentSyncCmd->close();
-    m_nvrhiDevice->executeCommandList(m_presentSyncCmd);
+        // 非直出路径（如编辑器 ImGui 叠加）复用轻量空命令列表触发 present 信号量
+        m_presentSyncCmd->open();
+        m_presentSyncCmd->close();
+        m_nvrhiDevice->executeCommandList(m_presentSyncCmd);
+    }
     if (m_frameQueries[slot]) {
         m_nvrhiDevice->setEventQuery(m_frameQueries[slot], nvrhi::CommandQueue::Graphics);
         m_frameQueryPending[slot] = true;
