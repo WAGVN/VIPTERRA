@@ -66,6 +66,13 @@ function(vipterra_configure_target TARGET_NAME)
             -Wno-unused-parameter
             -Wno-missing-field-initializers
         )
+        if(VIPTERRA_ENABLE_ASAN)
+            target_compile_options(${TARGET_NAME} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+            target_link_options(${TARGET_NAME} PRIVATE -fsanitize=address,undefined)
+        elseif(VIPTERRA_ENABLE_TSAN)
+            target_compile_options(${TARGET_NAME} PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
+            target_link_options(${TARGET_NAME} PRIVATE -fsanitize=thread)
+        endif()
     endif()
 
     if(VIPTERRA_ENABLE_LTO)

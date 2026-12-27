@@ -6,6 +6,7 @@
 #include <doctest/doctest.h>
 
 #include "vipterra/core/JobSystem.h"
+#include "vipterra/core/Profiler.h"
 #include "vipterra/ecs/TransformSystem.h"
 #include "vipterra/ecs/World.h"
 
@@ -304,4 +305,41 @@ TEST_CASE("T3-05: JobSystem 三级优先级、零 future Dispatch/WaitCounter �
         CHECK(graph.AddDependency(n3, n0));
         CHECK(!graph.Execute(js));
     }
+}
+
+TEST_CASE("T3-10: FrameProfiler 细分统计、显存/流式遥测与 JSON 导出") {
+    auto& prof = vipterra::FrameProfiler::Instance();
+    prof.Reset();
+
+    for (int i = 0; i < 10; ++i) {
+        prof.BeginFrame();
+        {
+            VIPTERRA_PROFILE_SCOPE(vipterra::ProfileBucket::Physics);
+            volatile int acc = 0;
+            for (int k = 0; k < 2000; ++k) acc += k;
+            (void)acc;
+        }
+        prof.AddSample(vipterra::ProfileBucket::GpuWait, 0.25f);
+        prof.SetGpuMemoryBytes(64ull * 1024ull * 1024ull);
+        prof.SetStreamingBudgetStats(1.15f, 3u, 12u);
+        prof.EndFrame();
+    }
+
+    const auto stats = prof.ComputeStats();
+    CHECK(stats.sampleCount == 10u);
+    CHECK(stats.rssBytes > 0u);
+    CHECK(stats.gpuMemoryBytes == 64ull * 1024ull * 1024ull);
+    CHECK(stats.streamPendingAsync == 3u);
+    CHECK(stats.streamLoadedCells == 12u);
+    CHECK(stats.p95Ms >= stats.p50Ms);
+    CHECK(stats.p99Ms >= stats.p95Ms);
+    CHECK(prof.GetLastBucketMs(vipterra::ProfileBucket::GpuWait) == doctest::Approx(0.25f));
+    CHECK(std::string(vipterra::FrameProfiler::BucketName(vipterra::ProfileBucket::GpuWait)) == "GpuWait");
+
+    const std::string json = prof.DumpSummaryJson();
+    CHECK(json.find("\"GpuWait\"") != std::string::npos);
+    CHECK(json.find("\"gpuMemoryBytes\"") != std::string::npos);
+    CHECK(json.find("\"streamLoadedCells\"") == std::string::npos); // nested under streaming.loadedCells
+    CHECK(json.find("\"loadedCells\"") != std::string::npos);
+    CHECK(json.find("\"onePercentLowFps\"") != std::string::npos);
 }

@@ -22,6 +22,12 @@ option(VIPTERRA_BUILD_TESTS  "构建单元测试与全功能集成测试" ON)
 option(VIPTERRA_RELEASE_PDB  "为 MSVC Release 生成独立 PDB 调试符号（零运行时开销）" ON)
 option(VIPTERRA_ENABLE_LTO   "启用发布态链接时优化（LTO / LTCG）" OFF)
 option(VIPTERRA_ENABLE_AVX2  "启用 AVX2 指令集优化（透传至 JoltPhysics）" ON)
+option(VIPTERRA_ENABLE_ASAN  "启用 AddressSanitizer / UBSan（仅 GCC/Clang）" OFF)
+option(VIPTERRA_ENABLE_TSAN  "启用 ThreadSanitizer（仅 GCC/Clang，与 ASan 互斥）" OFF)
+
+if(VIPTERRA_ENABLE_ASAN AND VIPTERRA_ENABLE_TSAN)
+    message(FATAL_ERROR "VIPTERRA_ENABLE_ASAN 与 VIPTERRA_ENABLE_TSAN 不能同时启用")
+endif()
 
 # 提取当前 Git 短哈希供启动日志与性能基线归档使用
 set(VIPTERRA_GIT_HASH "unknown")

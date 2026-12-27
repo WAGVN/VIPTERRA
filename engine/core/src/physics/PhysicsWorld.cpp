@@ -118,6 +118,12 @@ public:
 class VipterraJoltJobSystem final : public JPH::JobSystemWithBarrier {
 public:
     VipterraJoltJobSystem() : JPH::JobSystemWithBarrier(JPH::cMaxPhysicsBarriers) {}
+    ~VipterraJoltJobSystem() override {
+        // 等待所有已派发到全局 JobSystem 的回调彻底完成 Release()，防止析构后调用 FreeJob 悬垂
+        while (m_inFlightJobs.load(std::memory_order_acquire) > 0) {
+            std::this_thread::yield();
+        }
+    }
 
     int GetMaxConcurrency() const override {
         return std::max(1, std::min<int>(static_cast<int>(::vipterra::JobSystem::Instance().GetWorkerCount()), 8));
@@ -140,9 +146,11 @@ public:
 protected:
     void QueueJob(Job* inJob) override {
         inJob->AddRef();
-        ::vipterra::JobSystem::Instance().Dispatch(::vipterra::JobPriority::High, [inJob]() {
+        m_inFlightJobs.fetch_add(1, std::memory_order_relaxed);
+        ::vipterra::JobSystem::Instance().Dispatch(::vipterra::JobPriority::High, [this, inJob]() {
             inJob->Execute();
             inJob->Release();
+            m_inFlightJobs.fetch_sub(1, std::memory_order_release);
         });
     }
 
@@ -150,12 +158,14 @@ protected:
         if (inNumJobs == 0) return;
         std::vector<std::function<void()>> batch;
         batch.reserve(inNumJobs);
+        m_inFlightJobs.fetch_add(static_cast<int>(inNumJobs), std::memory_order_relaxed);
         for (JPH::uint i = 0; i < inNumJobs; ++i) {
             Job* j = inJobs[i];
             j->AddRef();
-            batch.emplace_back([j]() {
+            batch.emplace_back([this, j]() {
                 j->Execute();
                 j->Release();
+                m_inFlightJobs.fetch_sub(1, std::memory_order_release);
             });
         }
         ::vipterra::JobSystem::Instance().DispatchBatch(::vipterra::JobPriority::High, batch);
@@ -164,6 +174,9 @@ protected:
     void FreeJob(Job* inJob) override {
         delete inJob;
     }
+
+private:
+    std::atomic<int> m_inFlightJobs{0};
 };
 
 struct OpaqueJoltShape {

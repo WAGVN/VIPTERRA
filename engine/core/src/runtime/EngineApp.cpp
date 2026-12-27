@@ -274,13 +274,22 @@ bool EngineApp::TickFrame(float fixedDtOverride) {
     const bool doSim = m_overlay ? m_overlay->ShouldSimulateGame() : m_simulationRunning;
     if (doSim) {
         if (m_streamer.IsEnabled()) {
-            VIPTERRA_PROFILE_SCOPE(ProfileBucket::Streamer);
-            Vec3 viewerPos(0.0f);
-            const Entity camEnt = m_world.GetPrimaryCamera();
-            if (m_world.IsAlive(camEnt)) {
-                if (const auto* ctf = m_world.GetComponent<TransformComponent>(camEnt)) viewerPos = ctf->GetWorldPosition();
+            const auto streamT0 = std::chrono::steady_clock::now();
+            {
+                VIPTERRA_PROFILE_SCOPE(ProfileBucket::Streamer);
+                Vec3 viewerPos(0.0f);
+                const Entity camEnt = m_world.GetPrimaryCamera();
+                if (m_world.IsAlive(camEnt)) {
+                    if (const auto* ctf = m_world.GetComponent<TransformComponent>(camEnt)) viewerPos = ctf->GetWorldPosition();
+                }
+                m_streamer.Update(m_world, viewerPos);
             }
-            m_streamer.Update(m_world, viewerPos);
+            const float streamMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - streamT0).count();
+            FrameProfiler::Instance().SetStreamingBudgetStats(
+                streamMs,
+                m_streamer.HasPendingAsyncLoads() ? 1u : 0u,
+                static_cast<std::uint32_t>(m_streamer.GetLoadedCellCount())
+            );
         }
         if (m_voxelStreaming.enabled) {
             Vec3 viewerPos(0.0f);
@@ -415,7 +424,12 @@ bool EngineApp::TickFrame(float fixedDtOverride) {
             }
         }
 
-        if (!m_vulkan.EndFrame() && !m_vulkan.IsHeadless()) {
+        bool endOk = false;
+        {
+            VIPTERRA_PROFILE_SCOPE(ProfileBucket::GpuWait);
+            endOk = m_vulkan.EndFrame();
+        }
+        if (!endOk && !m_vulkan.IsHeadless()) {
             const std::uint32_t w = static_cast<std::uint32_t>(std::max(1, m_window.GetWidth()));
             const std::uint32_t h = static_cast<std::uint32_t>(std::max(1, m_window.GetHeight()));
             recreateSwapChain(w, h);
@@ -427,6 +441,9 @@ bool EngineApp::TickFrame(float fixedDtOverride) {
     }
     const float wallMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - frameWallStart).count();
     m_renderer.NotifyFrameTimeMs(wallMs);
+    FrameProfiler::Instance().SetGpuMemoryBytes(
+        static_cast<std::uint64_t>(m_renderer.GetTotalTextureBytes() + m_renderer.GetTotalMeshBytes())
+    );
     FrameProfiler::Instance().EndFrame();
 
     if (m_config.maxFrames > 0 && m_executedFrames >= m_config.maxFrames) {

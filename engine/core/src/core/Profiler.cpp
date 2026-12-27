@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <array>
+#include <iomanip>
+#include <sstream>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -78,6 +80,7 @@ const char* FrameProfiler::BucketName(ProfileBucket bucket) noexcept {
         case ProfileBucket::Voxel:         return "Voxel";
         case ProfileBucket::RenderCollect: return "RenderCollect";
         case ProfileBucket::RenderSubmit:  return "RenderSubmit";
+        case ProfileBucket::GpuWait:       return "GpuWait";
         case ProfileBucket::Present:       return "Present";
         default:                           return "Unknown";
     }
@@ -86,6 +89,10 @@ const char* FrameProfiler::BucketName(ProfileBucket bucket) noexcept {
 FramePercentiles FrameProfiler::ComputeStats() const noexcept {
     FramePercentiles out;
     out.rssBytes = GetProcessRssBytes();
+    out.gpuMemoryBytes = m_gpuMemoryBytes;
+    out.streamBudgetSpentMs = m_streamBudgetSpentMs;
+    out.streamPendingAsync = m_streamPendingAsync;
+    out.streamLoadedCells = m_streamLoadedCells;
     out.lastFrameMs = GetLastBucketMs(ProfileBucket::FrameTotal);
     out.sampleCount = static_cast<std::uint32_t>(m_historyCount);
     if (m_historyCount == 0) return out;
@@ -151,12 +158,57 @@ std::uint64_t FrameProfiler::GetProcessRssBytes() noexcept {
 #endif
 }
 
+void FrameProfiler::SetGpuMemoryBytes(std::uint64_t bytes) noexcept {
+    m_gpuMemoryBytes = bytes;
+}
+
+void FrameProfiler::SetStreamingBudgetStats(float spentMs, std::uint32_t pendingAsync, std::uint32_t loadedCells) noexcept {
+    m_streamBudgetSpentMs = spentMs;
+    m_streamPendingAsync = pendingAsync;
+    m_streamLoadedCells = loadedCells;
+}
+
+std::string FrameProfiler::DumpSummaryJson() const {
+    const FramePercentiles stats = ComputeStats();
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(4);
+    oss << "{\n";
+    oss << "  \"sampleCount\": " << stats.sampleCount << ",\n";
+    oss << "  \"lastFrameMs\": " << stats.lastFrameMs << ",\n";
+    oss << "  \"p50Ms\": " << stats.p50Ms << ",\n";
+    oss << "  \"p95Ms\": " << stats.p95Ms << ",\n";
+    oss << "  \"p99Ms\": " << stats.p99Ms << ",\n";
+    oss << "  \"avgFps\": " << stats.avgFps << ",\n";
+    oss << "  \"onePercentLowFps\": " << stats.onePercentLowFps << ",\n";
+    oss << "  \"rssBytes\": " << stats.rssBytes << ",\n";
+    oss << "  \"gpuMemoryBytes\": " << stats.gpuMemoryBytes << ",\n";
+    oss << "  \"streaming\": {\n";
+    oss << "    \"budgetSpentMs\": " << stats.streamBudgetSpentMs << ",\n";
+    oss << "    \"pendingAsync\": " << stats.streamPendingAsync << ",\n";
+    oss << "    \"loadedCells\": " << stats.streamLoadedCells << "\n";
+    oss << "  },\n";
+    oss << "  \"bucketsMs\": {\n";
+    for (std::size_t i = 0; i < kBucketCount; ++i) {
+        const auto b = static_cast<ProfileBucket>(i);
+        oss << "    \"" << BucketName(b) << "\": " << m_lastBuckets[i];
+        if (i + 1u < kBucketCount) oss << ",";
+        oss << "\n";
+    }
+    oss << "  }\n";
+    oss << "}";
+    return oss.str();
+}
+
 void FrameProfiler::Reset() noexcept {
     m_currentBuckets.fill(0.0f);
     m_lastBuckets.fill(0.0f);
     m_frameHistoryMs.fill(0.0f);
     m_historyCursor = 0;
     m_historyCount = 0;
+    m_gpuMemoryBytes = 0;
+    m_streamBudgetSpentMs = 0.0f;
+    m_streamPendingAsync = 0;
+    m_streamLoadedCells = 0;
 }
 
 } // namespace vipterra

@@ -7,6 +7,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <string>
 
 namespace vipterra {
 
@@ -28,6 +29,7 @@ enum class ProfileBucket : std::uint8_t {
     Voxel,
     RenderCollect,
     RenderSubmit,
+    GpuWait,
     Present,
     Count
 };
@@ -40,6 +42,10 @@ struct FramePercentiles {
     float avgFps = 0.0f;
     float onePercentLowFps = 0.0f;
     std::uint64_t rssBytes = 0;
+    std::uint64_t gpuMemoryBytes = 0;
+    float streamBudgetSpentMs = 0.0f;
+    std::uint32_t streamPendingAsync = 0;
+    std::uint32_t streamLoadedCells = 0;
     std::uint32_t sampleCount = 0;
 };
 
@@ -60,6 +66,13 @@ public:
     FramePercentiles ComputeStats() const noexcept;
     static std::uint64_t GetProcessRssBytes() noexcept;
 
+    /// 记录估算 GPU 显存占用（字节）
+    void SetGpuMemoryBytes(std::uint64_t bytes) noexcept;
+    /// 记录流式预算消耗与当前在途/已加载单元数
+    void SetStreamingBudgetStats(float spentMs, std::uint32_t pendingAsync, std::uint32_t loadedCells) noexcept;
+    /// 导出当前各分系统耗时、帧百分位、内存与流式统计为 JSON 字符串
+    std::string DumpSummaryJson() const;
+
     void Reset() noexcept;
 
 private:
@@ -69,6 +82,10 @@ private:
     std::array<float, kHistoryCapacity> m_frameHistoryMs{};
     std::size_t m_historyCursor = 0;
     std::size_t m_historyCount = 0;
+    std::uint64_t m_gpuMemoryBytes = 0;
+    float m_streamBudgetSpentMs = 0.0f;
+    std::uint32_t m_streamPendingAsync = 0;
+    std::uint32_t m_streamLoadedCells = 0;
 };
 
 class ScopedProfileTimer {

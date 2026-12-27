@@ -1,0 +1,21 @@
+{
+  "ECS.Create10k": { "max_p50_ms": 60.0, "max_p99_ms": 90.0 },
+  "ECS.TransformUpdate10k": { "max_p50_ms": 2.0, "max_p99_ms": 4.0 },
+  "ECS.View10k": { "max_p50_ms": 0.5, "max_p99_ms": 1.0 },
+  "ECS.FindUuid500": { "max_p50_ms": 1.0, "max_p99_ms": 2.0 },
+  "ECS.Destroy2k": { "max_p50_ms": 5.0, "max_p99_ms": 10.0 },
+  "Voxel.Gen36Chunks": { "max_p50_ms": 120.0, "max_p99_ms": 180.0 },
+  "Voxel.Relight36Chunks": { "max_p50_ms": 50.0, "max_p99_ms": 80.0 },
+  "Voxel.Sync36Chunks_CpuOnly": { "max_p50_ms": 150.0, "max_p99_ms": 240.0 },
+  "Voxel.SingleEditSync_CpuOnly": { "max_p50_ms": 20.0, "max_p99_ms": 35.0 },
+  "Voxel.Raycast1k": { "max_p50_ms": 3.0, "max_p99_ms": 6.0 },
+  "Physics.Sync500Bodies": { "max_p50_ms": 25.0, "max_p99_ms": 45.0 },
+  "Physics.Step500Bodies": { "max_p50_ms": 5.0, "max_p99_ms": 10.0 },
+  "Physics.Step2kActive": { "max_p50_ms": 15.0, "max_p99_ms": 25.0 },
+  "Streaming.Traverse20km": { "max_p50_ms": 10.0, "max_p99_ms": 20.0 },
+  "Terrain.Build4x4km": { "max_p50_ms": 40.0, "max_p99_ms": 60.0 },
+  "Jobs.Dispatch20kBatch": { "max_p50_ms": 40.0, "max_p99_ms": 60.0 },
+  "Anim.Eval500Actors": { "max_p50_ms": 2.0, "max_p99_ms": 4.0 },
+  "AiNav.Update500Npcs": { "max_p50_ms": 2.0, "max_p99_ms": 4.0 },
+  "Net.Replication16Clients": { "max_p50_ms": 20.0, "max_p99_ms": 35.0 }
+}

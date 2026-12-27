@@ -106,6 +106,9 @@ BenchMetric MakeMetricFromSamples(
 int main(int argc, char** argv) {
     std::string jsonOutPath;
     std::string filterSubstr;
+    std::string thresholdsPath;
+    std::string baselinePath;
+    double maxRegressionPct = 5.0;
     int repeats = 5;
     bool cpuOnly = false;
     for (int i = 1; i < argc; ++i) {
@@ -114,6 +117,12 @@ int main(int argc, char** argv) {
             jsonOutPath = argv[++i];
         } else if (arg == "--filter" && i + 1 < argc) {
             filterSubstr = argv[++i];
+        } else if (arg == "--check-thresholds" && i + 1 < argc) {
+            thresholdsPath = argv[++i];
+        } else if (arg == "--compare-baseline" && i + 1 < argc) {
+            baselinePath = argv[++i];
+        } else if (arg == "--max-regression-pct" && i + 1 < argc) {
+            maxRegressionPct = std::max(0.0, std::atof(argv[++i]));
         } else if (arg == "--repeats" && i + 1 < argc) {
             repeats = std::max(1, std::atoi(argv[++i]));
         } else if (arg == "--cpu-only") {
@@ -1096,5 +1105,67 @@ int main(int argc, char** argv) {
             ofs << root.dump(2);
         }
     }
-    return 0;
+
+    int exitCode = 0;
+    if (!thresholdsPath.empty()) {
+        std::ifstream tfs(thresholdsPath);
+        if (!tfs.is_open()) {
+            std::cerr << "[BENCH GATE] Failed to open thresholds file: " << thresholdsPath << "\n";
+            return 2;
+        }
+        nlohmann::json tj = nlohmann::json::parse(tfs, nullptr, false);
+        if (!tj.is_object()) {
+            std::cerr << "[BENCH GATE] Invalid thresholds JSON: " << thresholdsPath << "\n";
+            return 2;
+        }
+        for (const auto& m : metrics) {
+            auto it = tj.find(m.name);
+            if (it == tj.end() || !it->is_object()) continue;
+            if (it->contains("max_p50_ms")) {
+                const double lim = (*it)["max_p50_ms"].get<double>();
+                if (m.valueMs > lim) {
+                    std::cerr << "[BENCH GATE FAIL] " << m.name << " p50=" << m.valueMs << " ms > max_p50_ms=" << lim << " ms\n";
+                    exitCode = 2;
+                }
+            }
+            if (it->contains("max_p99_ms")) {
+                const double lim = (*it)["max_p99_ms"].get<double>();
+                if (m.p99Ms > lim) {
+                    std::cerr << "[BENCH GATE FAIL] " << m.name << " p99=" << m.p99Ms << " ms > max_p99_ms=" << lim << " ms\n";
+                    exitCode = 2;
+                }
+            }
+        }
+    }
+
+    if (!baselinePath.empty()) {
+        std::ifstream bfs(baselinePath);
+        if (!bfs.is_open()) {
+            std::cerr << "[BENCH BASELINE] Failed to open baseline file: " << baselinePath << "\n";
+            return 3;
+        }
+        nlohmann::json bj = nlohmann::json::parse(bfs, nullptr, false);
+        if (!bj.is_array()) {
+            std::cerr << "[BENCH BASELINE] Invalid baseline JSON array: " << baselinePath << "\n";
+            return 3;
+        }
+        const double factor = 1.0 + maxRegressionPct / 100.0;
+        for (const auto& m : metrics) {
+            for (const auto& entry : bj) {
+                if (!entry.is_object() || entry.value("name", std::string{}) != m.name) continue;
+                const double baseP50 = entry.value("p50_ms", 0.0);
+                const double baseP99 = entry.value("p99_ms", 0.0);
+                const double allowP50 = std::max(baseP50 * factor, baseP50 + 0.25);
+                const double allowP99 = std::max(baseP99 * factor, baseP99 + 0.25);
+                if (m.valueMs > allowP50 || m.p99Ms > allowP99) {
+                    std::cerr << "[BENCH REGRESSION] " << m.name
+                              << " p50=" << m.valueMs << " (base=" << baseP50 << ", allow=" << allowP50 << ")"
+                              << " p99=" << m.p99Ms << " (base=" << baseP99 << ", allow=" << allowP99 << ")\n";
+                    if (exitCode == 0) exitCode = 3;
+                }
+                break;
+            }
+        }
+    }
+    return exitCode;
 }
