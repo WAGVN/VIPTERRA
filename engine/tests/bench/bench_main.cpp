@@ -3,6 +3,8 @@
  * @brief VIPTERRA 固定种子多维度性能基准套件（ECS / EventBus / Log / Voxel / Physics / Net / Serialization / Render）
  */
 
+#include "vipterra/ai/AiSystem.h"
+#include "vipterra/ai/NavigationSystem.h"
 #include "vipterra/animation/AnimationSystem.h"
 #include "vipterra/asset/AssetManager.h"
 #include "vipterra/asset/GltfLoader.h"
@@ -619,6 +621,47 @@ int main(int argc, char** argv) {
                 "500 skinned actors, JobSystem::ParallelFor"
             ));
         }
+    }
+
+    // 6f. 500 NPC AI 增量空间感知 + 行为树 + RVO 导航更新基准
+    if (wantsBench("AiNav")) {
+        World nw;
+        AiSystem ai;
+        NavigationSystem nav;
+        Entity player = nw.CreateEntity("BenchPlayer");
+        nw.GetComponent<TagComponent>(player)->tag = "Player";
+        nw.GetComponent<TransformComponent>(player)->position = Vec3(0.0f, 0.0f, 0.0f);
+        auto tree = std::make_shared<BtAction>([](World&, Entity, Blackboard& bb, float) {
+            bb.Set<int>("tick", bb.Get<int>("tick", 0) + 1);
+            return BtStatus::Success;
+        });
+        for (int i = 0; i < 500; ++i) {
+            Entity npc = nw.CreateEntity("Npc_" + std::to_string(i));
+            nw.GetComponent<TransformComponent>(npc)->position = Vec3(
+                static_cast<float>(i % 25) * 3.0f - 36.0f, 0.0f, static_cast<float>(i / 25) * 3.0f - 30.0f
+            );
+            auto& p = nw.AddComponent<AiPerceptionComponent>(npc);
+            p.sightRange = 18.0f;
+            p.perceptionInterval = 0.1f;
+            auto& na = nw.AddComponent<NavAgentComponent>(npc);
+            na.waypoints = {Vec3(0.0f, 0.0f, 0.0f)};
+            na.hasPath = true;
+            ai.AttachBehaviorTree(npc, tree);
+        }
+        TransformSystem::UpdateAll(nw);
+        std::vector<double> aiSamples;
+        for (int r = 0; r < repeats; ++r) {
+            aiSamples.push_back(MeasureMs([&]() {
+                ai.Update(nw, 0.016f, 0.25f);
+                nav.Update(nw, nullptr, 0.016f);
+            }));
+        }
+        metrics.push_back(MakeMetricFromSamples(
+            "AiNav.Update500Npcs",
+            aiSamples,
+            FrameProfiler::GetProcessRssBytes(),
+            "500 NPCs incremental spatial grid + BT + RVO crowd avoidance"
+        ));
     }
 
     // 7. 无头渲染压力基准（500 静态网格 + 60 真实骨骼蒙皮 + 16 光源 + 10k 静态收集）

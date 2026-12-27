@@ -16,6 +16,7 @@
 
 namespace vipterra {
 
+class PhysicsWorld;
 class BtNode;
 
 using BlackboardValue = std::variant<float, int, bool, std::string, Vec3, Entity>;
@@ -27,6 +28,8 @@ struct BtRuntimeState {
         std::size_t cursor = 0;
         double readyAtTime = -1.0;
         float fallbackRemaining = 0.0f;
+        std::uint32_t counter = 0;
+        float timer = 0.0f;
     };
 
     double elapsedTime = 0.0;
@@ -171,6 +174,44 @@ private:
     Fn m_fn;
 };
 
+/// 并行组合节点（RequireAll 全部成功才成功；RequireOne 任一成功即成功）
+class BtParallel : public BtNode {
+public:
+    enum class Policy : std::uint8_t { RequireAll = 0, RequireOne = 1 };
+    explicit BtParallel(Policy policy = Policy::RequireAll, std::vector<std::shared_ptr<BtNode>> children = {})
+        : m_policy(policy), m_children(std::move(children)) {}
+    void AddChild(std::shared_ptr<BtNode> node) { m_children.push_back(std::move(node)); }
+    BtStatus Tick(World& world, Entity self, Blackboard& bb, float deltaTime) override;
+    void Reset(Blackboard& bb) const override;
+private:
+    Policy m_policy = Policy::RequireAll;
+    std::vector<std::shared_ptr<BtNode>> m_children;
+};
+
+/// 重复装饰器节点（repeatCount == 0 表示无限重复直至失败）
+class BtRepeater : public BtNode {
+public:
+    BtRepeater(std::uint32_t repeatCount, std::shared_ptr<BtNode> child)
+        : m_repeatCount(repeatCount), m_child(std::move(child)) {}
+    BtStatus Tick(World& world, Entity self, Blackboard& bb, float deltaTime) override;
+    void Reset(Blackboard& bb) const override;
+private:
+    std::uint32_t m_repeatCount = 1u;
+    std::shared_ptr<BtNode> m_child;
+};
+
+/// 超时装饰器节点（子节点连续 Running 超过 timeoutSec 秒则返回 Failure）
+class BtTimeout : public BtNode {
+public:
+    BtTimeout(float timeoutSec, std::shared_ptr<BtNode> child)
+        : m_timeoutSec(timeoutSec), m_child(std::move(child)) {}
+    BtStatus Tick(World& world, Entity self, Blackboard& bb, float deltaTime) override;
+    void Reset(Blackboard& bb) const override;
+private:
+    float m_timeoutSec = 1.0f;
+    std::shared_ptr<BtNode> m_child;
+};
+
 /// AI 感知、仇恨表、牵引与日程组件
 struct AiPerceptionComponent {
     float sightRange = 18.0f;
@@ -179,6 +220,7 @@ struct AiPerceptionComponent {
     float leashDistance = 30.0f;
     Vec3 homePosition{0.0f};
     bool hasHome = false;
+    bool requireLineOfSight = false;
     std::string targetTag = "Player";
     std::string activeScheduleRole;
     std::string currentScheduleActivity;
@@ -225,8 +267,11 @@ public:
     void DetachBehaviorTree(Entity entity);
     Blackboard& GetBlackboard(Entity entity);
 
-    /// 每帧更新感知视锥、仇恨衰减、领地牵引与行为树执行
-    void Update(World& world, float deltaTime, float timeOfDay01 = 0.25f);
+    /// 发射声音刺激事件（在 hearingRange 与 radius 交集内的 AI 将警觉并记录 lastHeardPos）
+    void EmitSoundStimulus(const Vec3& worldPos, float radius, Entity source = Entity::Null());
+
+    /// 每帧更新增量空间索引、视听感知（含可选物理视线遮挡）、仇恨衰减、领地牵引与行为树执行
+    void Update(World& world, float deltaTime, float timeOfDay01 = 0.25f, const PhysicsWorld* physics = nullptr);
     void ShiftOrigin(World& world, const Vec3& shiftDelta);
     void Clear();
 
@@ -236,8 +281,24 @@ private:
         std::shared_ptr<BtNode> root;
     };
 
+    struct SoundStimulus {
+        Vec3 pos{0.0f};
+        float radius = 10.0f;
+        Entity source = Entity::Null();
+    };
+
+    struct SpatialEntry {
+        Entity entity = Entity::Null();
+        Vec3 pos{0.0f};
+        std::string tag;
+        std::uint64_t cellKey = 0;
+    };
+
     std::unordered_map<std::uint64_t, AgentRuntime> m_agents;
     std::unordered_map<std::string, std::vector<AiScheduleEntry>> m_schedules;
+    std::vector<SoundStimulus> m_soundStimuli;
+    std::unordered_map<std::uint64_t, SpatialEntry> m_spatialEntries;
+    std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> m_spatialCells;
     std::vector<std::uint64_t> m_agentKeyScratch;
 };
 

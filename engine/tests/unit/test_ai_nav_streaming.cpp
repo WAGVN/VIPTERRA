@@ -10,6 +10,7 @@
 #include "vipterra/asset/AssetManager.h"
 #include "vipterra/asset/ProceduralMesh.h"
 #include "vipterra/asset/SceneSerializer.h"
+#include "vipterra/ecs/TransformSystem.h"
 #include "vipterra/gameplay/BallisticsSystem.h"
 #include "vipterra/gameplay/CameraSystem.h"
 #include "vipterra/physics/PhysicsWorld.h"
@@ -555,4 +556,151 @@ TEST_CASE("T3-01: WorldStreamer 异步流式预算、2 级 HLOD 代理、DataLay
     }
 
     fs::remove_all(rootDir, ec);
+}
+
+TEST_CASE("T3-07: StreamingNavWorld 多层动态障碍、异步体素寻路、RVO 人群避让与 AI 视听感知/新行为树节点") {
+    using namespace vipterra;
+
+    // 1. StreamingNavWorld 多 Tile + 多层 + 动态障碍雕刻 + 原点平移
+    {
+        StreamingNavWorld navWorld;
+        navWorld.Configure(20.0f, 2.0f);
+        NavGrid g0, g1, gLayer1;
+        g0.InitEmpty(Vec3(0.0f, 0.0f, 0.0f), 10, 10, 2.0f);
+        g1.InitEmpty(Vec3(20.0f, 0.0f, 0.0f), 10, 10, 2.0f);
+        gLayer1.InitEmpty(Vec3(0.0f, 4.0f, 0.0f), 10, 10, 2.0f);
+
+        navWorld.LoadTile(0, 0, 0, g0);
+        navWorld.LoadTile(1, 0, 0, g1);
+        navWorld.LoadTile(0, 0, 1, gLayer1);
+
+        const auto crossPath = navWorld.FindPath(Vec3(4.0f, 0.0f, 10.0f), Vec3(34.0f, 0.0f, 10.0f), 0);
+        REQUIRE(crossPath.size() >= 2u);
+        CHECK(crossPath.back().x == doctest::Approx(35.0f).epsilon(2.5f));
+
+        // 放置动态障碍堵住中线，再移除恢复
+        navWorld.AddDynamicObstacle(42u, AABB{Vec3(18.0f, -1.0f, 0.0f), Vec3(22.0f, 5.0f, 20.0f), true});
+        const auto blockedPath = navWorld.FindPath(Vec3(4.0f, 0.0f, 10.0f), Vec3(34.0f, 0.0f, 10.0f), 0);
+        CHECK(blockedPath.empty());
+        navWorld.RemoveDynamicObstacle(42u);
+        CHECK(!navWorld.FindPath(Vec3(4.0f, 0.0f, 10.0f), Vec3(34.0f, 0.0f, 10.0f), 0).empty());
+
+        // 原点平移后在平移坐标系内寻路仍成立
+        navWorld.ShiftOrigin(Vec3(10.0f, 0.0f, 0.0f));
+        CHECK(!navWorld.FindPath(Vec3(-6.0f, 0.0f, 10.0f), Vec3(24.0f, 0.0f, 10.0f), 0).empty());
+    }
+
+    // 2. 后台 JobSystem 异步体素寻路
+    {
+        VoxelWorld vw;
+        vw.GetOrCreateChunk(0, 0);
+        for (int z = 0; z < 10; ++z) {
+            for (int x = 0; x < 10; ++x) vw.SetBlock(x, 1, z, 3);
+        }
+        World w;
+        NavigationSystem navSys;
+        Entity e = w.CreateEntity("AsyncJobAgent");
+        auto& nav = w.AddComponent<NavAgentComponent>(e);
+        navSys.RequestVoxelPathAsync(w, e, &vw, IVec3(1, 2, 1), IVec3(8, 2, 8));
+        CHECK(nav.pathPending);
+        for (int i = 0; i < 60 && nav.pathPending; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            navSys.Update(w, nullptr, 0.0f);
+        }
+        CHECK(!nav.pathPending);
+        CHECK(nav.hasPath);
+    }
+
+    // 3. RVO 人群避让：12 个对向行走的代理相互错身而不重叠穿透
+    {
+        World w;
+        NavigationSystem navSys;
+        std::vector<Entity> leftAgents, rightAgents;
+        for (int i = 0; i < 6; ++i) {
+            Entity a = w.CreateEntity("L_" + std::to_string(i));
+            w.GetComponent<TransformComponent>(a)->position = Vec3(-6.0f, 0.0f, static_cast<float>(i - 3) * 0.4f);
+            auto& na = w.AddComponent<NavAgentComponent>(a);
+            na.moveSpeed = 3.0f;
+            na.agentRadius = 0.45f;
+            na.waypoints = {Vec3(6.0f, 0.0f, 0.0f)};
+            na.hasPath = true;
+            leftAgents.push_back(a);
+
+            Entity b = w.CreateEntity("R_" + std::to_string(i));
+            w.GetComponent<TransformComponent>(b)->position = Vec3(6.0f, 0.0f, static_cast<float>(i - 3) * 0.4f);
+            auto& nb = w.AddComponent<NavAgentComponent>(b);
+            nb.moveSpeed = 3.0f;
+            nb.agentRadius = 0.45f;
+            nb.waypoints = {Vec3(-6.0f, 0.0f, 0.0f)};
+            nb.hasPath = true;
+            rightAgents.push_back(b);
+        }
+        for (int step = 0; step < 120; ++step) {
+            navSys.Update(w, nullptr, 0.033f);
+        }
+        float minPairDist = 1e9f;
+        for (Entity a : leftAgents) {
+            for (Entity b : rightAgents) {
+                minPairDist = std::min(minPairDist, glm::distance(
+                    w.GetComponent<TransformComponent>(a)->position,
+                    w.GetComponent<TransformComponent>(b)->position
+                ));
+            }
+        }
+        CHECK(minPairDist > 0.5f);
+    }
+
+    // 4. AiSystem 声音刺激 + 物理 LOS 视线遮挡 + BtParallel/BtRepeater/BtTimeout + 500 NPC 感知
+    {
+        World w;
+        PhysicsWorld physics;
+        REQUIRE(physics.Initialize());
+        AiSystem ai;
+
+        Entity wall = w.CreateEntity("Wall");
+        w.GetComponent<TransformComponent>(wall)->position = Vec3(0.0f, 1.0f, -4.0f);
+        w.AddComponent<RigidBodyComponent>(wall).motionType = BodyMotionType::Static;
+        w.AddComponent<ColliderComponent>(wall).boxHalfExtents = Vec3(10.0f, 4.0f, 0.5f);
+        physics.SyncBodies(w);
+
+        Entity player = w.CreateEntity("Player");
+        w.GetComponent<TagComponent>(player)->tag = "Player";
+        w.GetComponent<TransformComponent>(player)->position = Vec3(0.0f, 0.0f, -8.0f);
+
+        Entity guard = w.CreateEntity("LosGuard");
+        w.GetComponent<TransformComponent>(guard)->position = Vec3(0.0f, 0.0f, 0.0f);
+        auto& perc = w.AddComponent<AiPerceptionComponent>(guard);
+        perc.sightRange = 20.0f;
+        perc.hearingRange = 15.0f;
+        perc.requireLineOfSight = true;
+
+        TransformSystem::UpdateAll(w);
+        ai.Update(w, 0.016f, 0.25f, &physics);
+        CHECK(perc.visibleEntities.empty()); // 被墙遮挡不可见
+
+        // 发射声音刺激应触发听觉警觉
+        ai.EmitSoundStimulus(Vec3(2.0f, 0.0f, -2.0f), 12.0f, player);
+        ai.AttachBehaviorTree(guard, std::make_shared<BtParallel>(
+            BtParallel::Policy::RequireAll,
+            std::vector<std::shared_ptr<BtNode>>{
+                std::make_shared<BtRepeater>(2u, std::make_shared<BtAction>([](World&, Entity, Blackboard& bb, float) {
+                    bb.Set<int>("repCount", bb.Get<int>("repCount", 0) + 1);
+                    return BtStatus::Success;
+                })),
+                std::make_shared<BtTimeout>(0.05f, std::make_shared<BtAction>([](World&, Entity, Blackboard&, float) {
+                    return BtStatus::Running;
+                }))
+            }
+        ));
+        ai.Update(w, 0.03f, 0.25f, &physics);
+        CHECK(ai.GetBlackboard(guard).Get<Vec3>("lastHeardPos").x == doctest::Approx(2.0f));
+        CHECK(perc.primaryTarget == player);
+        CHECK(ai.GetBlackboard(guard).Get<int>("repCount") == 1);
+
+        // 再过 0.04s -> BtTimeout 累计 > 0.05s 返回 Failure
+        ai.Update(w, 0.04f, 0.25f, &physics);
+        CHECK(ai.GetBlackboard(guard).Get<int>("repCount") == 2);
+
+        physics.Shutdown();
+    }
 }

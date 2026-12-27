@@ -13,8 +13,11 @@
 #include "vipterra/ecs/World.h"
 #include "vipterra/voxel/VoxelWorld.h"
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
+#include <future>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -59,6 +62,7 @@ public:
     int GetWidth() const noexcept { return m_width; }
     int GetHeight() const noexcept { return m_height; }
     float GetCellSize() const noexcept { return m_cellSize; }
+    const Vec3& GetOrigin() const noexcept { return m_origin; }
 
 private:
     bool HasLineOfSight(int x0, int z0, int x1, int z1) const noexcept;
@@ -71,10 +75,47 @@ private:
     std::vector<float> m_heights;
 };
 
+/// 流式多层 2.5D 导航世界（支持分块加载/卸载、多层高度层、动态障碍雕刻与原点平移）
+class StreamingNavWorld {
+public:
+    void Configure(float tileSize, float cellSize);
+    void LoadTile(int tx, int tz, int layer, NavGrid grid);
+    void UnloadTile(int tx, int tz, int layer);
+    bool HasTile(int tx, int tz, int layer = 0) const;
+
+    void AddDynamicObstacle(std::uint32_t obstacleId, const AABB& worldBounds);
+    void RemoveDynamicObstacle(std::uint32_t obstacleId);
+
+    bool IsWalkableWorld(float worldX, float worldZ, int layer = 0) const;
+    std::vector<Vec3> FindPath(const Vec3& startWorld, const Vec3& goalWorld, int layer = 0, int maxExpansions = 8192) const;
+    void ShiftOrigin(const Vec3& shiftDelta) noexcept;
+    void Clear();
+
+private:
+    static std::uint64_t PackTileKey(int tx, int tz, int layer) noexcept;
+
+    struct TileEntry {
+        int tx = 0;
+        int tz = 0;
+        int layer = 0;
+        NavGrid grid;
+    };
+
+    float m_tileSize = 64.0f;
+    float m_cellSize = 2.0f;
+    Vec3 m_originOffset{0.0f};
+    std::unordered_map<std::uint64_t, TileEntry> m_tiles;
+    std::unordered_map<std::uint32_t, AABB> m_obstacles;
+};
+
 /// ECS 导航代理组件
 struct NavAgentComponent {
     float moveSpeed = 4.0f;
     float stoppingDistance = 0.5f;
+    float agentRadius = 0.45f;
+    float avoidanceStrength = 1.0f;
+    bool enableCrowdAvoidance = true;
+    Vec3 currentVelocity{0.0f};
     bool autoMove = true;
     std::vector<Vec3> waypoints;
     std::size_t currentWaypoint = 0;
@@ -84,12 +125,13 @@ struct NavAgentComponent {
 
 class NavigationSystem {
 public:
-    /// 体素世界 3D A* 寻路（返回每个航点的世界中心坐标，线程安全）
+    /// 体素世界 3D A* 寻路（返回每个航点的世界中心坐标，线程安全，可选输出实际节点扩展数）
     static std::vector<Vec3> FindVoxelPath(
         const VoxelWorld& voxels,
         const IVec3& start,
         const IVec3& goal,
-        const VoxelPathParams& params = {}
+        const VoxelPathParams& params = {},
+        int* outExpansions = nullptr
     );
 
     /// 入队分帧预算体素寻路请求（按实体去重覆写），结果自动写回 NavAgentComponent
@@ -102,10 +144,20 @@ public:
         const VoxelPathParams& params = {}
     );
 
+    /// 提交后台 JobSystem 异步体素寻路请求（非阻塞，结果在 Update 中写回）
+    void RequestVoxelPathAsync(
+        World& world,
+        Entity agent,
+        const VoxelWorld* voxels,
+        const IVec3& start,
+        const IVec3& goal,
+        const VoxelPathParams& params = {}
+    );
+
     /// 取消实体未完成的路径请求
     void CancelPathRequest(Entity agent);
 
-    /// 每帧处理受预算限制的异步寻路队列并推进所有 NavAgentComponent 移动
+    /// 每帧处理受预算限制的寻路队列、异步完成结果、RVO 人群避让并推进 NavAgentComponent 移动
     void Update(World& world, PhysicsWorld* physics, float deltaTime, int maxQueuedNodesPerFrame = 2048);
 
     /// 配合大世界浮点原点漂移同步平移全部代理航点与挂起请求坐标
@@ -122,7 +174,14 @@ private:
         VoxelPathParams params;
     };
 
+    struct AsyncVoxelJob {
+        Entity agent = Entity::Null();
+        std::shared_ptr<std::atomic<bool>> cancelled;
+        std::future<std::vector<Vec3>> future;
+    };
+
     std::deque<QueuedVoxelRequest> m_pendingRequests;
+    std::unordered_map<std::uint64_t, AsyncVoxelJob> m_asyncJobs;
 };
 
 } // namespace vipterra

@@ -5,6 +5,7 @@
 
 #include "vipterra/ai/AiSystem.h"
 #include "vipterra/ecs/TransformSystem.h"
+#include "vipterra/physics/PhysicsWorld.h"
 
 #include <algorithm>
 #include <cmath>
@@ -103,6 +104,82 @@ void BtCooldown::Reset(Blackboard& bb) const {
     if (m_child) m_child->Reset(bb);
 }
 
+BtStatus BtParallel::Tick(World& world, Entity self, Blackboard& bb, float deltaTime) {
+    if (m_children.empty()) return BtStatus::Success;
+    std::size_t successCount = 0;
+    std::size_t failureCount = 0;
+    for (const auto& c : m_children) {
+        if (!c) { ++successCount; continue; }
+        const BtStatus st = c->Tick(world, self, bb, deltaTime);
+        if (st == BtStatus::Success) ++successCount;
+        else if (st == BtStatus::Failure) ++failureCount;
+    }
+    if (m_policy == Policy::RequireOne) {
+        if (successCount > 0) return BtStatus::Success;
+        if (failureCount == m_children.size()) return BtStatus::Failure;
+        return BtStatus::Running;
+    }
+    if (failureCount > 0) return BtStatus::Failure;
+    if (successCount == m_children.size()) return BtStatus::Success;
+    return BtStatus::Running;
+}
+
+void BtParallel::Reset(Blackboard& bb) const {
+    bb.GetBtState().ResetNode(this);
+    for (const auto& c : m_children) {
+        if (c) c->Reset(bb);
+    }
+}
+
+BtStatus BtRepeater::Tick(World& world, Entity self, Blackboard& bb, float deltaTime) {
+    if (!m_child) return BtStatus::Failure;
+    auto& mem = bb.GetBtState().GetOrCreate(this);
+    const BtStatus st = m_child->Tick(world, self, bb, deltaTime);
+    if (st == BtStatus::Failure) {
+        mem.counter = 0;
+        return BtStatus::Failure;
+    }
+    if (st == BtStatus::Success) {
+        ++mem.counter;
+        if (m_repeatCount > 0 && mem.counter >= m_repeatCount) {
+            mem.counter = 0;
+            return BtStatus::Success;
+        }
+        return BtStatus::Running;
+    }
+    return BtStatus::Running;
+}
+
+void BtRepeater::Reset(Blackboard& bb) const {
+    bb.GetBtState().ResetNode(this);
+    if (m_child) m_child->Reset(bb);
+}
+
+BtStatus BtTimeout::Tick(World& world, Entity self, Blackboard& bb, float deltaTime) {
+    if (!m_child) return BtStatus::Failure;
+    auto& mem = bb.GetBtState().GetOrCreate(this);
+    mem.timer += std::max(0.0f, deltaTime);
+    if (mem.timer > m_timeoutSec) {
+        mem.timer = 0.0f;
+        m_child->Reset(bb);
+        return BtStatus::Failure;
+    }
+    const BtStatus st = m_child->Tick(world, self, bb, deltaTime);
+    if (st != BtStatus::Running) {
+        mem.timer = 0.0f;
+    }
+    return st;
+}
+
+void BtTimeout::Reset(Blackboard& bb) const {
+    bb.GetBtState().ResetNode(this);
+    if (m_child) m_child->Reset(bb);
+}
+
+void AiSystem::EmitSoundStimulus(const Vec3& worldPos, float radius, Entity source) {
+    m_soundStimuli.push_back(SoundStimulus{worldPos, std::max(0.1f, radius), source});
+}
+
 void AiSystem::RegisterSchedule(const std::string& role, std::vector<AiScheduleEntry> entries) {
     m_schedules[role] = std::move(entries);
 }
@@ -143,12 +220,17 @@ void AiSystem::ShiftOrigin(World& world, const Vec3& shiftDelta) {
             if (ai.hasHome) ai.homePosition -= shiftDelta;
         }
     }
+    for (auto& s : m_soundStimuli) {
+        s.pos -= shiftDelta;
+    }
     for (auto& kv : m_agents) {
         kv.second.blackboard.ShiftOrigin(shiftDelta);
     }
+    m_spatialEntries.clear();
+    m_spatialCells.clear();
 }
 
-void AiSystem::Update(World& world, float deltaTime, float timeOfDay01) {
+void AiSystem::Update(World& world, float deltaTime, float timeOfDay01, const PhysicsWorld* physics) {
     for (auto it = m_agents.begin(); it != m_agents.end();) {
         if (!world.IsAlive(Entity::Unpack(it->first))) it = m_agents.erase(it);
         else ++it;
@@ -157,52 +239,55 @@ void AiSystem::Update(World& world, float deltaTime, float timeOfDay01) {
     const auto* percPool = world.GetPool<AiPerceptionComponent>();
     const bool hasPerception = (percPool && percPool->Size() > 0);
     if (!hasPerception && m_agents.empty()) {
+        m_soundStimuli.clear();
         return;
     }
 
     if (hasPerception) {
-        struct TargetEntry {
-            Entity e = Entity::Null();
-            Vec3 pos{0.0f};
-        };
-        struct TagBucket {
-            std::vector<TargetEntry> list;
-            bool hasGrid = false;
-            std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> grid;
-        };
         constexpr float kGridCellSize = 32.0f;
         auto packCell = [](int gx, int gz) noexcept -> std::uint64_t {
             return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(gx)) << 32)
                  | static_cast<std::uint32_t>(gz);
         };
 
-        std::unordered_map<std::string, TagBucket> buckets;
-        std::vector<TargetEntry> allBucket;
-        bool targetIndexBuilt = false;
-
-        auto ensureTargetIndex = [&]() {
-            if (targetIndexBuilt) return;
-            targetIndexBuilt = true;
+        // 增量更新持久化空间哈希网格（仅在实体迁移网格或新增/销毁时调整桶）
+        bool spatialUpdated = false;
+        auto ensureSpatialIndex = [&]() {
+            if (spatialUpdated) return;
+            spatialUpdated = true;
+            for (auto it = m_spatialEntries.begin(); it != m_spatialEntries.end(); ) {
+                const Entity e = it->second.entity;
+                const auto* tag = world.GetComponent<TagComponent>(e);
+                if (!world.IsAlive(e) || !tag || !tag->active) {
+                    auto& vec = m_spatialCells[it->second.cellKey];
+                    vec.erase(std::remove(vec.begin(), vec.end(), it->first), vec.end());
+                    it = m_spatialEntries.erase(it);
+                } else {
+                    ++it;
+                }
+            }
             world.ForEach<TransformComponent, TagComponent>([&](Entity cand, TransformComponent& tf, TagComponent& cTag) {
                 if (!cTag.active) return;
                 const Vec3 cPos = tf.GetWorldPosition();
-                TargetEntry entry{cand, cPos};
-                allBucket.push_back(entry);
-                if (!cTag.tag.empty()) {
-                    buckets[cTag.tag].list.push_back(entry);
-                }
-            });
-            for (auto& kv : buckets) {
-                if (kv.second.list.size() > 16) {
-                    kv.second.hasGrid = true;
-                    for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(kv.second.list.size()); ++i) {
-                        const Vec3& p = kv.second.list[i].pos;
-                        const int gx = static_cast<int>(std::floor(p.x / kGridCellSize));
-                        const int gz = static_cast<int>(std::floor(p.z / kGridCellSize));
-                        kv.second.grid[packCell(gx, gz)].push_back(i);
+                const int gx = static_cast<int>(std::floor(cPos.x / kGridCellSize));
+                const int gz = static_cast<int>(std::floor(cPos.z / kGridCellSize));
+                const std::uint64_t ck = packCell(gx, gz);
+                const std::uint64_t pk = cand.Pack();
+                auto it = m_spatialEntries.find(pk);
+                if (it == m_spatialEntries.end()) {
+                    m_spatialEntries[pk] = SpatialEntry{cand, cPos, cTag.tag, ck};
+                    m_spatialCells[ck].push_back(pk);
+                } else {
+                    it->second.pos = cPos;
+                    it->second.tag = cTag.tag;
+                    if (it->second.cellKey != ck) {
+                        auto& oldVec = m_spatialCells[it->second.cellKey];
+                        oldVec.erase(std::remove(oldVec.begin(), oldVec.end(), pk), oldVec.end());
+                        it->second.cellKey = ck;
+                        m_spatialCells[ck].push_back(pk);
                     }
                 }
-            }
+            });
         };
 
         world.ForEach<TransformComponent, AiPerceptionComponent>([&](Entity e, TransformComponent& tfComp, AiPerceptionComponent& aiComp) {
@@ -237,7 +322,7 @@ void AiSystem::Update(World& world, float deltaTime, float timeOfDay01) {
             }
 
             if (doPerceptionScan) {
-                ensureTargetIndex();
+                ensureSpatialIndex();
                 ai->visibleEntities.clear();
                 const Vec3 myPos = tf->GetWorldPosition();
                 const Vec3 myFwd = tf->GetForward();
@@ -245,8 +330,9 @@ void AiSystem::Update(World& world, float deltaTime, float timeOfDay01) {
                 const float cosSq = cosHalfFov * cosHalfFov;
                 const float rangeSq = ai->sightRange * ai->sightRange;
 
-                auto evalCandidate = [&](const TargetEntry& cand) {
-                    if (cand.e == e) return;
+                auto evalCandidate = [&](const SpatialEntry& cand) {
+                    if (cand.entity == e) return;
+                    if (!ai->targetTag.empty() && cand.tag != ai->targetTag) return;
                     const Vec3 toCand = cand.pos - myPos;
                     const float d2 = glm::length2(toCand);
                     if (d2 > rangeSq) return;
@@ -255,7 +341,6 @@ void AiSystem::Update(World& world, float deltaTime, float timeOfDay01) {
                     if (d2 < 0.01f) {
                         inSight = true;
                     } else {
-                        // 无 sqrt 视锥内判断（假定 myFwd 为单位向量）
                         const float dotFwd = glm::dot(toCand, myFwd);
                         if (cosHalfFov >= 0.0f) {
                             inSight = (dotFwd >= 0.0f) && (dotFwd * dotFwd >= cosSq * d2);
@@ -264,37 +349,54 @@ void AiSystem::Update(World& world, float deltaTime, float timeOfDay01) {
                         }
                     }
 
+                    if (inSight && ai->requireLineOfSight && physics && d2 > 0.04f) {
+                        const float dist = std::sqrt(d2);
+                        const Vec3 dir = toCand / dist;
+                        const RaycastHit losHit = physics->Raycast(
+                            myPos + Vec3(0.0f, 1.0f, 0.0f), dir, dist, true, 0xFFFF, e
+                        );
+                        if (losHit.hit && losHit.entity != cand.entity && losHit.distance < dist - 0.2f) {
+                            inSight = false;
+                        }
+                    }
+
                     if (inSight) {
-                        ai->visibleEntities.push_back(cand.e);
-                        if (!ai->outOfLeash && ai->threatTable.find(cand.e.Pack()) == ai->threatTable.end()) {
-                            ai->AddThreat(cand.e, 10.0f);
+                        ai->visibleEntities.push_back(cand.entity);
+                        if (!ai->outOfLeash && ai->threatTable.find(cand.entity.Pack()) == ai->threatTable.end()) {
+                            ai->AddThreat(cand.entity, 10.0f);
                         }
                     }
                 };
 
-                if (ai->targetTag.empty()) {
-                    for (const TargetEntry& cand : allBucket) {
-                        evalCandidate(cand);
-                    }
-                } else if (auto bIt = buckets.find(ai->targetTag); bIt != buckets.end()) {
-                    const TagBucket& bucket = bIt->second;
-                    if (!bucket.hasGrid) {
-                        for (const TargetEntry& cand : bucket.list) {
-                            evalCandidate(cand);
-                        }
-                    } else {
-                        const int minGx = static_cast<int>(std::floor((myPos.x - ai->sightRange) / kGridCellSize));
-                        const int maxGx = static_cast<int>(std::floor((myPos.x + ai->sightRange) / kGridCellSize));
-                        const int minGz = static_cast<int>(std::floor((myPos.z - ai->sightRange) / kGridCellSize));
-                        const int maxGz = static_cast<int>(std::floor((myPos.z + ai->sightRange) / kGridCellSize));
-                        for (int gz = minGz; gz <= maxGz; ++gz) {
-                            for (int gx = minGx; gx <= maxGx; ++gx) {
-                                if (auto cIt = bucket.grid.find(packCell(gx, gz)); cIt != bucket.grid.end()) {
-                                    for (std::uint32_t idx : cIt->second) {
-                                        evalCandidate(bucket.list[idx]);
-                                    }
-                                }
+                const int minGx = static_cast<int>(std::floor((myPos.x - ai->sightRange) / kGridCellSize));
+                const int maxGx = static_cast<int>(std::floor((myPos.x + ai->sightRange) / kGridCellSize));
+                const int minGz = static_cast<int>(std::floor((myPos.z - ai->sightRange) / kGridCellSize));
+                const int maxGz = static_cast<int>(std::floor((myPos.z + ai->sightRange) / kGridCellSize));
+                for (int gz = minGz; gz <= maxGz; ++gz) {
+                    for (int gx = minGx; gx <= maxGx; ++gx) {
+                        auto cIt = m_spatialCells.find(packCell(gx, gz));
+                        if (cIt == m_spatialCells.end()) continue;
+                        for (std::uint64_t pk : cIt->second) {
+                            if (auto eIt = m_spatialEntries.find(pk); eIt != m_spatialEntries.end()) {
+                                evalCandidate(eIt->second);
                             }
+                        }
+                    }
+                }
+            }
+
+            // 声音刺激事件感知
+            if (!m_soundStimuli.empty() && ai->hearingRange > 0.01f) {
+                const Vec3 myPos = tf->GetWorldPosition();
+                for (const auto& stim : m_soundStimuli) {
+                    if (stim.source == e) continue;
+                    const float effRadius = std::min(ai->hearingRange, stim.radius);
+                    if (glm::length2(stim.pos - myPos) <= effRadius * effRadius) {
+                        if (!stim.source.IsNull() && !ai->outOfLeash) {
+                            ai->AddThreat(stim.source, 5.0f);
+                        }
+                        if (auto aIt = m_agents.find(e.Pack()); aIt != m_agents.end()) {
+                            aIt->second.blackboard.Set<Vec3>("lastHeardPos", stim.pos);
                         }
                     }
                 }
@@ -326,11 +428,15 @@ void AiSystem::Update(World& world, float deltaTime, float timeOfDay01) {
         btState.elapsedTime += static_cast<double>(std::max(0.0f, deltaTime));
         it->second.root->Tick(world, e, it->second.blackboard, deltaTime);
     }
+    m_soundStimuli.clear();
 }
 
 void AiSystem::Clear() {
     m_agents.clear();
     m_schedules.clear();
+    m_soundStimuli.clear();
+    m_spatialEntries.clear();
+    m_spatialCells.clear();
     m_agentKeyScratch.clear();
 }
 
