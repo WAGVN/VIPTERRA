@@ -6,6 +6,7 @@
 #include <doctest/doctest.h>
 
 #include "vipterra/asset/AssetManager.h"
+#include "vipterra/ecs/TransformSystem.h"
 #include "vipterra/renderer/ParticleSystem.h"
 #include "vipterra/renderer/SceneRenderer.h"
 #include "vipterra/rhi/VulkanContext.h"
@@ -112,10 +113,13 @@ TEST_CASE("Renderer - 4 级 CSM、正午光防 NaN、二次元 Toon/描边、程
     tr.width = 0.35f;
     tr.lifetime = 0.4f;
     world.GetComponent<TransformComponent>(bladeTip)->position = Vec3(198.0f, 1.0f, 201.0f);
+    TransformSystem::UpdateAll(world);
     particles.Update(world, 0.05f);
     world.GetComponent<TransformComponent>(bladeTip)->position = Vec3(199.5f, 1.5f, 200.5f);
+    TransformSystem::UpdateAll(world);
     particles.Update(world, 0.05f);
     world.GetComponent<TransformComponent>(bladeTip)->position = Vec3(200.5f, 1.2f, 200.0f);
+    TransformSystem::UpdateAll(world);
     particles.Update(world, 0.05f);
     CHECK(particles.GetActiveTrailNodeCount() >= 2);
 
