@@ -9,6 +9,7 @@
 #include "vipterra/audio/AudioEngine.h"
 #include "vipterra/ecs/World.h"
 #include "vipterra/net/NetworkManager.h"
+#include "vipterra/net/ReplicationSystem.h"
 #include "vipterra/platform/Window.h"
 #include "vipterra/renderer/ParticleSystem.h"
 #include "vipterra/renderer/SceneRenderer.h"
@@ -415,4 +416,131 @@ TEST_CASE("NET-01: 背压限流、Challenge/Token 认证、ChaCha20-Poly1305 AEA
             CHECK(receivedIds[m] == m);
         }
     }
+}
+
+TEST_CASE("T3-08: 16 客户端权威复制、空间 AOI、带宽预算、预测和解与延迟补偿回溯") {
+    using namespace vipterra;
+
+    const std::array<std::uint8_t, 32> kRepPsk{
+        9,8,7,6,5,4,3,2,1,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22
+    };
+
+    NetworkManager srvNet;
+    srvNet.SetPreSharedKey(kRepPsk);
+    NetLimitsConfig srvLim = srvNet.GetLimits();
+    srvLim.maxConnectsPerIpPerSec = 128u;
+    srvNet.SetLimits(srvLim);
+    REQUIRE(srvNet.StartServer(0, 32));
+    const std::uint16_t port = srvNet.GetBoundPort();
+
+    constexpr int kClients = 16;
+    std::vector<std::unique_ptr<NetworkManager>> cliNets(kClients);
+    std::vector<ReplicationClient> repClients(kClients);
+
+    ReplicationConfig repCfg;
+    repCfg.tickRateHz = 30.0f;
+    repCfg.aoiRadius = 40.0f;
+    repCfg.spatialCellSize = 20.0f;
+    repCfg.maxBytesPerClientPerTick = 512u;
+    repCfg.moveSpeed = 6.0f;
+
+    ReplicationServer repServer;
+    repServer.Configure(repCfg);
+
+    for (int i = 0; i < kClients; ++i) {
+        cliNets[i] = std::make_unique<NetworkManager>();
+        cliNets[i]->SetPreSharedKey(kRepPsk);
+        REQUIRE(cliNets[i]->Connect("127.0.0.1", port));
+        repClients[i].Configure(repCfg);
+        // 在客户端 0 上注入轻微丢包/乱序/延迟故障模拟
+        if (i == 0) {
+            NetFaultConfig fc;
+            fc.enabled = true;
+            fc.dropRate = 0.05f;
+            fc.reorderRate = 0.05f;
+            fc.delayMs = 15.0f;
+            fc.seed = 2026u;
+            cliNets[i]->SetFaultSimulation(fc);
+        }
+    }
+
+    // 等待全部 16 客户端完成加密挑战握手
+    for (int step = 0; step < 60; ++step) {
+        srvNet.Poll(0.016f);
+        for (int i = 0; i < kClients; ++i) cliNets[i]->Poll(0.016f);
+        if (srvNet.GetConnectedPeerCount() == static_cast<std::size_t>(kClients)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(srvNet.GetConnectedPeerCount() == static_cast<std::size_t>(kClients));
+
+    // 注册 16 个玩家实体（前 15 个在原点附近相互可见，第 16 个在 200m 外超出 AOI）以及 30 个额外实体测试带宽预算
+    for (int i = 0; i < kClients; ++i) {
+        ReplicatedEntityState st;
+        st.netId = static_cast<std::uint32_t>(100 + i);
+        st.position = (i == 15) ? Vec3(200.0f, 0.0f, 0.0f) : Vec3(static_cast<float>(i) * 1.5f, 0.0f, 0.0f);
+        repServer.RegisterEntity(st);
+        const std::uint32_t cid = cliNets[i]->GetLocalClientId();
+        REQUIRE(cid != 0u);
+        repServer.BindClientAvatar(cid, st.netId);
+    }
+    for (int k = 0; k < 30; ++k) {
+        ReplicatedEntityState prop;
+        prop.netId = static_cast<std::uint32_t>(500 + k);
+        prop.position = Vec3(5.0f, 0.0f, static_cast<float>(k) * 0.5f);
+        repServer.RegisterEntity(prop);
+    }
+
+    // 客户端 0 发送连续移动输入（预测+和解），其余客户端轮询同步
+    for (std::uint32_t seq = 1; seq <= 30; ++seq) {
+        ClientInputCmd cmd;
+        cmd.seq = seq;
+        cmd.dt = 1.0f / 30.0f;
+        cmd.moveDir = Vec3(0.0f, 0.0f, 1.0f);
+        repClients[0].SendInput(*cliNets[0], cmd);
+
+        srvNet.Poll(1.0f / 30.0f);
+        repServer.Step(srvNet, 1.0f / 30.0f);
+        // 校验每个客户端单 tick 下发字节严格不超 maxBytesPerClientPerTick
+        for (int i = 0; i < kClients; ++i) {
+            CHECK(repServer.GetLastTickBytesSent(cliNets[i]->GetLocalClientId()) <= repCfg.maxBytesPerClientPerTick);
+        }
+        for (int i = 0; i < kClients; ++i) {
+            cliNets[i]->Poll(1.0f / 30.0f);
+            repClients[i].Step(*cliNets[i], 1.0f / 30.0f);
+        }
+    }
+    // 冲刷在途延迟包并完成最终和解
+    cliNets[0]->SetFaultSimulation(NetFaultConfig{});
+    for (int s = 0; s < 15; ++s) {
+        srvNet.Poll(1.0f / 30.0f);
+        repServer.Step(srvNet, 1.0f / 30.0f);
+        for (int i = 0; i < kClients; ++i) {
+            cliNets[i]->Poll(1.0f / 30.0f);
+            repClients[i].Step(*cliNets[i], 1.0f / 30.0f);
+        }
+    }
+
+    // 验证空间 AOI：客户端 0 可见近处实体，绝不可见 200m 外的 netId=115
+    CHECK(!repClients[0].HasRemoteEntity(115u));
+    CHECK(repClients[0].GetRemoteEntityCount() >= 5u);
+
+    // 验证客户端 0 本地预测/和解位置与服务端权威位置精确收敛
+    const auto* auth0 = repServer.GetEntityState(100u);
+    REQUIRE(auth0 != nullptr);
+    CHECK(auth0->position.z > 4.0f);
+    CHECK(glm::distance(repClients[0].GetLocalState().position, auth0->position) < 0.05f);
+
+    // 验证延迟补偿命中回溯：客户端 1（位于 (1.5, 0, 0)）朝客户端 0 历史位置射出射线应精确命中
+    const auto rewindHit = repServer.ValidateHitRewind(
+        30.0f,
+        Vec3(0.0f, 1.0f, auth0->position.z - 5.0f),
+        Vec3(0.0f, 0.0f, 1.0f),
+        20.0f,
+        101u
+    );
+    CHECK(rewindHit.hit);
+    CHECK(rewindHit.networkId == 100u);
+
+    for (auto& cn : cliNets) cn->Disconnect();
+    srvNet.Disconnect();
 }

@@ -17,6 +17,7 @@
 #include "vipterra/ecs/TransformSystem.h"
 #include "vipterra/ecs/World.h"
 #include "vipterra/net/NetworkManager.h"
+#include "vipterra/net/ReplicationSystem.h"
 #include "vipterra/physics/PhysicsWorld.h"
 #include "vipterra/renderer/SceneRenderer.h"
 #include "vipterra/rhi/VulkanContext.h"
@@ -462,6 +463,51 @@ int main(int argc, char** argv) {
         }
         metrics.push_back(MakeMetricFromSamples("Net.ReliableEncrypted64KiB", encSamples, FrameProfiler::GetProcessRssBytes(),
                                                 std::string("ChaCha20-Poly1305 ") + (encOk ? "ok" : "incomplete")));
+
+        if (wantsBench("Net")) {
+            NetworkManager rSrv;
+            NetLimitsConfig rLim = rSrv.GetLimits();
+            rLim.maxConnectsPerIpPerSec = 128u;
+            rSrv.SetLimits(rLim);
+            rSrv.StartServer(0, 32);
+            std::vector<std::unique_ptr<NetworkManager>> rClis(16);
+            std::vector<ReplicationClient> rReps(16);
+            ReplicationServer repSrv;
+            ReplicationConfig rCfg;
+            rCfg.maxBytesPerClientPerTick = 900u;
+            repSrv.Configure(rCfg);
+            for (int i = 0; i < 16; ++i) {
+                rClis[i] = std::make_unique<NetworkManager>();
+                rClis[i]->Connect("127.0.0.1", rSrv.GetBoundPort());
+                rReps[i].Configure(rCfg);
+            }
+            for (int s = 0; s < 30 && rSrv.GetConnectedPeerCount() < 16; ++s) {
+                rSrv.Poll(0.016f);
+                for (auto& c : rClis) c->Poll(0.016f);
+            }
+            for (int i = 0; i < 16; ++i) {
+                repSrv.RegisterEntity({static_cast<std::uint32_t>(i + 1), Vec3(static_cast<float>(i), 0.0f, 0.0f)});
+                repSrv.BindClientAvatar(static_cast<std::uint32_t>(i + 1), static_cast<std::uint32_t>(i + 1));
+            }
+            std::vector<double> repSamples;
+            for (int r = 0; r < repeats; ++r) {
+                repSamples.push_back(MeasureMs([&]() {
+                    for (int t = 0; t < 10; ++t) {
+                        rReps[0].SendInput(*rClis[0], ClientInputCmd{static_cast<std::uint32_t>(r * 10 + t + 1), 1.0f / 30.0f, Vec3(1, 0, 0)});
+                        rSrv.Poll(1.0f / 30.0f);
+                        repSrv.Step(rSrv, 1.0f / 30.0f);
+                        for (int i = 0; i < 16; ++i) {
+                            rClis[i]->Poll(1.0f / 30.0f);
+                            rReps[i].Step(*rClis[i], 1.0f / 30.0f);
+                        }
+                    }
+                }));
+            }
+            metrics.push_back(MakeMetricFromSamples("Net.Replication16Clients", repSamples, FrameProfiler::GetProcessRssBytes(),
+                                                    "10 ticks x 16 clients AOI + delta snapshot + prediction"));
+            for (auto& c : rClis) c->Disconnect();
+            rSrv.Disconnect();
+        }
     }
 
     // 6. SceneSerializer 保存/加载 & Prefab 实例化基准
