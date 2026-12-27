@@ -376,14 +376,14 @@ void main() {
                  * (0.38 + 0.62 * iblIntensity);
 
     // 瀑布侧壁与波峰白沫
-    float crestFoam = smoothstep(0.32, 0.68, wv.x) * 0.22;
+    float crestFoam = smoothstep(0.36, 0.72, wv.x) * 0.16;
     float cascadeFoam = isSide * smoothstep(-0.05, 0.45, wv.x) * 0.55;
     float foam = clamp(crestFoam + cascadeFoam, 0.0, 0.72);
     vec3 foamCol = vec3(0.86, 0.94, 0.98) * (0.35 + 0.65 * iblIntensity);
 
     vec3 waterCol = mix(bodyCol, waterRefl, clamp(fresnel * 1.18, 0.06, 0.94)) + sunSpec + emissive;
     waterCol = mix(waterCol, foamCol, foam);
-    float waterAlpha = clamp(0.46 + fresnel * 0.48 + foam * 0.32, 0.44, 0.95);
+    float waterAlpha = clamp(0.56 + fresnel * 0.38 + foam * 0.28, 0.54, 0.96);
     outColor = vec4(ApplyDistanceFog(waterCol), waterAlpha);
     return;
 #else

@@ -646,18 +646,28 @@ TEST_CASE("VOX-FLUID-STREAM: 水/岩浆多步流动与断源排空 + 无限流�
     CHECK(voxels.GetBlock(9, 5, 8) == 0);
     CHECK(voxels.GetBlock(10, 5, 8) == 0);
 
-    // 阶梯无限流向校验：12 级下降台阶上水最多流 7 格、岩浆最多流 3 格，不因高度落差无限重置流动距离
+    // 1. 平地超远扩散校验（单源头水 16 格、主世界岩浆 8 格）
     voxels.GetOrCreateChunk(1, 0);
-    for (int x = 0; x <= 11; ++x) {
-        voxels.SetBlock(x, 20 - x, 0, 3);
-        voxels.SetBlock(x, 20 - x, 6, 3);
+    for (int x = 0; x <= 20; ++x) {
+        voxels.SetBlock(x, 30, 0, 3);
+        voxels.SetBlock(x, 30, 6, 3);
     }
-    voxels.SetBlockState(0, 21, 0, 8, 0);  // 水源
-    voxels.SetBlockState(0, 21, 6, 13, 0); // 岩浆源
-    voxels.ScheduleBlockTick(IVec3(0, 21, 0), 1, 0, "fluid");
-    voxels.ScheduleBlockTick(IVec3(0, 21, 6), 1, 0, "fluid");
+    voxels.SetBlockState(0, 31, 0, 8, 0);  // 平地水源
+    voxels.SetBlockState(0, 31, 6, 13, 0); // 平地岩浆源
+    voxels.ScheduleBlockTick(IVec3(0, 31, 0), 1, 0, "fluid");
+    voxels.ScheduleBlockTick(IVec3(0, 31, 6), 1, 0, "fluid");
 
-    // 半空瀑布柱不横向炸开校验：y=15 水源在空中垂直下落到 y=4 地面，空中 y=10 不应向邻格横向扩散
+    // 2. 下坡无限流动校验：12 级下降台阶上水与岩浆均应顺着斜坡一直流到底部 (x=11, y=10)
+    for (int x = 0; x <= 11; ++x) {
+        voxels.SetBlock(x, 20 - x, 2, 3);
+        voxels.SetBlock(x, 20 - x, 8, 3);
+    }
+    voxels.SetBlockState(0, 21, 2, 8, 0);  // 台阶水源
+    voxels.SetBlockState(0, 21, 8, 13, 0); // 台阶岩浆源
+    voxels.ScheduleBlockTick(IVec3(0, 21, 2), 1, 0, "fluid");
+    voxels.ScheduleBlockTick(IVec3(0, 21, 8), 1, 0, "fluid");
+
+    // 3. 半空瀑布柱不横向炸开校验：y=15 水源在空中垂直下落到 y=4 地面，空中 y=10 不应向邻格横向扩散
     for (int x = 2; x <= 6; ++x) {
         for (int z = 10; z <= 14; ++z) {
             voxels.SetBlock(x, 4, z, 3);
@@ -666,17 +676,35 @@ TEST_CASE("VOX-FLUID-STREAM: 水/岩浆多步流动与断源排空 + 无限流�
     voxels.SetBlockState(4, 15, 12, 8, 0);
     voxels.ScheduleBlockTick(IVec3(4, 15, 12), 1, 0, "fluid");
 
-    for (int t = 0; t < 60; ++t) {
+    for (int t = 0; t < 120; ++t) {
         voxels.StepSimulationTick(0);
     }
-    CHECK(voxels.GetBlock(8, 21 - 8, 0) == 0);
-    CHECK(voxels.GetBlock(9, 21 - 9, 0) == 0);
-    CHECK(voxels.GetBlock(4, 21 - 4, 6) == 0);
-    CHECK(voxels.GetBlock(5, 21 - 5, 6) == 0);
+    CHECK(voxels.GetBlock(16, 31, 0) == 8);
+    CHECK(voxels.GetBlock(17, 31, 0) == 0);
+    CHECK(voxels.GetBlock(8, 31, 6) == 13);
+    CHECK(voxels.GetBlock(9, 31, 6) == 0);
+    CHECK(voxels.GetBlock(11, 10, 2) == 8);
+    CHECK(voxels.GetBlock(11, 10, 8) == 13);
     CHECK(voxels.GetBlock(4, 10, 12) == 8);
     CHECK(voxels.GetBlock(5, 10, 12) == 0);
     CHECK(voxels.GetBlock(3, 10, 12) == 0);
     CHECK(voxels.GetBlock(4, 5, 12) == 8);
+
+    // 4. 无缝海洋贪心合面校验：相邻 16×16 深海区块的整个水面应合并为 1 个 Quad (6 个索引)，无内墙/外墙接缝
+    VoxelWorld oceanVoxels;
+    oceanVoxels.BuildDefaultAtlas(assets, nullptr);
+    oceanVoxels.GetOrCreateChunk(0, 0);
+    oceanVoxels.GetOrCreateChunk(1, 0);
+    for (int x = 0; x < 32; ++x) {
+        for (int z = 0; z < 16; ++z) {
+            for (int y = 0; y <= 20; ++y) oceanVoxels.SetBlock(x, y, z, 3);
+            for (int y = 21; y <= 36; ++y) oceanVoxels.SetBlockState(x, y, z, 8, 0);
+        }
+    }
+    oceanVoxels.RecomputeAllLighting();
+    MeshData oceanOp, oceanLiq;
+    oceanVoxels.RebuildChunkMeshes(0, 0, oceanOp, oceanLiq);
+    CHECK(oceanLiq.indices.size() == 6u);
 
     // 无限世界卸载与恢复测试
     const std::string persistDir = "test_output/vox_fluid_stream";

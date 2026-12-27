@@ -25,6 +25,26 @@ constexpr std::uint32_t kChunkMagic = 0x4B484356u; // 'VCHK'
 constexpr std::uint16_t kChunkVersionV1 = 1;
 constexpr std::uint16_t kChunkVersionV2 = 2;
 
+// 流体元数据编码：bits[4:0]=水平扩散距离(0..31)，bit[5]=垂直下落瀑布标志
+constexpr std::uint16_t kFluidDistMask = 0x1Fu;
+constexpr std::uint16_t kFluidFallingBit = 0x20u;
+constexpr int kWaterMaxSpread = 16;
+constexpr int kLavaOverworldMaxSpread = 8;
+constexpr int kLavaNetherMaxSpread = 12;
+
+constexpr int FluidDist(std::uint16_t m) noexcept {
+    return static_cast<int>(m & kFluidDistMask);
+}
+constexpr bool FluidIsFalling(std::uint16_t m) noexcept {
+    return (m & kFluidFallingBit) != 0u;
+}
+constexpr bool FluidIsSource(std::uint16_t m) noexcept {
+    return (m & (kFluidDistMask | kFluidFallingBit)) == 0u;
+}
+constexpr std::uint16_t MakeFluidMeta(int dist, bool falling) noexcept {
+    return static_cast<std::uint16_t>((std::clamp(dist, 0, 31) & static_cast<int>(kFluidDistMask)) | (falling ? kFluidFallingBit : 0u));
+}
+
 constexpr int kFloorDiv(int a, int b) noexcept {
     return (a >= 0) ? (a / b) : ((a - b + 1) / b);
 }
@@ -1638,7 +1658,7 @@ void VoxelWorld::GenerateChunkTerrainInto(VoxelChunk& ch, std::uint32_t seed) co
                             if (h >= p.seaLevel + 46 && ci.ridge > 0.42f) id = p.blueIce;
                             else id = p.snowBlock;
                         } else if (deepSeabed) {
-                            id = (((wx * 13 + wz * 17) & 3) == 0) ? p.sand : p.stone;
+                            id = (Noise::Perlin2D(static_cast<float>(wx) * 0.06f, static_cast<float>(wz) * 0.06f, 611u) > 0.12f) ? p.sand : p.stone;
                         } else if (sandyCoast) {
                             id = p.sand;
                         } else {
@@ -1972,6 +1992,14 @@ void VoxelWorld::UpdateStreamingAsync(
     if (!newlyCommitted.empty()) {
         m_cacheEpoch = NextGlobalCacheEpoch();
         RecomputeLightingForBatch(newlyCommitted);
+        for (const IVec2& nc : newlyCommitted) {
+            static constexpr int kOrtho[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+            for (const auto& d : kOrtho) {
+                if (VoxelChunk* nch = GetChunk(nc.x + d[0], nc.y + d[1])) {
+                    nch->MarkAllSectionsDirty();
+                }
+            }
+        }
     }
 
     // 2. 扫描缺失区块：近身 1 环即时保底（防穿地），外环派发至 JobSystem 后台生成
@@ -2045,6 +2073,14 @@ void VoxelWorld::UpdateStreamingAsync(
     if (!immediateLighting.empty()) {
         m_cacheEpoch = NextGlobalCacheEpoch();
         RecomputeLightingForBatch(immediateLighting);
+        for (const IVec2& ic : immediateLighting) {
+            static constexpr int kOrtho[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+            for (const auto& d : kOrtho) {
+                if (VoxelChunk* nch = GetChunk(ic.x + d[0], ic.y + d[1])) {
+                    nch->MarkAllSectionsDirty();
+                }
+            }
+        }
     }
 }
 
@@ -2231,6 +2267,14 @@ void VoxelWorld::UpdateStreaming(
     }
 
     RecomputeLightingForBatch(newlyLoaded);
+    for (const IVec2& nl : newlyLoaded) {
+        static constexpr int kOrtho[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        for (const auto& d : kOrtho) {
+            if (VoxelChunk* nch = GetChunk(nl.x + d[0], nl.y + d[1])) {
+                nch->MarkAllSectionsDirty();
+            }
+        }
+    }
 }
 
 bool VoxelWorld::HasChunk(int cx, int cz) const noexcept {
@@ -2390,6 +2434,9 @@ void VoxelWorld::RebuildChunkMeshes(
         return target->GetMeta(olx, ly, olz);
     };
     auto computeLiquidCornerHeight = [&](int lx, int ly, int lz, int dx, int dz, BlockId liquidId) noexcept -> float {
+        const BlockDef* liqDef = getDefFast(liquidId);
+        const bool isWater = !liqDef || (liqDef->fluidViscosity <= 1);
+        const float maxS = static_cast<float>(isWater ? kWaterMaxSpread : kLavaOverworldMaxSpread);
         float sum = 0.0f;
         float weight = 0.0f;
         for (int oz = 0; oz <= 1; ++oz) {
@@ -2397,18 +2444,19 @@ void VoxelWorld::RebuildChunkMeshes(
                 const int cx = lx + dx - 1 + ox;
                 const int cz = lz + dz - 1 + oz;
                 const BlockId above = getBlockFast(cx, ly + 1, cz);
-                if (above == liquidId) {
+                const BlockDef* aboveDef = getDefFast(above);
+                if (above == liquidId || (aboveDef && aboveDef->solid && !aboveDef->opaque)) {
                     return 1.0f;
                 }
                 const BlockId bid = getBlockFast(cx, ly, cz);
                 if (bid == liquidId) {
                     const std::uint16_t m = getMetaFast(cx, ly, cz);
-                    if ((m & 0x0Fu) == 0u) {
+                    if (FluidIsSource(m)) {
                         return 0.88f;
                     }
-                    const float h = ((m & 0x08u) != 0u)
+                    const float h = FluidIsFalling(m)
                         ? 0.95f
-                        : std::max(0.12f, 0.88f - static_cast<float>(m & 0x07u) * 0.11f);
+                        : std::max(0.10f, 0.88f - (static_cast<float>(FluidDist(m)) / maxS) * 0.76f);
                     sum += h;
                     weight += 1.0f;
                 } else {
@@ -2513,8 +2561,23 @@ void VoxelWorld::RebuildChunkMeshes(
             slice.hasAnyBlock = false;
 
             const int y0 = sec * VoxelChunk::kSectionHeight;
+            struct FlatLiqCell {
+                BlockId id = kBlockAir;
+                float h = 0.0f;
+                std::uint8_t sun = 15;
+                std::uint8_t blk = 0;
+                std::uint32_t tintType = 0;
+                bool isHighEmissive = false;
+                std::uint16_t tile = 0;
+                Vec4 col{1.0f};
+                bool active = false;
+            };
+
             for (int sly = 0; sly < VoxelChunk::kSectionHeight; ++sly) {
                 const int ly = y0 + sly;
+                std::array<FlatLiqCell, 256> flatLiq{};
+                bool anyFlatLiq = false;
+
                 for (int lz = 0; lz < VoxelChunk::kSizeZ; ++lz) {
                     for (int lx = 0; lx < VoxelChunk::kSizeX; ++lx) {
                         const BlockId id = secPtr->blocks[VoxelSection::LocalIndex(lx, sly, lz)];
@@ -2671,10 +2734,20 @@ void VoxelWorld::RebuildChunkMeshes(
 
                             if (def->liquid) {
                                 if (nId == id) continue;
-                                if (nDef && nDef->opaque) {
-                                    if (fi != 2 || std::min(std::min(liqH00, liqH10), std::min(liqH11, liqH01)) >= 0.98f) {
+                                if (fi == 2) {
+                                    if (nDef && nDef->solid && !nDef->opaque) continue;
+                                    if (nDef && nDef->opaque && std::min(std::min(liqH00, liqH10), std::min(liqH11, liqH01)) >= 0.98f) {
                                         continue;
                                     }
+                                } else {
+                                    if (fi != 3) {
+                                        const VoxelChunk* nbrCh = nullptr;
+                                        int dummyX = 0, dummyZ = 0;
+                                        if (!resolveCell(nlx, nly, nlz, nbrCh, dummyX, dummyZ)) {
+                                            continue; // 远景未加载区块边界不生成悬空蓝色水墙
+                                        }
+                                    }
+                                    if (nDef && (nDef->opaque || nDef->solid)) continue;
                                 }
                             } else {
                                 if (nDef && nDef->opaque) continue;
@@ -2694,6 +2767,23 @@ void VoxelWorld::RebuildChunkMeshes(
                             const UVec4 faceJoints(sunU8, blkU8, tintType, 0u);
 
                             if (def->liquid) {
+                                if (fi == 2 &&
+                                    std::abs(liqH00 - liqH10) < 1e-4f &&
+                                    std::abs(liqH00 - liqH11) < 1e-4f &&
+                                    std::abs(liqH00 - liqH01) < 1e-4f) {
+                                    FlatLiqCell& fc = flatLiq[static_cast<std::size_t>(lz * 16 + lx)];
+                                    fc.id = id;
+                                    fc.h = liqH00;
+                                    fc.sun = sunU8;
+                                    fc.blk = blkU8;
+                                    fc.tintType = tintType;
+                                    fc.isHighEmissive = isHighEmissive;
+                                    fc.tile = tile;
+                                    fc.col = (def->lightEmission > 0) ? Vec4(1.0f) : Vec4(Vec3(fb.shade), 1.0f);
+                                    fc.active = true;
+                                    anyFlatLiq = true;
+                                    continue;
+                                }
                                 const float fy = static_cast<float>(ly);
                                 const float fx = static_cast<float>(lx);
                                 const float fz = static_cast<float>(lz);
@@ -2811,6 +2901,68 @@ void VoxelWorld::RebuildChunkMeshes(
                                     c0, c1, c2, c3, l0, l1, l2, l3, faceJoints
                                 );
                             }
+                        }
+                    }
+                }
+
+                // 同层平齐水面/岩浆顶面 2D 贪心合面：消除 1×1 格网接缝与区块内部水体锯齿
+                if (anyFlatLiq) {
+                    auto sameFlat = [](const FlatLiqCell& a, const FlatLiqCell& b) noexcept {
+                        return b.active && b.id == a.id && std::abs(b.h - a.h) < 1e-4f &&
+                               b.sun == a.sun && b.blk == a.blk && b.tintType == a.tintType &&
+                               b.isHighEmissive == a.isHighEmissive;
+                    };
+                    const FaceBasis& fbTop = faces[2];
+                    for (int z0 = 0; z0 < 16; ++z0) {
+                        for (int x0 = 0; x0 < 16; ++x0) {
+                            const FlatLiqCell baseCell = flatLiq[static_cast<std::size_t>(z0 * 16 + x0)];
+                            if (!baseCell.active) continue;
+
+                            int w = 1;
+                            while (x0 + w < 16 && sameFlat(baseCell, flatLiq[static_cast<std::size_t>(z0 * 16 + x0 + w)])) {
+                                ++w;
+                            }
+                            int d = 1;
+                            while (z0 + d < 16) {
+                                bool rowOk = true;
+                                for (int k = 0; k < w; ++k) {
+                                    if (!sameFlat(baseCell, flatLiq[static_cast<std::size_t>((z0 + d) * 16 + x0 + k)])) {
+                                        rowOk = false;
+                                        break;
+                                    }
+                                }
+                                if (!rowOk) break;
+                                ++d;
+                            }
+                            for (int dz = 0; dz < d; ++dz) {
+                                for (int dx = 0; dx < w; ++dx) {
+                                    flatLiq[static_cast<std::size_t>((z0 + dz) * 16 + x0 + dx)].active = false;
+                                }
+                            }
+
+                            const int col = static_cast<int>(baseCell.tile) % m_atlasCols;
+                            const int row = static_cast<int>(baseCell.tile) / m_atlasCols;
+                            const Vec2 uvMin(col * invCols + padU, row * invRows + padV);
+                            const Vec2 uvMax((col + 1) * invCols - padU, (row + 1) * invRows - padV);
+                            const UVec4 faceJoints(baseCell.sun, baseCell.blk, baseCell.tintType, 0u);
+                            const float yTop = static_cast<float>(ly) + baseCell.h;
+                            const float fx0 = static_cast<float>(x0);
+                            const float fz0 = static_cast<float>(z0);
+                            const float fw = static_cast<float>(w);
+                            const float fd = static_cast<float>(d);
+
+                            std::vector<VoxelSectionVertex>& liqV = baseCell.isHighEmissive ? slice.emissiveVerts : slice.liquidVerts;
+                            std::vector<std::uint32_t>& liqI = baseCell.isHighEmissive ? slice.emissiveIndices : slice.liquidIndices;
+                            AppendVertexAOQuad(
+                                liqV, liqI,
+                                Vec3(fx0,      yTop, fz0 + fd),
+                                Vec3(fx0 + fw, yTop, fz0 + fd),
+                                Vec3(fx0 + fw, yTop, fz0),
+                                Vec3(fx0,      yTop, fz0),
+                                fbTop.normal, fbTop.right, uvMin, uvMax,
+                                baseCell.col, baseCell.col, baseCell.col, baseCell.col,
+                                1.0f, 1.0f, 1.0f, 1.0f, faceJoints
+                            );
                         }
                     }
                 }
@@ -3415,23 +3567,9 @@ bool VoxelWorld::StepFluidAt(int wx, int wy, int wz, std::vector<IVec3>* outChan
     const BlockDef* def = GetBlockDef(id);
     if (!def || !def->isFluid) return false;
 
-    // 元数据编码：bits[2:0]=渲染水位(0..7), bit[3]=垂直下落标志, bits[7:4]=累计水平扩散距离(跨瀑布保留)
-    auto fluidLevel = [](std::uint16_t m) noexcept -> int { return static_cast<int>(m & 0x07u); };
-    auto fluidFalling = [](std::uint16_t m) noexcept -> bool { return (m & 0x08u) != 0u; };
-    auto fluidHoriz = [](std::uint16_t m) noexcept -> int { return static_cast<int>((m >> 4) & 0x0Fu); };
-    auto fluidIsSource = [](std::uint16_t m) noexcept -> bool { return (m & 0x0Fu) == 0u; };
-    auto fluidEffDist = [&](std::uint16_t m) noexcept -> int {
-        if (fluidIsSource(m)) return 0;
-        return fluidFalling(m) ? fluidHoriz(m) : std::max(fluidLevel(m), fluidHoriz(m));
-    };
-    auto makeFluidMeta = [](int lvl, bool falling, int horiz) noexcept -> std::uint16_t {
-        const int h = std::clamp(horiz, 0, 15);
-        return static_cast<std::uint16_t>((lvl & 0x07) | (falling ? 0x08 : 0) | ((h & 0x0F) << 4));
-    };
-
     std::uint16_t meta = GetBlockMeta(wx, wy, wz);
     const bool isWater = (def->fluidViscosity <= 1);
-    const int maxSpread = isWater ? 7 : ((m_currentDimension == -1) ? 7 : 3);
+    const int maxSpread = isWater ? kWaterMaxSpread : ((m_currentDimension == -1) ? kLavaNetherMaxSpread : kLavaOverworldMaxSpread);
     bool changed = false;
 
     auto recordChange = [&](int x, int y, int z) {
@@ -3448,11 +3586,11 @@ bool VoxelWorld::StepFluidAt(int wx, int wy, int wz, std::vector<IVec3>* outChan
             const bool nIsLava = (nDef->fluidViscosity >= 2);
             const std::uint16_t nMeta = GetBlockMeta(nx, ny, nz);
             if (isWater && nIsLava) {
-                const BlockId resultId = ((nMeta & 0x07u) == 0) ? 14 : 4;
+                const BlockId resultId = FluidIsSource(nMeta) ? 14 : 4;
                 SetBlockState(nx, ny, nz, resultId, 0);
                 recordChange(nx, ny, nz);
             } else if (!isWater && !nIsLava && d[1] == 1) {
-                const BlockId resultId = fluidIsSource(meta) ? 14 : 4;
+                const BlockId resultId = FluidIsSource(meta) ? 14 : 4;
                 SetBlockState(wx, wy, wz, resultId, 0);
                 recordChange(wx, wy, wz);
                 return true;
@@ -3461,12 +3599,10 @@ bool VoxelWorld::StepFluidAt(int wx, int wy, int wz, std::vector<IVec3>* outChan
     }
 
     // 非源头格先校验上游支撑：无支撑则回退排空，等级变化则同步更新
-    if (!fluidIsSource(meta)) {
+    if (!FluidIsSource(meta)) {
         std::uint16_t expectedMeta = 0xFFFFu;
         if (wy + 1 < VoxelChunk::kSizeY && GetBlock(wx, wy + 1, wz) == id) {
-            const std::uint16_t upMeta = GetBlockMeta(wx, wy + 1, wz);
-            const int upDist = fluidEffDist(upMeta);
-            expectedMeta = makeFluidMeta(std::min(7, upDist), true, upDist);
+            expectedMeta = MakeFluidMeta(0, true);
         } else {
             int minNeighborDist = 999;
             int sourceNeighbors = 0;
@@ -3475,16 +3611,16 @@ bool VoxelWorld::StepFluidAt(int wx, int wy, int wz, std::vector<IVec3>* outChan
                 const int nz = wz + hd[1];
                 if (GetBlock(nx, wy, nz) != id) continue;
                 const std::uint16_t nMeta = GetBlockMeta(nx, wy, nz);
-                if (fluidIsSource(nMeta)) ++sourceNeighbors;
-                if (fluidFalling(nMeta)) {
+                if (FluidIsSource(nMeta)) ++sourceNeighbors;
+                if (FluidIsFalling(nMeta)) {
                     // 半空中的瀑布柱不向侧方水平供水，仅当其下方紧邻实体或静水池时才允许侧向支撑
                     const BlockId nbId = (wy > 0) ? GetBlock(nx, wy - 1, nz) : kBlockAir;
                     const BlockDef* nbDef = GetBlockDef(nbId);
                     const bool nbResting = (nbDef && nbDef->solid)
-                        || (nbId == id && !fluidFalling(GetBlockMeta(nx, wy - 1, nz)));
+                        || (nbId == id && !FluidIsFalling(GetBlockMeta(nx, wy - 1, nz)));
                     if (!nbResting) continue;
                 }
-                const int nDist = fluidEffDist(nMeta);
+                const int nDist = FluidIsFalling(nMeta) ? 0 : FluidDist(nMeta);
                 if (nDist < minNeighborDist) minNeighborDist = nDist;
             }
             if (isWater && sourceNeighbors >= 2) {
@@ -3495,8 +3631,7 @@ bool VoxelWorld::StepFluidAt(int wx, int wy, int wz, std::vector<IVec3>* outChan
                 }
             }
             if (expectedMeta == 0xFFFFu && minNeighborDist < maxSpread) {
-                const int nd = minNeighborDist + 1;
-                expectedMeta = makeFluidMeta(nd, false, nd);
+                expectedMeta = MakeFluidMeta(minNeighborDist + 1, false);
             }
         }
         if (expectedMeta == 0xFFFFu) {
@@ -3505,9 +3640,9 @@ bool VoxelWorld::StepFluidAt(int wx, int wy, int wz, std::vector<IVec3>* outChan
             return true;
         }
         if (expectedMeta != meta) {
-            const int oldDist = fluidEffDist(meta);
-            const int newDist = fluidEffDist(expectedMeta);
-            const bool lostFall = fluidFalling(meta) && !fluidFalling(expectedMeta);
+            const int oldDist = FluidDist(meta);
+            const int newDist = FluidDist(expectedMeta);
+            const bool lostFall = FluidIsFalling(meta) && !FluidIsFalling(expectedMeta);
             SetBlockMeta(wx, wy, wz, expectedMeta);
             recordChange(wx, wy, wz);
             if (newDist > oldDist || lostFall) {
@@ -3517,23 +3652,24 @@ bool VoxelWorld::StepFluidAt(int wx, int wy, int wz, std::vector<IVec3>* outChan
         }
     }
 
-    const int curDist = fluidEffDist(meta);
+    const int curDist = FluidIsFalling(meta) ? 0 : FluidDist(meta);
 
     if (wy > 0) {
         const BlockId belowId = GetBlock(wx, wy - 1, wz);
         const BlockDef* belowDef = GetBlockDef(belowId);
         const bool canFlowDown = (belowId == kBlockAir) || (belowDef && !belowDef->solid && !belowDef->isFluid);
         if (canFlowDown) {
-            SetBlockState(wx, wy - 1, wz, id, makeFluidMeta(std::min(7, curDist), true, curDist));
+            // 垂直下落重置水平扩散距离并置瀑布标志，从而实现下坡/悬崖无限向下流动
+            SetBlockState(wx, wy - 1, wz, id, MakeFluidMeta(0, true));
             recordChange(wx, wy - 1, wz);
             return true;
         }
         // 半空中或正下方仍为下落瀑布柱时，禁止在半空水平炸开扩散
-        if (belowId == id && fluidFalling(GetBlockMeta(wx, wy - 1, wz))) {
+        if (belowId == id && FluidIsFalling(GetBlockMeta(wx, wy - 1, wz))) {
             return changed;
         }
         const bool resting = (belowDef && belowDef->solid)
-            || (belowId == id && !fluidFalling(GetBlockMeta(wx, wy - 1, wz)));
+            || (belowId == id && !FluidIsFalling(GetBlockMeta(wx, wy - 1, wz)));
         if (!resting) {
             return changed;
         }
@@ -3541,12 +3677,12 @@ bool VoxelWorld::StepFluidAt(int wx, int wy, int wz, std::vector<IVec3>* outChan
 
     if (curDist < maxSpread) {
         const int nextDist = curDist + 1;
-        const std::uint16_t nextMeta = makeFluidMeta(nextDist, false, nextDist);
+        const std::uint16_t nextMeta = MakeFluidMeta(nextDist, false);
         for (const auto& hd : kHorizDirs) {
             const int nx = wx + hd[0];
             const int nz = wz + hd[1];
             const IVec2 ncc = WorldToChunk(nx, nz);
-            if (!HasChunk(ncc.x, ncc.y)) continue; // 未加载区块边界禁止触发新建空区块与无限蔓延
+            if (!HasChunk(ncc.x, ncc.y)) continue; // 未加载区块边界禁止触发新建空区块
 
             const BlockId nId = GetBlock(nx, wy, nz);
             const BlockDef* nDef = GetBlockDef(nId);
@@ -3556,7 +3692,7 @@ bool VoxelWorld::StepFluidAt(int wx, int wy, int wz, std::vector<IVec3>* outChan
                     int sourceNeighbors = 0;
                     for (const auto& hd2 : kHorizDirs) {
                         const BlockId adjId = GetBlock(nx + hd2[0], wy, nz + hd2[1]);
-                        if (adjId == id && fluidIsSource(GetBlockMeta(nx + hd2[0], wy, nz + hd2[1]))) {
+                        if (adjId == id && FluidIsSource(GetBlockMeta(nx + hd2[0], wy, nz + hd2[1]))) {
                             ++sourceNeighbors;
                         }
                     }
@@ -3570,7 +3706,7 @@ bool VoxelWorld::StepFluidAt(int wx, int wy, int wz, std::vector<IVec3>* outChan
                 recordChange(nx, wy, nz);
             } else if (nId == id) {
                 const std::uint16_t nMeta = GetBlockMeta(nx, wy, nz);
-                if (!fluidIsSource(nMeta) && !fluidFalling(nMeta) && fluidEffDist(nMeta) > nextDist) {
+                if (!FluidIsSource(nMeta) && !FluidIsFalling(nMeta) && FluidDist(nMeta) > nextDist) {
                     SetBlockMeta(nx, wy, nz, nextMeta);
                     recordChange(nx, wy, nz);
                 }
@@ -3727,15 +3863,25 @@ VoxelTickResult VoxelWorld::StepSimulationTickInternal(std::uint32_t randomTicks
         return a.priority > b.priority;
     };
 
+    int fluidProcessed = 0;
+    constexpr int kMaxFluidStepsPerTick = 256;
+    std::vector<ScheduledTickEntry> deferredFluids;
+
     while (!dim.scheduledTicks.empty() && dim.scheduledTicks.front().targetTick <= m_currentTick) {
         std::pop_heap(dim.scheduledTicks.begin(), dim.scheduledTicks.end(), cmp);
         ScheduledTickEntry entry = std::move(dim.scheduledTicks.back());
         dim.scheduledTicks.pop_back();
 
+        if (entry.tag == "fluid" && fluidProcessed >= kMaxFluidStepsPerTick) {
+            deferredFluids.push_back(std::move(entry));
+            continue;
+        }
+
         const BlockId id = GetBlock(entry.pos.x, entry.pos.y, entry.pos.z);
         const std::uint16_t meta = GetBlockMeta(entry.pos.x, entry.pos.y, entry.pos.z);
         res.scheduledEvents.push_back({entry.pos, id, meta, false, entry.tag});
         if (entry.tag == "fluid") {
+            ++fluidProcessed;
             std::vector<IVec3> stepChanged;
             StepFluidAt(entry.pos.x, entry.pos.y, entry.pos.z, &stepChanged);
             for (const IVec3& cp : stepChanged) {
@@ -3760,6 +3906,10 @@ VoxelTickResult VoxelWorld::StepSimulationTickInternal(std::uint32_t randomTicks
         } else if (entry.tag == "redstone") {
             UpdateRedstoneNetwork(entry.pos.x, entry.pos.y, entry.pos.z, &res.redstoneUpdated);
         }
+    }
+
+    for (const auto& df : deferredFluids) {
+        ScheduleBlockTick(df.pos, 1u, df.priority, df.tag);
     }
 
     if (randomTicksPerSection > 0 && collectRandomEvents) {
