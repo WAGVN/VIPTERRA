@@ -1784,6 +1784,93 @@ void VoxelWorld::UpdateStreaming(
     RecomputeLightingForBatch(newlyLoaded);
 }
 
+bool VoxelWorld::HasChunk(int cx, int cz) const noexcept {
+    return GetChunk(cx, cz) != nullptr;
+}
+
+bool VoxelWorld::TryRestoreChunk(int cx, int cz) {
+    if (m_persistenceDir.empty()) return false;
+    const std::uint64_t dimBits = static_cast<std::uint64_t>(static_cast<std::uint32_t>(m_currentDimension));
+    const std::uint64_t cacheKey = (dimBits << 48) ^ PackChunkKey(cx, cz);
+    std::vector<std::uint8_t> savedBytes;
+    {
+        std::lock_guard<std::mutex> lock(m_persistMutex);
+        if (auto pit = m_pendingSavedChunks.find(cacheKey); pit != m_pendingSavedChunks.end()) {
+            savedBytes = pit->second;
+        }
+    }
+    if (savedBytes.empty()) {
+        const std::string filePath = m_persistenceDir + "/dim_" + std::to_string(m_currentDimension) +
+                                     "/chunk_" + std::to_string(cx) + "_" + std::to_string(cz) + ".vchk";
+        std::uint32_t ver = 0;
+        (void)SaveSystem::LoadBinary(filePath, ver, savedBytes);
+    }
+    if (!savedBytes.empty() && DeserializeChunkRle(savedBytes.data(), savedBytes.size(), nullptr, nullptr, true)) {
+        if (VoxelChunk* rch = GetChunk(cx, cz)) {
+            rch->modifiedByUser = true;
+        }
+        RecomputeLightingForChunk(cx, cz);
+        return true;
+    }
+    return false;
+}
+
+int VoxelWorld::UnloadDistantChunks(const Vec3& viewerPos, int unloadRadiusChunks, World* ecsWorld) {
+    const IVec2 center = WorldToChunk(
+        static_cast<int>(std::floor(static_cast<double>(viewerPos.x) + m_worldOriginOffset.x)),
+        static_cast<int>(std::floor(static_cast<double>(viewerPos.z) + m_worldOriginOffset.z))
+    );
+    unloadRadiusChunks = std::max(1, unloadRadiusChunks);
+    auto& dim = CurrentDim();
+
+    auto makePersistKey = [&](int cx, int cz) noexcept -> std::uint64_t {
+        const std::uint64_t dimBits = static_cast<std::uint64_t>(static_cast<std::uint32_t>(m_currentDimension));
+        return (dimBits << 48) ^ PackChunkKey(cx, cz);
+    };
+    auto makeChunkFilePath = [&](int cx, int cz) -> std::string {
+        return m_persistenceDir + "/dim_" + std::to_string(m_currentDimension) +
+               "/chunk_" + std::to_string(cx) + "_" + std::to_string(cz) + ".vchk";
+    };
+
+    std::vector<IVec2> unloadedCoords;
+    for (auto it = dim.chunks.begin(); it != dim.chunks.end(); ) {
+        const int dx = std::abs(it->second->cx - center.x);
+        const int dz = std::abs(it->second->cz - center.y);
+        if (dx > unloadRadiusChunks || dz > unloadRadiusChunks) {
+            const int cx = it->second->cx;
+            const int cz = it->second->cz;
+            if (it->second->modifiedByUser && !m_persistenceDir.empty()) {
+                std::vector<std::uint8_t> bytes = SerializeChunkRle(cx, cz);
+                if (!bytes.empty()) {
+                    m_lastPersistenceBytes = bytes.size();
+                    std::lock_guard<std::mutex> lock(m_persistMutex);
+                    m_pendingSavedChunks[makePersistKey(cx, cz)] = bytes;
+                    m_pendingSaveFutures.erase(
+                        std::remove_if(m_pendingSaveFutures.begin(), m_pendingSaveFutures.end(),
+                            [](const std::future<Result>& f) {
+                                return !f.valid() || f.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+                            }),
+                        m_pendingSaveFutures.end()
+                    );
+                    m_pendingSaveFutures.push_back(SaveSystem::SaveBinaryAsync(makeChunkFilePath(cx, cz), 2u, std::move(bytes)));
+                }
+            }
+            unloadedCoords.emplace_back(cx, cz);
+            DestroyChunkEntities(*it->second, ecsWorld);
+            it = dim.chunks.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (!unloadedCoords.empty()) {
+        m_cacheEpoch = NextGlobalCacheEpoch();
+        for (const IVec2& uc : unloadedCoords) {
+            MarkChunkRingDirty(uc.x, uc.y);
+        }
+    }
+    return static_cast<int>(unloadedCoords.size());
+}
+
 void VoxelWorld::RebuildChunkMeshes(int cx, int cz, MeshData& outOpaque, MeshData& outLiquid) const {
     RebuildChunkMeshes(cx, cz, outOpaque, outLiquid, nullptr, nullptr, nullptr);
 }
@@ -2734,11 +2821,22 @@ VoxelRaycastHit VoxelWorld::Raycast(const Vec3& origin, const Vec3& direction, f
 
 void VoxelWorld::ScheduleBlockTick(const IVec3& pos, std::uint32_t delayTicks, int priority, const std::string& tag) {
     auto& ticks = CurrentDim().scheduledTicks;
-    ticks.push_back({pos, m_currentTick + static_cast<std::uint64_t>(std::max<std::uint32_t>(1u, delayTicks)), priority, tag});
+    const std::uint64_t targetTick = m_currentTick + static_cast<std::uint64_t>(std::max<std::uint32_t>(1u, delayTicks));
     auto cmp = [](const ScheduledTickEntry& a, const ScheduledTickEntry& b) noexcept {
         if (a.targetTick != b.targetTick) return a.targetTick > b.targetTick;
         return a.priority > b.priority;
     };
+    for (auto& existing : ticks) {
+        if (existing.pos == pos && existing.tag == tag) {
+            if (targetTick < existing.targetTick) {
+                existing.targetTick = targetTick;
+                existing.priority = priority;
+                std::make_heap(ticks.begin(), ticks.end(), cmp);
+            }
+            return;
+        }
+    }
+    ticks.push_back({pos, targetTick, priority, tag});
     std::push_heap(ticks.begin(), ticks.end(), cmp);
 }
 
@@ -2748,8 +2846,8 @@ bool VoxelWorld::StepFluidAt(int wx, int wy, int wz, std::vector<IVec3>* outChan
     const BlockDef* def = GetBlockDef(id);
     if (!def || !def->isFluid) return false;
 
-    const std::uint16_t meta = GetBlockMeta(wx, wy, wz);
-    const int level = static_cast<int>(meta & 0x07u);
+    std::uint16_t meta = GetBlockMeta(wx, wy, wz);
+    int level = static_cast<int>(meta & 0x07u);
     const bool isWater = (def->fluidViscosity <= 1);
     const int maxSpread = isWater ? 7 : ((m_currentDimension == -1) ? 7 : 3);
     bool changed = false;
@@ -2777,6 +2875,50 @@ bool VoxelWorld::StepFluidAt(int wx, int wy, int wz, std::vector<IVec3>* outChan
                 recordChange(wx, wy, wz);
                 return true;
             }
+        }
+    }
+
+    // 非源头格先校验上游支撑：无支撑则回退排空，等级变化则同步更新
+    if (level > 0 || (meta & 0x08u) != 0) {
+        std::uint16_t expectedMeta = 0xFFFFu;
+        if (wy + 1 < VoxelChunk::kSizeY && GetBlock(wx, wy + 1, wz) == id) {
+            expectedMeta = 0x08u;
+        } else {
+            int minNeighborLvl = 999;
+            int sourceNeighbors = 0;
+            for (const auto& hd : kHorizDirs) {
+                const int nx = wx + hd[0];
+                const int nz = wz + hd[1];
+                if (GetBlock(nx, wy, nz) != id) continue;
+                const std::uint16_t nMeta = GetBlockMeta(nx, wy, nz);
+                if ((nMeta & 0x0Fu) == 0) ++sourceNeighbors;
+                const int nLvl = ((nMeta & 0x08u) != 0) ? 0 : static_cast<int>(nMeta & 0x07u);
+                if (nLvl < minNeighborLvl) minNeighborLvl = nLvl;
+            }
+            if (isWater && sourceNeighbors >= 2) {
+                const BlockId bId = (wy > 0) ? GetBlock(wx, wy - 1, wz) : kBlockAir;
+                const BlockDef* bDef = GetBlockDef(bId);
+                if (bId == id || (bDef && bDef->solid)) {
+                    expectedMeta = 0u;
+                }
+            }
+            if (expectedMeta == 0xFFFFu && minNeighborLvl < maxSpread) {
+                expectedMeta = static_cast<std::uint16_t>(minNeighborLvl + 1);
+            }
+        }
+        if (expectedMeta == 0xFFFFu) {
+            SetBlockState(wx, wy, wz, kBlockAir, 0);
+            recordChange(wx, wy, wz);
+            return true;
+        }
+        if (expectedMeta != meta) {
+            SetBlockMeta(wx, wy, wz, expectedMeta);
+            recordChange(wx, wy, wz);
+            if ((expectedMeta & 0x07u) > (meta & 0x07u)) {
+                return true; // 水位下降（退水）时不再向刚清空的邻格回流
+            }
+            meta = expectedMeta;
+            level = static_cast<int>(meta & 0x07u);
         }
     }
 
@@ -2984,7 +3126,27 @@ VoxelTickResult VoxelWorld::StepSimulationTickInternal(std::uint32_t randomTicks
         const std::uint16_t meta = GetBlockMeta(entry.pos.x, entry.pos.y, entry.pos.z);
         res.scheduledEvents.push_back({entry.pos, id, meta, false, entry.tag});
         if (entry.tag == "fluid") {
-            StepFluidAt(entry.pos.x, entry.pos.y, entry.pos.z, &res.fluidUpdated);
+            std::vector<IVec3> stepChanged;
+            StepFluidAt(entry.pos.x, entry.pos.y, entry.pos.z, &stepChanged);
+            for (const IVec3& cp : stepChanged) {
+                res.fluidUpdated.push_back(cp);
+                const BlockId cid = GetBlock(cp.x, cp.y, cp.z);
+                const BlockDef* cdef = GetBlockDef(cid);
+                if (cdef && cdef->isFluid) {
+                    ScheduleBlockTick(cp, cdef->fluidViscosity >= 2 ? 3u : 1u, 0, "fluid");
+                }
+                static constexpr int kSixDirs[6][3] = {
+                    {1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}
+                };
+                for (const auto& d : kSixDirs) {
+                    const IVec3 np(cp.x + d[0], cp.y + d[1], cp.z + d[2]);
+                    if (np.y < 0 || np.y >= VoxelChunk::kSizeY) continue;
+                    const BlockDef* ndef = GetBlockDef(GetBlock(np.x, np.y, np.z));
+                    if (ndef && ndef->isFluid) {
+                        ScheduleBlockTick(np, ndef->fluidViscosity >= 2 ? 3u : 1u, 0, "fluid");
+                    }
+                }
+            }
         } else if (entry.tag == "redstone") {
             UpdateRedstoneNetwork(entry.pos.x, entry.pos.y, entry.pos.z, &res.redstoneUpdated);
         }

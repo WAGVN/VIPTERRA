@@ -1101,6 +1101,15 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
     voxMod["update_streaming"] = [this](const Vec3& pos, int loadR, int unloadR, sol::optional<std::uint32_t> seed, sol::optional<int> maxNewChunks, sol::optional<bool> strictCircle) {
         if (m_ctx.voxels) m_ctx.voxels->UpdateStreaming(pos, loadR, unloadR, seed.value_or(1337u), m_ctx.world, maxNewChunks.value_or(0), strictCircle.value_or(false));
     };
+    voxMod["has_chunk"] = [this](int cx, int cz) {
+        return m_ctx.voxels && m_ctx.voxels->HasChunk(cx, cz);
+    };
+    voxMod["try_restore_chunk"] = [this](int cx, int cz) {
+        return m_ctx.voxels && m_ctx.voxels->TryRestoreChunk(cx, cz);
+    };
+    voxMod["unload_distant_chunks"] = [this](const Vec3& pos, int unloadR) {
+        return m_ctx.voxels ? m_ctx.voxels->UnloadDistantChunks(pos, unloadR, m_ctx.world) : 0;
+    };
     voxMod["sync_to_world"] = [this](sol::optional<int> maxChunksPerFrame, sol::optional<Vec3> priorityPos) {
         if (m_ctx.voxels && m_ctx.world && m_ctx.assets) {
             const Vec3* pPos = priorityPos.has_value() ? &(*priorityPos) : nullptr;

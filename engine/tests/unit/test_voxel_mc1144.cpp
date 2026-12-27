@@ -611,3 +611,53 @@ TEST_CASE("VOX-COLLISION: 非碰撞重网格化(火把/水/光照)不得清除�
 
     physics.Shutdown();
 }
+
+TEST_CASE("VOX-FLUID-STREAM: 水/岩浆多步流动与断源排空 + 无限流式卸块持久化恢复") {
+    using namespace vipterra;
+
+    AssetManager assets;
+    VoxelWorld voxels;
+    voxels.BuildDefaultAtlas(assets, nullptr); // 仅注册标准方块定义
+    // 在实体平台 (y=4) 上方放置水源 (8,5,8) 与岩浆源 (20,5,8)
+    for (int z = 0; z < 32; ++z) {
+        for (int x = 0; x < 32; ++x) {
+            voxels.SetBlock(x, 4, z, 1); // Stone
+        }
+    }
+    voxels.SetBlockState(8, 5, 8, 8, 0);   // Water source
+    voxels.SetBlockState(20, 5, 8, 13, 0); // Lava source
+    voxels.ScheduleBlockTick(IVec3(8, 5, 8), 1, 0, "fluid");
+    voxels.ScheduleBlockTick(IVec3(20, 5, 8), 1, 0, "fluid");
+
+    for (int t = 0; t < 16; ++t) {
+        voxels.StepSimulationTick(0);
+    }
+    // 水与岩浆均应向四周扩散
+    CHECK(voxels.GetBlock(9, 5, 8) == 8);
+    CHECK(voxels.GetBlock(10, 5, 8) == 8);
+    CHECK(voxels.GetBlock(21, 5, 8) == 13);
+
+    // 抽走水源并唤醒邻格，应逐步排空回退为空气
+    voxels.SetBlock(8, 5, 8, 0);
+    voxels.ScheduleBlockTick(IVec3(9, 5, 8), 1, 0, "fluid");
+    for (int t = 0; t < 20; ++t) {
+        voxels.StepSimulationTick(0);
+    }
+    CHECK(voxels.GetBlock(9, 5, 8) == 0);
+    CHECK(voxels.GetBlock(10, 5, 8) == 0);
+
+    // 无限世界卸载与恢复测试
+    const std::string persistDir = "test_output/vox_fluid_stream";
+    std::error_code ec;
+    std::filesystem::remove_all(persistDir, ec);
+    voxels.SetPersistenceDirectory(persistDir);
+    voxels.SetBlock(2, 10, 2, 15); // 用户修改 chunk (0,0)
+    CHECK(voxels.HasChunk(0, 0));
+    const int unloaded = voxels.UnloadDistantChunks(Vec3(200.0f, 20.0f, 200.0f), 2, nullptr);
+    CHECK(unloaded >= 1);
+    CHECK(!voxels.HasChunk(0, 0));
+    CHECK(voxels.TryRestoreChunk(0, 0));
+    CHECK(voxels.HasChunk(0, 0));
+    CHECK(voxels.GetBlock(2, 10, 2) == 15);
+    std::filesystem::remove_all(persistDir, ec);
+}

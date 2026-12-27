@@ -426,7 +426,12 @@ public:
     /// 获取或创建当前维度区块（cx, cz）
     VoxelChunk* GetChunk(int cx, int cz);
     const VoxelChunk* GetChunk(int cx, int cz) const;
+    bool HasChunk(int cx, int cz) const noexcept;
     VoxelChunk& GetOrCreateChunk(int cx, int cz);
+    /// 尝试从持久化缓存或磁盘恢复已修改区块；若无存档返回 false
+    bool TryRestoreChunk(int cx, int cz);
+    /// 卸载超出半径的远距区块（保留修改区块持久化），返回卸载数量
+    int UnloadDistantChunks(const Vec3& viewerPos, int unloadRadiusChunks, World* ecsWorld = nullptr);
 
     /// 按世界整型体素坐标读写方块、状态 meta、生物群系与方块实体
     bool SetBlock(int wx, int wy, int wz, BlockId id);

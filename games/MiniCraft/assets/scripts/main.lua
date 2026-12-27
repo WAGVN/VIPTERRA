@@ -94,7 +94,9 @@ local S = {
     hurtFlash = 0.0, noticeText = "",
     noticeTimer = 6.0,
     stepTimer = 0.0, hungerTimer = 0.0, lavaTickTimer = 0.0, fluidTickTimer = 0.0, simFrame = 0,
-    pigs = {}, arrows = {}, saplings = {}, heldParts = {}, heldType = "", slashTrail = nil,
+    isSprinting = false, lastWPressTime = -10.0,
+    isCrouching = false, isFlying = false, lastSpacePressTime = -10.0, eyeHeight = 1.56,
+    pigs = {}, arrows = {}, saplings = {}, droppedItems = {}, heldParts = {}, heldType = "", slashTrail = nil,
     captureDir = nil, captureDone = {}
 }
 
@@ -174,6 +176,18 @@ local function addItem(id, count)
             count = count - add
             if count <= 0 then return true end
         end
+    end
+    return false
+end
+
+local function canAddItem(id)
+    local def = ITEMS[id]
+    if not def then return false end
+    local maxS = def.maxStack or 64
+    for i = 1, 27 do
+        local sl = S.slots[i]
+        if not sl then return true end
+        if maxS > 1 and sl.id == id and sl.count < maxS then return true end
     end
     return false
 end
@@ -353,153 +367,142 @@ local function getBiomeAt(wx, wz)
     return "PLAINS"
 end
 
-local function buildWorldTerrain()
-    Voxel.clear()
-    Voxel.begin_bulk_edit()
+local function generateMiniCraftChunk(cx, cz)
     local SEA = 14
     local topYMap = {}
     local topIdMap = {}
+    local baseX = cx * 16
+    local baseZ = cz * 16
 
-    -- 首先构建 6x6 区块（x/z = -48..47）保证树冠可自然跨区块而不被截断
-    for cz = -3, 2 do
-        for cx = -3, 2 do
-            for lz = 0, 15 do
-                for lx = 0, 15 do
-                    local wx = cx * 16 + lx
-                    local wz = cz * 16 + lz
-                    Voxel.set_block(wx, 0, wz, B.BEDROCK)
+    for lz = 0, 15 do
+        for lx = 0, 15 do
+            local wx = baseX + lx
+            local wz = baseZ + lz
+            Voxel.set_block(wx, 0, wz, B.BEDROCK)
 
-                    local hills = Noise.fbm2d(wx * 0.032, wz * 0.032, 4, 2.0, 0.5, 101) * 7.5
-                    local ridge = math.max(0.0, Noise.ridged3d(wx * 0.045, 0.5, wz * 0.045, 3, 2.0, 0.5, 202))
-                    -- 在中央开辟一处湖盆，让水面清澈映出光影
-                    local lakeDist = math.sqrt((wx + 6) * (wx + 6) + (wz - 2) * (wz - 2))
-                    local lakeDip = (lakeDist < 12.5) and ((1.0 - lakeDist / 12.5) * 6.5) or 0.0
-                    -- 北部冰川隆起与尖塔高度
-                    local glacierFactor = clamp((-wz - 10) / 14.0, 0.0, 1.0)
-                    local spire = glacierFactor * (4.0 + ridge * 13.0)
+            local hills = Noise.fbm2d(wx * 0.032, wz * 0.032, 4, 2.0, 0.5, 101) * 7.5
+            local ridge = math.max(0.0, Noise.ridged3d(wx * 0.045, 0.5, wz * 0.045, 3, 2.0, 0.5, 202))
+            local lakeDist = math.sqrt((wx + 6) * (wx + 6) + (wz - 2) * (wz - 2))
+            local lakeDip = (lakeDist < 12.5) and ((1.0 - lakeDist / 12.5) * 6.5) or 0.0
+            local glacierFactor = clamp((-wz - 10) / 14.0, 0.0, 1.0)
+            local spire = glacierFactor * (4.0 + ridge * 13.0)
 
-                    -- 火山熔岩凹陷
-                    local volDist = math.sqrt((wx - 13) * (wx - 13) + (wz + 1) * (wz + 1))
-                    local h = math.floor(clamp(16.5 + hills - lakeDip + spire, 5, 42))
+            local volDist = math.sqrt((wx - 13) * (wx - 13) + (wz + 1) * (wz + 1))
+            local h = math.floor(clamp(16.5 + hills - lakeDip + spire, 5, 42))
 
-                    local inVolcano = (volDist < 5.8)
-                    if inVolcano then
-                        h = math.floor(clamp(12.0 + volDist * 0.55, 11, 16))
-                    elseif volDist < 7.8 then
-                        h = math.max(h, 17)
+            local inVolcano = (volDist < 5.8)
+            if inVolcano then
+                h = math.floor(clamp(12.0 + volDist * 0.55, 11, 16))
+            elseif volDist < 7.8 then
+                h = math.max(h, 17)
+            end
+
+            local isGlacier = (wz < -12) or (wz < -8 and (wx + Noise.perlin2d(wx * 0.15, wz * 0.15, 7) * 5.0) > 4.0)
+            if isGlacier then
+                Voxel.set_biome(wx, wz, 2)
+            elseif inVolcano then
+                Voxel.set_biome(wx, wz, 3)
+            else
+                Voxel.set_biome(wx, wz, 0)
+            end
+
+            local colTopY = 0
+            local colTopId = B.BEDROCK
+
+            local stoneTop = math.min(h, h - 4)
+            if stoneTop >= 1 then
+                Voxel.fill_column(wx, wz, 1, stoneTop, B.STONE)
+                for y = 1, stoneTop do
+                    local ore = Noise.perlin3d(wx * 0.25, y * 0.25, wz * 0.25, 505)
+                    if ore > 0.44 then
+                        Voxel.set_block(wx, y, wz, (y < 10) and B.IRON_ORE or B.COAL_ORE)
                     end
+                end
+                colTopY = stoneTop
+                colTopId = B.STONE
+            end
 
-                    local isGlacier = (wz < -12) or (wz < -8 and (wx + Noise.perlin2d(wx * 0.15, wz * 0.15, 7) * 5.0) > 4.0)
-                    if isGlacier then
-                        Voxel.set_biome(wx, wz, 2)
-                    elseif inVolcano then
-                        Voxel.set_biome(wx, wz, 3)
+            for y = math.max(1, h - 3), h do
+                local id = B.STONE
+                if y == h then
+                    if inVolcano or volDist < 7.0 then
+                        id = ((wx * 7 + wz * 3) % 5 == 0) and B.OBSIDIAN or B.STONE
+                    elseif isGlacier then
+                        if h >= 24 or ridge > 0.46 then
+                            id = B.BLUE_ICE
+                        elseif h <= SEA + 1 then
+                            id = B.GLACIER_ICE
+                        else
+                            id = B.SNOW_BLOCK
+                        end
+                    elseif h <= SEA + 1 then
+                        id = B.SAND
                     else
-                        Voxel.set_biome(wx, wz, 0)
+                        id = B.GRASS
                     end
-
-                    local colTopY = 0
-                    local colTopId = B.BEDROCK
-
-                    -- 批量填充深层岩石基底（1..h-4）并叠放矿脉
-                    local stoneTop = math.min(h, h - 4)
-                    if stoneTop >= 1 then
-                        Voxel.fill_column(wx, wz, 1, stoneTop, B.STONE)
-                        for y = 1, stoneTop do
-                            local ore = Noise.perlin3d(wx * 0.25, y * 0.25, wz * 0.25, 505)
-                            if ore > 0.44 then
-                                Voxel.set_block(wx, y, wz, (y < 10) and B.IRON_ORE or B.COAL_ORE)
-                            end
-                        end
-                        colTopY = stoneTop
-                        colTopId = B.STONE
+                else
+                    if isGlacier then
+                        id = (h >= 24) and B.BLUE_ICE or B.SNOW_BLOCK
+                    elseif h <= SEA + 1 then
+                        id = B.SAND
+                    elseif not inVolcano and volDist >= 9.0 then
+                        id = B.DIRT
                     end
+                end
+                Voxel.set_block(wx, y, wz, id)
+                colTopY = y
+                colTopId = id
+            end
 
-                    -- 填充表土/岩石表面层（max(1, h-3)..h）
-                    for y = math.max(1, h - 3), h do
-                        local id = B.STONE
-                        if y == h then
-                            if inVolcano or volDist < 7.0 then
-                                id = ((wx * 7 + wz * 3) % 5 == 0) and B.OBSIDIAN or B.STONE
-                            elseif isGlacier then
-                                if h >= 24 or ridge > 0.46 then
-                                    id = B.BLUE_ICE
-                                elseif h <= SEA + 1 then
-                                    id = B.GLACIER_ICE
-                                else
-                                    id = B.SNOW_BLOCK
-                                end
-                            elseif h <= SEA + 1 then
-                                id = B.SAND
-                            else
-                                id = B.GRASS
-                            end
-                        else
-                            if isGlacier then
-                                id = (h >= 24) and B.BLUE_ICE or B.SNOW_BLOCK
-                            elseif h <= SEA + 1 then
-                                id = B.SAND
-                            elseif not inVolcano and volDist >= 9.0 then
-                                id = B.DIRT
-                            end
-                        end
-                        Voxel.set_block(wx, y, wz, id)
-                        colTopY = y
-                        colTopId = id
+            local topLimit = inVolcano and math.max(h, 14) or math.max(h, SEA)
+            if topLimit > h then
+                if inVolcano then
+                    Voxel.fill_column(wx, wz, h + 1, topLimit, B.LAVA)
+                    colTopY = topLimit
+                    colTopId = B.LAVA
+                elseif isGlacier then
+                    if SEA - 1 >= h + 1 then
+                        Voxel.fill_column(wx, wz, h + 1, SEA - 1, B.WATER)
                     end
-
-                    -- 填充地表以上的水体或熔岩柱
-                    local topLimit = inVolcano and math.max(h, 14) or math.max(h, SEA)
-                    if topLimit > h then
-                        if inVolcano then
-                            Voxel.fill_column(wx, wz, h + 1, topLimit, B.LAVA)
-                            colTopY = topLimit
-                            colTopId = B.LAVA
-                        elseif isGlacier then
-                            if SEA - 1 >= h + 1 then
-                                Voxel.fill_column(wx, wz, h + 1, SEA - 1, B.WATER)
-                            end
-                            Voxel.set_block(wx, SEA, wz, B.GLACIER_ICE)
-                            colTopY = SEA
-                            colTopId = B.GLACIER_ICE
-                        else
-                            Voxel.fill_column(wx, wz, h + 1, SEA, B.WATER)
-                            colTopY = SEA
-                            colTopId = B.WATER
-                        end
-                    end
-
-                    -- 确保玩家出生小山坡平坦自然
-                    if math.abs(wx) <= 2 and math.abs(wz - 12) <= 2 then
-                        Voxel.fill_column(wx, wz, 1, 14, B.STONE)
-                        Voxel.fill_column(wx, wz, 15, 17, B.DIRT)
-                        Voxel.set_block(wx, 18, wz, B.GRASS)
-                        Voxel.fill_column(wx, wz, 19, 30, B.AIR)
-                        colTopY = 18
-                        colTopId = B.GRASS
-                    end
-
-                    local mk = (wz + 48) * 96 + (wx + 48) + 1
-                    topYMap[mk] = colTopY
-                    topIdMap[mk] = colTopId
+                    Voxel.set_block(wx, SEA, wz, B.GLACIER_ICE)
+                    colTopY = SEA
+                    colTopId = B.GLACIER_ICE
+                else
+                    Voxel.fill_column(wx, wz, h + 1, SEA, B.WATER)
+                    colTopY = SEA
+                    colTopId = B.WATER
                 end
             end
+
+            if math.abs(wx) <= 2 and math.abs(wz - 12) <= 2 then
+                Voxel.fill_column(wx, wz, 1, 14, B.STONE)
+                Voxel.fill_column(wx, wz, 15, 17, B.DIRT)
+                Voxel.set_block(wx, 18, wz, B.GRASS)
+                Voxel.fill_column(wx, wz, 19, 30, B.AIR)
+                colTopY = 18
+                colTopId = B.GRASS
+            end
+
+            local mk = lz * 16 + lx + 1
+            topYMap[mk] = colTopY
+            topIdMap[mk] = colTopId
         end
     end
 
-    -- 装饰植被（直接查阅 Lua 缓存列高表，零体素 FFI 垂直反查）
-    for wz = -42, 42 do
-        for wx = -42, 42 do
+    -- 区块内植被装饰（限制树干距离区块边缘 >= 2 格避免跨未生成区块截断）
+    for lz = 0, 15 do
+        for lx = 0, 15 do
+            local wx = baseX + lx
+            local wz = baseZ + lz
             if not (math.abs(wx) <= 3 and math.abs(wz - 12) <= 3) then
-                local mk = (wz + 48) * 96 + (wx + 48) + 1
+                local mk = lz * 16 + lx + 1
                 local topY = topYMap[mk] or 0
                 local topId = topIdMap[mk] or B.AIR
-
                 local r = Noise.cellular2d(wx * 0.23, wz * 0.23, 808)
                 local rnd = math.abs(Noise.perlin2d(wx * 0.71, wz * 0.67, 909))
 
                 if topId == B.GRASS then
-                    if wx >= -40 and wx <= 40 and wz >= -40 and wz <= 40 and r < 0.045 then
+                    if lx >= 2 and lx <= 13 and lz >= 2 and lz <= 13 and r < 0.045 then
                         placeOakTree(wx, topY, wz)
                     elseif rnd > 0.56 then
                         Voxel.set_block(wx, topY + 1, wz, B.TALL_GRASS)
@@ -509,7 +512,7 @@ local function buildWorldTerrain()
                         Voxel.set_block(wx, topY + 1, wz, B.YELLOW_FLOWER)
                     end
                 elseif topId == B.SNOW_BLOCK then
-                    if r < 0.035 and topY < 26 then
+                    if lx >= 2 and lx <= 13 and lz >= 2 and lz <= 13 and r < 0.035 and topY < 26 then
                         placeSpruceTree(wx, topY, wz)
                     elseif rnd > 0.48 then
                         Voxel.set_block_state(wx, topY + 1, wz, B.SNOW_LAYER, math.floor(rnd * 3))
@@ -519,13 +522,65 @@ local function buildWorldTerrain()
         end
     end
 
-    -- 在出生点前放几根火把标示小路，随后统一重算光照与世界网格
-    Voxel.set_block(2, 19, 10, B.TORCH)
-    Voxel.set_block(-2, 19, 10, B.TORCH)
+    if cx == 0 and cz == 0 then
+        Voxel.set_block(2, 19, 10, B.TORCH)
+    elseif cx == -1 and cz == 0 then
+        Voxel.set_block(-2, 19, 10, B.TORCH)
+    end
+end
 
+local function buildWorldTerrain()
+    Voxel.clear()
+    Voxel.set_persistence_dir("project://saves/world_chunks")
+    Voxel.begin_bulk_edit()
+    for cz = -2, 2 do
+        for cx = -2, 2 do
+            if not Voxel.try_restore_chunk(cx, cz) then
+                generateMiniCraftChunk(cx, cz)
+            end
+        end
+    end
     S.terrainVer = (S.terrainVer or 0) + 1
     Voxel.end_bulk_edit(true)
     Voxel.sync_to_world()
+end
+
+local function updateInfiniteChunks(pPos)
+    local pcx = math.floor(pPos.x / 16.0)
+    local pcz = math.floor(pPos.z / 16.0)
+    Voxel.unload_distant_chunks(pPos, 6)
+
+    local LOAD_R = 3
+    local missing = {}
+    for dz = -LOAD_R, LOAD_R do
+        for dx = -LOAD_R, LOAD_R do
+            local cx = pcx + dx
+            local cz = pcz + dz
+            if not Voxel.has_chunk(cx, cz) then
+                local cheb = math.max(math.abs(dx), math.abs(dz))
+                table.insert(missing, { cx = cx, cz = cz, cheb = cheb, d2 = dx * dx + dz * dz })
+            end
+        end
+    end
+    if #missing == 0 then return end
+
+    table.sort(missing, function(a, b) return a.d2 < b.d2 end)
+    local outerBudget = 2
+    local anyCreated = false
+    for _, m in ipairs(missing) do
+        if m.cheb <= 1 or outerBudget > 0 then
+            if m.cheb > 1 then outerBudget = outerBudget - 1 end
+            if not Voxel.try_restore_chunk(m.cx, m.cz) then
+                generateMiniCraftChunk(m.cx, m.cz)
+                Voxel.recompute_chunk_lighting(m.cx, m.cz)
+            end
+            anyCreated = true
+        end
+    end
+    if anyCreated then
+        S.terrainVer = (S.terrainVer or 0) + 1
+        Voxel.sync_to_world(4, pPos)
+    end
 end
 
 -- =============================================================================
@@ -753,8 +808,141 @@ local function updateEnvironmentAndWeather(dt)
 end
 
 -- =============================================================================
--- 5. 方块破坏、放置、剑砍、射箭、吃猪排、种树苗与流体
+-- 5. 方块破坏、放置、剑砍、射箭、吃猪排、种树苗、掉落物与流体
 -- =============================================================================
+local function wakeNeighborFluids(x, y, z)
+    local dirs = { {0,0,0}, {1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1} }
+    for _, d in ipairs(dirs) do
+        local nx, ny, nz = x + d[1], y + d[2], z + d[3]
+        if ny >= 0 and ny < 256 then
+            local nid = Voxel.get_block(nx, ny, nz)
+            if nid == B.WATER then
+                Voxel.schedule_tick(nx, ny, nz, 1, "fluid")
+            elseif nid == B.LAVA then
+                Voxel.schedule_tick(nx, ny, nz, 3, "fluid")
+            end
+        end
+    end
+end
+
+local DROP_COLORS = {
+    dirt = Vec4(0.54, 0.36, 0.22, 1.0),
+    cobblestone = Vec4(0.46, 0.47, 0.49, 1.0),
+    oak_log = Vec4(0.45, 0.30, 0.16, 1.0),
+    oak_planks = Vec4(0.70, 0.52, 0.29, 1.0),
+    sand = Vec4(0.88, 0.82, 0.58, 1.0),
+    glass = Vec4(0.76, 0.90, 0.96, 0.85),
+    coal = Vec4(0.16, 0.16, 0.18, 1.0),
+    iron_ore = Vec4(0.68, 0.58, 0.50, 1.0),
+    torch = Vec4(1.0, 0.78, 0.25, 1.0),
+    porkchop = Vec4(0.88, 0.46, 0.40, 1.0),
+    glacier_ice = Vec4(0.62, 0.84, 0.98, 1.0),
+    snow_block = Vec4(0.96, 0.98, 1.0, 1.0),
+    red_flower = Vec4(0.90, 0.20, 0.22, 1.0),
+    yellow_flower = Vec4(0.96, 0.84, 0.20, 1.0),
+    oak_sapling = Vec4(0.30, 0.72, 0.26, 1.0)
+}
+
+local function spawnDroppedItem(pos, itemId, count)
+    if not itemId or not ITEMS[itemId] then return end
+    count = count or 1
+    local ent = World.create_entity("Drop_" .. itemId)
+    ent:get_transform().position = pos
+    ent:get_transform().scale = Vec3(0.26, 0.26, 0.26)
+    local mr = ent:add_mesh_renderer()
+    mr.primitive = PrimitiveMesh.Cube
+    mr.cast_shadows = false
+    mr.material.base_color = DROP_COLORS[itemId] or Vec4(0.82, 0.82, 0.84, 1.0)
+    mr.material.roughness = 0.65
+    local ang = math.random() * math.pi * 2.0
+    local spd = 1.4 + math.random() * 1.4
+    table.insert(S.droppedItems, {
+        entity = ent,
+        itemId = itemId,
+        count = count,
+        pos = Vec3(pos.x, pos.y, pos.z),
+        vel = Vec3(math.cos(ang) * spd, 3.2 + math.random() * 1.0, math.sin(ang) * spd),
+        age = 0.0,
+        spin = math.random() * 6.28
+    })
+end
+
+local function updateDroppedItems(dt, pPos)
+    local playerCenter = pPos + Vec3(0.0, 0.85, 0.0)
+    for i = #S.droppedItems, 1, -1 do
+        local d = S.droppedItems[i]
+        d.age = d.age + dt
+        if d.age > 120.0 or (not World.is_alive(d.entity)) then
+            if World.is_alive(d.entity) then World.destroy_entity(d.entity) end
+            table.remove(S.droppedItems, i)
+        else
+            -- 重力与方块碰撞落停
+            d.vel.y = d.vel.y - 16.0 * dt
+            local nx = d.pos.x + d.vel.x * dt
+            local ny = d.pos.y + d.vel.y * dt
+            local nz = d.pos.z + d.vel.z * dt
+
+            local bx, bz = math.floor(nx), math.floor(nz)
+            local belowId = Voxel.get_block(bx, math.floor(ny - 0.14), bz)
+            if belowId ~= B.AIR and belowId ~= B.WATER and belowId ~= B.LAVA and belowId ~= B.TALL_GRASS
+               and belowId ~= B.RED_FLOWER and belowId ~= B.YELLOW_FLOWER and belowId ~= B.SNOW_LAYER then
+                ny = math.floor(ny - 0.14) + 1.16
+                d.vel.y = 0.0
+                d.vel.x = d.vel.x * math.max(0.0, 1.0 - dt * 8.0)
+                d.vel.z = d.vel.z * math.max(0.0, 1.0 - dt * 8.0)
+            else
+                d.vel.x = d.vel.x * math.max(0.0, 1.0 - dt * 1.5)
+                d.vel.z = d.vel.z * math.max(0.0, 1.0 - dt * 1.5)
+            end
+            d.pos = Vec3(nx, ny, nz)
+
+            -- 与周围同种掉落物合并堆叠（上限 maxStack=64）
+            local maxS = ITEMS[d.itemId].maxStack or 64
+            if d.count < maxS then
+                for j = i - 1, 1, -1 do
+                    local other = S.droppedItems[j]
+                    if other.itemId == d.itemId and other.count < maxS and (other.pos - d.pos):length() < 1.1 then
+                        local take = math.min(d.count, maxS - other.count)
+                        other.count = other.count + take
+                        d.count = d.count - take
+                        if d.count <= 0 then
+                            World.destroy_entity(d.entity)
+                            table.remove(S.droppedItems, i)
+                            break
+                        end
+                    end
+                end
+            end
+
+            if d.count > 0 and World.is_alive(d.entity) then
+                -- 磁吸与拾取（出生 0.35s 缓冲后可拾取）
+                local toPlayer = playerCenter - d.pos
+                local dist = toPlayer:length()
+                if d.age > 0.35 and canAddItem(d.itemId) then
+                    if dist < 0.78 then
+                        addItem(d.itemId, d.count)
+                        sfx("step", 0.55)
+                        World.destroy_entity(d.entity)
+                        table.remove(S.droppedItems, i)
+                        d = nil
+                    elseif dist < 2.2 then
+                        local pull = (toPlayer / math.max(0.01, dist)) * (8.5 * dt)
+                        d.pos = d.pos + pull
+                    end
+                end
+
+                if d then
+                    d.spin = d.spin + dt * 2.4
+                    local bob = math.sin(d.age * 4.0) * 0.06
+                    local tf = d.entity:get_transform()
+                    tf.position = d.pos + Vec3(0.0, bob, 0.0)
+                    tf:set_euler_deg(Vec3(0.0, math.deg(d.spin), 0.0))
+                end
+            end
+        end
+    end
+end
+
 local function spawnBurstAt(pos, colStart, colEnd, count)
     S.fxEmitter:get_transform().position = pos
     local pe = S.fxEmitter:get_particle_emitter()
@@ -774,9 +962,9 @@ local function damagePig(pig, dmg, knockDir)
     spawnBurstAt(ptf.position + Vec3(0, 0.5, 0), Vec4(1.0, 0.35, 0.35, 1.0), Vec4(0.9, 0.2, 0.2, 0.0), 12)
     if pig.hp <= 0 then
         spawnBurstAt(ptf.position + Vec3(0, 0.5, 0), Vec4(1.0, 0.92, 0.88, 1.0), Vec4(0.8, 0.8, 0.8, 0.0), 22)
+        spawnDroppedItem(ptf.position + Vec3(0, 0.5, 0), "porkchop", 2)
         World.destroy_entity(pig.entity)
         pig.dead = true
-        addItem("porkchop", 2)
         setNotice(tr("notice.defeated_pig"), 2.5)
     end
 end
@@ -850,6 +1038,7 @@ local function handleRightClickUse(eyePos, lookDir)
             local id = Voxel.get_block(bx, by, bz)
             if id == B.WATER or id == B.LAVA then
                 Voxel.set_block(bx, by, bz, B.AIR)
+                wakeNeighborFluids(bx, by, bz)
                 S.terrainVer = (S.terrainVer or 0) + 1
                 Voxel.sync_to_world()
                 consumeItem(S.selectedSlot, 1)
@@ -876,8 +1065,9 @@ local function handleRightClickUse(eyePos, lookDir)
 
     if def.cat == "fluid" then
         Voxel.set_block_state(px, py, pz, def.fluid, 0)
-        Voxel.schedule_tick(px, py, pz, 1, "fluid")
+        Voxel.schedule_tick(px, py, pz, (def.fluid == B.LAVA) and 3 or 1, "fluid")
         Voxel.step_fluid(px, py, pz)
+        wakeNeighborFluids(px, py, pz)
         S.terrainVer = (S.terrainVer or 0) + 1
         Voxel.sync_to_world()
         S.slots[S.selectedSlot] = { id = "bucket", count = 1 }
@@ -887,6 +1077,7 @@ local function handleRightClickUse(eyePos, lookDir)
         local below = Voxel.get_block(px, py - 1, pz)
         if below == B.GRASS or below == B.DIRT or below == B.SNOW_GRASS then
             Voxel.set_block(px, py, pz, def.block)
+            wakeNeighborFluids(px, py, pz)
             S.terrainVer = (S.terrainVer or 0) + 1
             Voxel.sync_to_world()
             consumeItem(S.selectedSlot, 1)
@@ -898,6 +1089,7 @@ local function handleRightClickUse(eyePos, lookDir)
         end
     elseif (def.cat == "block" or def.cat == "light") and def.block then
         Voxel.set_block(px, py, pz, def.block)
+        wakeNeighborFluids(px, py, pz)
         S.terrainVer = (S.terrainVer or 0) + 1
         Voxel.sync_to_world()
         consumeItem(S.selectedSlot, 1)
@@ -976,6 +1168,13 @@ local function drawHudAndInventory(leftClickJustPressed, pPos)
 
     local setBtnW, setBtnH = 128, 30
     local setBtnX, setBtnY = W - setBtnW - 14, 14
+    local fpsBoxX, fpsBoxY, fpsBoxW, fpsBoxH = setBtnX, setBtnY + setBtnH + 6, setBtnW, 26
+    local fpsVal = S.fpsDisplay or 0.0
+    local frameMsVal = S.frameMsDisplay or 0.0
+    local fpsStr = string.format("FPS: %d (%.1fms)", math.floor(fpsVal + 0.5), frameMsVal)
+    local fpsTw = UI.measure_text(fpsStr, 12).x
+    local fpsCol = (fpsVal >= 55.0) and Vec4(0.45, 0.95, 0.52, 1.0)
+        or ((fpsVal >= 30.0) and Vec4(0.98, 0.82, 0.30, 1.0) or Vec4(0.96, 0.38, 0.34, 1.0))
     local setBtnHov = (not Input.is_cursor_locked()) and UI.hit_test_rect(mpos, Vec2(setBtnX, setBtnY), Vec2(setBtnW, setBtnH))
     local setBtnBg = S.settingsOpen and Vec4(0.28, 0.48, 0.34, 0.94) or (setBtnHov and Vec4(0.26, 0.28, 0.34, 0.92) or Vec4(0.12, 0.13, 0.16, 0.82))
     local setLabel = tr("hud.settings_btn")
@@ -1007,9 +1206,10 @@ local function drawHudAndInventory(leftClickJustPressed, pPos)
     local tip = tr("hud.hotkey_bar")
     local tipW = measureCached(tip, 12)
 
-    -- Pass 1 (Rects): 状态牌 / 设置按钮 / 准星与进度条 / 快捷栏底座 / 9 格框线 / 提示条
+    -- Pass 1 (Rects): 状态牌 / 设置按钮 / 右上角实时帧率牌 / 准星与进度条 / 快捷栏底座 / 9 格框线 / 提示条
     drawMcBevelBox(14, 14, 344, 56, MC_COL.hudBg, MC_COL.hudLight, MC_COL.hudDark)
     drawMcBevelBox(setBtnX, setBtnY, setBtnW, setBtnH, setBtnBg, Vec4(0.55, 0.58, 0.62, 0.9), Vec4(0.06, 0.06, 0.08, 0.95))
+    drawMcBevelBox(fpsBoxX, fpsBoxY, fpsBoxW, fpsBoxH, MC_COL.hudBg, MC_COL.hudLight, MC_COL.hudDark)
     if not uiBlocking then
         UI.draw_crosshair(Vec2(cx, cy), 4.0, 8.0, 2.0, Vec4(1.0, 1.0, 1.0, 0.88))
         if S.mineProgress > 0.02 then
@@ -1048,6 +1248,7 @@ local function drawHudAndInventory(leftClickJustPressed, pPos)
     UI.draw_text(topStr, Vec2(48, 22), 14, Vec4(0.96, 0.96, 0.92, 1.0))
     UI.draw_text(botStr, Vec2(48, 44), 13, Vec4(0.76, 0.88, 0.98, 1.0))
     UI.draw_text(setLabel, Vec2(setBtnX + (setBtnW - setTw) * 0.5, setBtnY + 8), 13, Vec4(0.96, 0.96, 0.96, 1.0))
+    UI.draw_text(fpsStr, Vec2(fpsBoxX + (fpsBoxW - fpsTw) * 0.5, fpsBoxY + 7), 12, fpsCol)
     for i = 1, 9 do
         drawMcSlotCount(S.slots[i], barX + 4 + (i - 1) * slotSize, barY, slotSize)
     end
@@ -1314,6 +1515,19 @@ end
 
 function M:on_update(dt)
     S.simFrame = S.simFrame + 1
+    if dt > 0.0 then
+        S.fpsAccumTime = (S.fpsAccumTime or 0.0) + dt
+        S.fpsAccumFrames = (S.fpsAccumFrames or 0) + 1
+        if (S.fpsDisplay or 0.0) <= 0.0 then
+            S.fpsDisplay = 1.0 / dt
+            S.frameMsDisplay = dt * 1000.0
+        elseif S.fpsAccumTime >= 0.25 then
+            S.fpsDisplay = S.fpsAccumFrames / S.fpsAccumTime
+            S.frameMsDisplay = (S.fpsAccumTime / S.fpsAccumFrames) * 1000.0
+            S.fpsAccumTime = 0.0
+            S.fpsAccumFrames = 0
+        end
+    end
     if S.noticeTimer > 0.0 then S.noticeTimer = math.max(0.0, S.noticeTimer - dt) end
 
     -- 热键切换：背包(E)、设置/语言(O)、下雨(R)、昼夜(T)、四季(Y)、数字键 1..9、滚轮
@@ -1375,11 +1589,57 @@ function M:on_update(dt)
     end
 
     local pPos = S.player:get_transform().position
+    -- 无限世界流式区块加载与卸载 + 极端虚空坠落保底
+    updateInfiniteChunks(pPos)
+    if pPos.y < -16.0 then
+        local safeY = math.max(19.2, Voxel.get_top_solid(math.floor(pPos.x), math.floor(pPos.z)) + 1.5)
+        pPos = Vec3(pPos.x, safeY, pPos.z)
+        Physics.teleport_character(S.player, pPos)
+    end
+
+    local cc = S.player:get_character_controller()
+    local nowT = Time.elapsed_time()
+
+    -- 双击 W 疾跑、按 C 下蹲、双击空格起飞/降落
+    if not uiBlocking then
+        if Input.is_key_pressed(Key.W) then
+            if (nowT - S.lastWPressTime) <= 0.32 then
+                S.isSprinting = true
+            end
+            S.lastWPressTime = nowT
+        end
+        if not Input.is_key_down(Key.W) then
+            S.isSprinting = false
+        end
+
+        if Input.is_key_pressed(Key.Space) then
+            if (nowT - S.lastSpacePressTime) <= 0.32 then
+                S.isFlying = not S.isFlying
+                S.lastSpacePressTime = -10.0
+                if S.isFlying then
+                    S.isCrouching = false
+                    Physics.set_character_stance(S.player, CharacterStance.Standing)
+                    setNotice("Flight: ON (Space=Up, C/Shift=Down)", 1.6)
+                else
+                    setNotice("Flight: OFF", 1.2)
+                end
+            else
+                S.lastSpacePressTime = nowT
+            end
+        end
+
+        if not S.isFlying and Input.is_key_pressed(Key.C) then
+            S.isCrouching = not S.isCrouching
+            if S.isCrouching then S.isSprinting = false end
+        end
+    else
+        S.isSprinting = false
+    end
+
     local yr = math.rad(S.yawDeg)
     local fwdXZ = Vec3(-math.sin(yr), 0.0, -math.cos(yr)):normalize()
     local rightXZ = Vec3(math.cos(yr), 0.0, -math.sin(yr)):normalize()
 
-    local cc = S.player:get_character_controller()
     local moveDir = Vec3(0, 0, 0)
     if not uiBlocking then
         if Input.is_key_down(Key.W) then moveDir = moveDir + fwdXZ end
@@ -1391,16 +1651,37 @@ function M:on_update(dt)
 
     -- 检测玩家所在方块是否在水或岩浆中
     local feetBlock = Voxel.get_block(math.floor(pPos.x), math.floor(pPos.y + 0.35), math.floor(pPos.z))
-    if feetBlock == B.WATER then
+    local sneaking = (not S.isFlying) and (S.isCrouching or ((not uiBlocking) and Input.is_key_down(Key.LeftShift)))
+    if sneaking then S.isSprinting = false end
+
+    if S.isFlying then
+        cc.movement_mode = CharacterMovementMode.Flying
+        cc.sneak_edge_clamp = false
+        Physics.set_character_stance(S.player, CharacterStance.Standing)
+        local flySpd = S.isSprinting and 14.5 or 9.5
+        local flyVy = 0.0
+        if not uiBlocking then
+            if Input.is_key_down(Key.Space) then flyVy = 6.5
+            elseif Input.is_key_down(Key.C) or Input.is_key_down(Key.LeftShift) then flyVy = -6.5 end
+        end
+        if cc.is_grounded and flyVy < -0.1 then
+            S.isFlying = false
+        end
+        Physics.move_character(S.player, Vec3(moveDir.x * flySpd, flyVy, moveDir.z * flySpd), false)
+    elseif feetBlock == B.WATER then
         cc.movement_mode = CharacterMovementMode.Swimming
-        cc.desired_vertical_velocity = Input.is_key_down(Key.Space) and 3.4 or -0.45
+        cc.sneak_edge_clamp = false
+        Physics.set_character_stance(S.player, CharacterStance.Swimming)
+        local swimVy = (not uiBlocking and Input.is_key_down(Key.Space)) and 3.8 or -0.55
+        Physics.move_character(S.player, Vec3(moveDir.x * 4.4, swimVy, moveDir.z * 4.4), false)
     else
         cc.movement_mode = CharacterMovementMode.Walking
+        cc.sneak_edge_clamp = sneaking
+        Physics.set_character_stance(S.player, sneaking and CharacterStance.Crouching or CharacterStance.Standing)
+        local moveSpeed = sneaking and 2.4 or (S.isSprinting and 8.2 or 5.4)
+        local jumpReq = (not uiBlocking) and Input.is_key_down(Key.Space)
+        Physics.move_character(S.player, moveDir * moveSpeed, jumpReq)
     end
-    cc.sneak_edge_clamp = Input.is_key_down(Key.LeftShift)
-    local moveSpeed = cc.sneak_edge_clamp and 2.5 or 5.4
-    local jumpReq = (not uiBlocking) and Input.is_key_down(Key.Space) and (feetBlock ~= B.WATER)
-    Physics.move_character(S.player, moveDir * moveSpeed, jumpReq)
 
     if feetBlock == B.LAVA then
         S.lavaTickTimer = S.lavaTickTimer + dt
@@ -1428,13 +1709,16 @@ function M:on_update(dt)
         if S.hungerTimer > 28.0 and S.hunger > 0 then S.hungerTimer = 0.0; S.hunger = S.hunger - 1 end
     end
 
-    -- 更新主相机位姿（第一人称眼高）与弓拉满 FOV 缩放
-    local eyePos = pPos + Vec3(0, 1.56, 0)
+    -- 更新主相机位姿（下蹲平滑降眼高）与弓/疾跑 FOV 缩放
+    local targetEye = sneaking and 1.12 or 1.56
+    S.eyeHeight = lerp(S.eyeHeight, targetEye, clamp(dt * 12.0, 0.0, 1.0))
+    local eyePos = pPos + Vec3(0, S.eyeHeight, 0)
     local lookDir = getLookDirection()
     S.cam:get_transform().position = eyePos
     S.cam:get_transform():set_euler_deg(Vec3(S.pitchDeg, S.yawDeg, 0.0))
     local camComp = S.cam:get_camera()
-    camComp.fov = lerp(camComp.fov, S.bowCharging and (72.0 - S.bowCharge * 12.0) or 72.0, clamp(dt * 10.0, 0.0, 1.0))
+    local targetFov = S.bowCharging and (72.0 - S.bowCharge * 12.0) or (S.isSprinting and 82.0 or 72.0)
+    camComp.fov = lerp(camComp.fov, targetFov, clamp(dt * 10.0, 0.0, 1.0))
 
     -- 鼠标左键与右键玩法分发（剑 / 弓 / 镐 / 建筑块 / 火把 / 桶 / 猪排 / 树苗）
     local leftClick = Input.is_mouse_pressed(Mouse.Left)
@@ -1457,10 +1741,16 @@ function M:on_update(dt)
                 S.swingTimer = (S.swingTimer <= 0.0) and S.swingDuration or S.swingTimer
                 if S.mineProgress >= 1.0 then
                     Voxel.set_block(hit.block_x, hit.block_y, hit.block_z, B.AIR)
+                    wakeNeighborFluids(hit.block_x, hit.block_y, hit.block_z)
                     S.terrainVer = (S.terrainVer or 0) + 1
                     Voxel.sync_to_world()
                     local drop = BLOCK_TO_ITEM[hit.block_id]
-                    if drop then addItem(drop, 1) end
+                    if not drop and (hit.block_id == B.OAK_LEAVES or hit.block_id == B.SPRUCE_LEAVES) and math.random() < 0.25 then
+                        drop = "oak_sapling"
+                    end
+                    if drop then
+                        spawnDroppedItem(Vec3(hit.block_x + 0.5, hit.block_y + 0.45, hit.block_z + 0.5), drop, 1)
+                    end
                     spawnBurstAt(Vec3(hit.block_x + 0.5, hit.block_y + 0.5, hit.block_z + 0.5),
                                  Vec4(0.68, 0.66, 0.62, 1.0), Vec4(0.35, 0.35, 0.35, 0.0), 14)
                     sfx("break", 0.85)
@@ -1560,11 +1850,12 @@ function M:on_update(dt)
         end
     end
 
-    -- 流体定期推演
+    -- 推进掉落物物理、堆叠与磁吸拾取 + 流体定期推演
+    updateDroppedItems(dt, pPos)
     S.fluidTickTimer = S.fluidTickTimer + dt
-    if S.fluidTickTimer >= 0.45 then
+    if S.fluidTickTimer >= 0.18 then
         S.fluidTickTimer = 0.0
-        Voxel.step_tick(2)
+        Voxel.step_tick(0)
     end
 
     -- 笨拙简单的测试猪 AI：漫步/发呆/遇障碍转头/受击乱窜
@@ -1600,7 +1891,8 @@ function M:on_update(dt)
                 local bx, by, bz = math.floor(nx), math.floor(pp.y + 0.1), math.floor(nz)
                 local ahead = Voxel.get_block(bx, by, bz)
                 local aheadUp = Voxel.get_block(bx, by + 1, bz)
-                if ahead == B.WATER or ahead == B.LAVA or (math.abs(nx) > 38 or math.abs(nz) > 38) then
+                local chunkLoaded = Voxel.has_chunk(math.floor(nx / 16.0), math.floor(nz / 16.0))
+                if not chunkLoaded or ahead == B.WATER or ahead == B.LAVA then
                     pig.yaw = pig.yaw + 2.2
                 elseif ahead ~= B.AIR and aheadUp == B.AIR then
                     pp = Vec3(nx, by + 1.0, nz)
