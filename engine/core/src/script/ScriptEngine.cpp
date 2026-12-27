@@ -1101,6 +1101,48 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
     voxMod["update_streaming"] = [this](const Vec3& pos, int loadR, int unloadR, sol::optional<std::uint32_t> seed, sol::optional<int> maxNewChunks, sol::optional<bool> strictCircle) {
         if (m_ctx.voxels) m_ctx.voxels->UpdateStreaming(pos, loadR, unloadR, seed.value_or(1337u), m_ctx.world, maxNewChunks.value_or(0), strictCircle.value_or(false));
     };
+    voxMod["update_streaming_async"] = [this](const Vec3& pos, int loadR, int unloadR, sol::optional<std::uint32_t> seed, sol::optional<int> maxCommitPerFrame, sol::optional<bool> strictCircle) {
+        if (m_ctx.voxels) m_ctx.voxels->UpdateStreamingAsync(pos, loadR, unloadR, seed.value_or(1337u), m_ctx.world, maxCommitPerFrame.value_or(1), strictCircle.value_or(false));
+    };
+    voxMod["set_terrain_profile"] = [this](sol::table tbl) {
+        if (!m_ctx.voxels) return;
+        VoxelTerrainProfile p;
+        p.enabled = true;
+        p.seaLevel = tbl.get_or("sea_level", 14);
+        p.baseHeight = tbl.get_or("base_height", 16.5f);
+        p.hillAmp = tbl.get_or("hill_amp", 7.5f);
+        p.ridgeAmp = tbl.get_or("ridge_amp", 13.0f);
+        p.glacierStartZ = tbl.get_or("glacier_start_z", -12.0f);
+        p.spawnClearX = tbl.get_or("spawn_clear_x", 0);
+        p.spawnClearZ = tbl.get_or("spawn_clear_z", 12);
+        p.spawnClearY = tbl.get_or("spawn_clear_y", 18);
+        p.spawnClearRadius = tbl.get_or("spawn_clear_radius", 2);
+        auto getBid = [&](const char* k, BlockId def) {
+            return static_cast<BlockId>(tbl.get_or(k, static_cast<int>(def)));
+        };
+        p.bedrock = getBid("bedrock", 32);
+        p.stone = getBid("stone", 3);
+        p.dirt = getBid("dirt", 2);
+        p.grass = getBid("grass", 1);
+        p.sand = getBid("sand", 7);
+        p.water = getBid("water", 8);
+        p.lava = getBid("lava", 13);
+        p.obsidian = getBid("obsidian", 14);
+        p.coalOre = getBid("coal_ore", 10);
+        p.ironOre = getBid("iron_ore", 11);
+        p.oakLog = getBid("oak_log", 5);
+        p.oakLeaves = getBid("oak_leaves", 6);
+        p.spruceLeaves = getBid("spruce_leaves", 31);
+        p.tallGrass = getBid("tall_grass", 19);
+        p.redFlower = getBid("red_flower", 25);
+        p.yellowFlower = getBid("yellow_flower", 26);
+        p.snowLayer = getBid("snow_layer", 24);
+        p.snowBlock = getBid("snow_block", 29);
+        p.glacierIce = getBid("glacier_ice", 27);
+        p.blueIce = getBid("blue_ice", 28);
+        p.torch = getBid("torch", 18);
+        m_ctx.voxels->SetTerrainProfile(p);
+    };
     voxMod["has_chunk"] = [this](int cx, int cz) {
         return m_ctx.voxels && m_ctx.voxels->HasChunk(cx, cz);
     };

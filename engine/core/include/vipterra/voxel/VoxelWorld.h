@@ -16,12 +16,14 @@
 #include "vipterra/ecs/World.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace vipterra {
@@ -389,9 +391,45 @@ struct VoxelTickResult {
     std::vector<IVec3> redstoneUpdated;
 };
 
+struct VoxelTerrainProfile {
+    bool enabled = false;
+    int seaLevel = 14;
+    float baseHeight = 16.5f;
+    float hillAmp = 7.5f;
+    float ridgeAmp = 13.0f;
+    float glacierStartZ = -12.0f;
+    int spawnClearX = 0;
+    int spawnClearZ = 12;
+    int spawnClearY = 18;
+    int spawnClearRadius = 2;
+
+    BlockId bedrock = 32;
+    BlockId stone = 3;
+    BlockId dirt = 2;
+    BlockId grass = 1;
+    BlockId sand = 7;
+    BlockId water = 8;
+    BlockId lava = 13;
+    BlockId obsidian = 14;
+    BlockId coalOre = 10;
+    BlockId ironOre = 11;
+    BlockId oakLog = 5;
+    BlockId oakLeaves = 6;
+    BlockId spruceLeaves = 31;
+    BlockId tallGrass = 19;
+    BlockId redFlower = 25;
+    BlockId yellowFlower = 26;
+    BlockId snowLayer = 24;
+    BlockId snowBlock = 29;
+    BlockId glacierIce = 27;
+    BlockId blueIce = 28;
+    BlockId torch = 18;
+};
+
 class VoxelWorld {
 public:
     VoxelWorld();
+    ~VoxelWorld();
 
     /// 注册默认基础方块（0..12 向后兼容 + 13..24 流体/黑曜石/非立方体/红石基础方块）
     void RegisterDefaultBlocks();
@@ -460,6 +498,10 @@ public:
     void SetSkyLightMultiplier(float mult01);
     float GetSkyLightMultiplier() const noexcept { return m_skyLightMultiplier; }
 
+    /// 配置与查询 C++ 原生多群系地形生成器参数（供异步流式区块直接复用，零脚本 FFI 开销）
+    void SetTerrainProfile(const VoxelTerrainProfile& profile);
+    const VoxelTerrainProfile& GetTerrainProfile() const noexcept { return m_terrainProfile; }
+
     /// 生成程序化生物群系体素地形（山地 fBm + 4×4×4 晶格 3D 洞穴 + 矿脉 + 水体 + 树木）
     void GenerateChunkTerrain(int cx, int cz, std::uint32_t seed = 1337u);
 
@@ -476,6 +518,17 @@ public:
         std::uint32_t seed = 1337u,
         World* ecsWorld = nullptr,
         int maxNewChunks = 0,
+        bool strictCircle = false
+    );
+
+    /// 异步非阻塞流式加载/卸载：近身 1 环即时保底碰撞，外环后台 JobSystem 生成并在主线程每帧限额提交
+    void UpdateStreamingAsync(
+        const Vec3& viewerPos,
+        int loadRadiusChunks,
+        int unloadRadiusChunks,
+        std::uint32_t seed = 1337u,
+        World* ecsWorld = nullptr,
+        int maxCommitPerFrame = 1,
         bool strictCircle = false
     );
 
@@ -585,6 +638,7 @@ private:
     static std::uint64_t PackChunkKey(int cx, int cz) noexcept;
 
     void GenerateChunkTerrainInto(VoxelChunk& ch, std::uint32_t seed) const;
+    void CancelAndDrainAsyncChunks();
     void DestroyChunkEntities(VoxelChunk& ch, World* ecsWorld);
     void MarkChunkRingDirty(int cx, int cz) noexcept;
     void UpdateRedstoneIndex(VoxelChunk& ch, std::uint32_t localIdx, BlockId oldId, BlockId newId);
@@ -631,6 +685,18 @@ private:
     SceneRenderer* m_cleanupRenderer = nullptr;
     int m_atlasCols = 4;
     int m_atlasRows = 4;
+
+    VoxelTerrainProfile m_terrainProfile;
+    struct AsyncReadyChunk {
+        int dimension = 0;
+        std::uint64_t generation = 0;
+        std::unique_ptr<VoxelChunk> chunk;
+    };
+    mutable std::mutex m_asyncMutex;
+    std::unordered_set<std::uint64_t> m_inFlightAsyncKeys;
+    std::vector<AsyncReadyChunk> m_readyAsyncChunks;
+    std::atomic<int> m_inFlightAsyncJobs{0};
+    std::atomic<std::uint64_t> m_asyncGeneration{1};
 };
 
 } // namespace vipterra

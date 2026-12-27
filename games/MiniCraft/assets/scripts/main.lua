@@ -367,220 +367,22 @@ local function getBiomeAt(wx, wz)
     return "PLAINS"
 end
 
-local function generateMiniCraftChunk(cx, cz)
-    local SEA = 14
-    local topYMap = {}
-    local topIdMap = {}
-    local baseX = cx * 16
-    local baseZ = cz * 16
-
-    for lz = 0, 15 do
-        for lx = 0, 15 do
-            local wx = baseX + lx
-            local wz = baseZ + lz
-            Voxel.set_block(wx, 0, wz, B.BEDROCK)
-
-            local hills = Noise.fbm2d(wx * 0.032, wz * 0.032, 4, 2.0, 0.5, 101) * 7.5
-            local ridge = math.max(0.0, Noise.ridged3d(wx * 0.045, 0.5, wz * 0.045, 3, 2.0, 0.5, 202))
-            local lakeDist = math.sqrt((wx + 6) * (wx + 6) + (wz - 2) * (wz - 2))
-            local lakeDip = (lakeDist < 12.5) and ((1.0 - lakeDist / 12.5) * 6.5) or 0.0
-            local glacierFactor = clamp((-wz - 10) / 14.0, 0.0, 1.0)
-            local spire = glacierFactor * (4.0 + ridge * 13.0)
-
-            local volDist = math.sqrt((wx - 13) * (wx - 13) + (wz + 1) * (wz + 1))
-            local h = math.floor(clamp(16.5 + hills - lakeDip + spire, 5, 42))
-
-            local inVolcano = (volDist < 5.8)
-            if inVolcano then
-                h = math.floor(clamp(12.0 + volDist * 0.55, 11, 16))
-            elseif volDist < 7.8 then
-                h = math.max(h, 17)
-            end
-
-            local isGlacier = (wz < -12) or (wz < -8 and (wx + Noise.perlin2d(wx * 0.15, wz * 0.15, 7) * 5.0) > 4.0)
-            if isGlacier then
-                Voxel.set_biome(wx, wz, 2)
-            elseif inVolcano then
-                Voxel.set_biome(wx, wz, 3)
-            else
-                Voxel.set_biome(wx, wz, 0)
-            end
-
-            local colTopY = 0
-            local colTopId = B.BEDROCK
-
-            local stoneTop = math.min(h, h - 4)
-            if stoneTop >= 1 then
-                Voxel.fill_column(wx, wz, 1, stoneTop, B.STONE)
-                for y = 1, stoneTop do
-                    local ore = Noise.perlin3d(wx * 0.25, y * 0.25, wz * 0.25, 505)
-                    if ore > 0.44 then
-                        Voxel.set_block(wx, y, wz, (y < 10) and B.IRON_ORE or B.COAL_ORE)
-                    end
-                end
-                colTopY = stoneTop
-                colTopId = B.STONE
-            end
-
-            for y = math.max(1, h - 3), h do
-                local id = B.STONE
-                if y == h then
-                    if inVolcano or volDist < 7.0 then
-                        id = ((wx * 7 + wz * 3) % 5 == 0) and B.OBSIDIAN or B.STONE
-                    elseif isGlacier then
-                        if h >= 24 or ridge > 0.46 then
-                            id = B.BLUE_ICE
-                        elseif h <= SEA + 1 then
-                            id = B.GLACIER_ICE
-                        else
-                            id = B.SNOW_BLOCK
-                        end
-                    elseif h <= SEA + 1 then
-                        id = B.SAND
-                    else
-                        id = B.GRASS
-                    end
-                else
-                    if isGlacier then
-                        id = (h >= 24) and B.BLUE_ICE or B.SNOW_BLOCK
-                    elseif h <= SEA + 1 then
-                        id = B.SAND
-                    elseif not inVolcano and volDist >= 9.0 then
-                        id = B.DIRT
-                    end
-                end
-                Voxel.set_block(wx, y, wz, id)
-                colTopY = y
-                colTopId = id
-            end
-
-            local topLimit = inVolcano and math.max(h, 14) or math.max(h, SEA)
-            if topLimit > h then
-                if inVolcano then
-                    Voxel.fill_column(wx, wz, h + 1, topLimit, B.LAVA)
-                    colTopY = topLimit
-                    colTopId = B.LAVA
-                elseif isGlacier then
-                    if SEA - 1 >= h + 1 then
-                        Voxel.fill_column(wx, wz, h + 1, SEA - 1, B.WATER)
-                    end
-                    Voxel.set_block(wx, SEA, wz, B.GLACIER_ICE)
-                    colTopY = SEA
-                    colTopId = B.GLACIER_ICE
-                else
-                    Voxel.fill_column(wx, wz, h + 1, SEA, B.WATER)
-                    colTopY = SEA
-                    colTopId = B.WATER
-                end
-            end
-
-            if math.abs(wx) <= 2 and math.abs(wz - 12) <= 2 then
-                Voxel.fill_column(wx, wz, 1, 14, B.STONE)
-                Voxel.fill_column(wx, wz, 15, 17, B.DIRT)
-                Voxel.set_block(wx, 18, wz, B.GRASS)
-                Voxel.fill_column(wx, wz, 19, 30, B.AIR)
-                colTopY = 18
-                colTopId = B.GRASS
-            end
-
-            local mk = lz * 16 + lx + 1
-            topYMap[mk] = colTopY
-            topIdMap[mk] = colTopId
-        end
-    end
-
-    -- 区块内植被装饰（限制树干距离区块边缘 >= 2 格避免跨未生成区块截断）
-    for lz = 0, 15 do
-        for lx = 0, 15 do
-            local wx = baseX + lx
-            local wz = baseZ + lz
-            if not (math.abs(wx) <= 3 and math.abs(wz - 12) <= 3) then
-                local mk = lz * 16 + lx + 1
-                local topY = topYMap[mk] or 0
-                local topId = topIdMap[mk] or B.AIR
-                local r = Noise.cellular2d(wx * 0.23, wz * 0.23, 808)
-                local rnd = math.abs(Noise.perlin2d(wx * 0.71, wz * 0.67, 909))
-
-                if topId == B.GRASS then
-                    if lx >= 2 and lx <= 13 and lz >= 2 and lz <= 13 and r < 0.045 then
-                        placeOakTree(wx, topY, wz)
-                    elseif rnd > 0.56 then
-                        Voxel.set_block(wx, topY + 1, wz, B.TALL_GRASS)
-                    elseif rnd > 0.44 and ((wx * 13 + wz * 7) % 11 == 0) then
-                        Voxel.set_block(wx, topY + 1, wz, B.RED_FLOWER)
-                    elseif rnd > 0.40 and ((wx * 5 + wz * 17) % 13 == 0) then
-                        Voxel.set_block(wx, topY + 1, wz, B.YELLOW_FLOWER)
-                    end
-                elseif topId == B.SNOW_BLOCK then
-                    if lx >= 2 and lx <= 13 and lz >= 2 and lz <= 13 and r < 0.035 and topY < 26 then
-                        placeSpruceTree(wx, topY, wz)
-                    elseif rnd > 0.48 then
-                        Voxel.set_block_state(wx, topY + 1, wz, B.SNOW_LAYER, math.floor(rnd * 3))
-                    end
-                end
-            end
-        end
-    end
-
-    if cx == 0 and cz == 0 then
-        Voxel.set_block(2, 19, 10, B.TORCH)
-    elseif cx == -1 and cz == 0 then
-        Voxel.set_block(-2, 19, 10, B.TORCH)
-    end
-end
-
 local function buildWorldTerrain()
     Voxel.clear()
     Voxel.set_persistence_dir("project://saves/world_chunks")
-    Voxel.begin_bulk_edit()
-    for cz = -2, 2 do
-        for cx = -2, 2 do
-            if not Voxel.try_restore_chunk(cx, cz) then
-                generateMiniCraftChunk(cx, cz)
-            end
-        end
-    end
+    Voxel.set_terrain_profile({
+        sea_level = 14, base_height = 16.5, hill_amp = 7.5, ridge_amp = 13.0, glacier_start_z = -12.0,
+        spawn_clear_x = 0, spawn_clear_z = 12, spawn_clear_y = 18, spawn_clear_radius = 2,
+        bedrock = B.BEDROCK, stone = B.STONE, dirt = B.DIRT, grass = B.GRASS, sand = B.SAND,
+        water = B.WATER, lava = B.LAVA, obsidian = B.OBSIDIAN, coal_ore = B.COAL_ORE, iron_ore = B.IRON_ORE,
+        oak_log = B.OAK_LOG, oak_leaves = B.OAK_LEAVES, spruce_leaves = B.SPRUCE_LEAVES,
+        tall_grass = B.TALL_GRASS, red_flower = B.RED_FLOWER, yellow_flower = B.YELLOW_FLOWER,
+        snow_layer = B.SNOW_LAYER, snow_block = B.SNOW_BLOCK, glacier_ice = B.GLACIER_ICE,
+        blue_ice = B.BLUE_ICE, torch = B.TORCH
+    })
+    Voxel.update_streaming(Vec3(0.5, 19.2, 12.5), 3, 6, 2026, 0, false)
     S.terrainVer = (S.terrainVer or 0) + 1
-    Voxel.end_bulk_edit(true)
     Voxel.sync_to_world()
-end
-
-local function updateInfiniteChunks(pPos)
-    local pcx = math.floor(pPos.x / 16.0)
-    local pcz = math.floor(pPos.z / 16.0)
-    Voxel.unload_distant_chunks(pPos, 6)
-
-    local LOAD_R = 3
-    local missing = {}
-    for dz = -LOAD_R, LOAD_R do
-        for dx = -LOAD_R, LOAD_R do
-            local cx = pcx + dx
-            local cz = pcz + dz
-            if not Voxel.has_chunk(cx, cz) then
-                local cheb = math.max(math.abs(dx), math.abs(dz))
-                table.insert(missing, { cx = cx, cz = cz, cheb = cheb, d2 = dx * dx + dz * dz })
-            end
-        end
-    end
-    if #missing == 0 then return end
-
-    table.sort(missing, function(a, b) return a.d2 < b.d2 end)
-    local outerBudget = 2
-    local anyCreated = false
-    for _, m in ipairs(missing) do
-        if m.cheb <= 1 or outerBudget > 0 then
-            if m.cheb > 1 then outerBudget = outerBudget - 1 end
-            if not Voxel.try_restore_chunk(m.cx, m.cz) then
-                generateMiniCraftChunk(m.cx, m.cz)
-                Voxel.recompute_chunk_lighting(m.cx, m.cz)
-            end
-            anyCreated = true
-        end
-    end
-    if anyCreated then
-        S.terrainVer = (S.terrainVer or 0) + 1
-        Voxel.sync_to_world(4, pPos)
-    end
 end
 
 -- =============================================================================
@@ -1589,8 +1391,8 @@ function M:on_update(dt)
     end
 
     local pPos = S.player:get_transform().position
-    -- 无限世界流式区块加载与卸载 + 极端虚空坠落保底
-    updateInfiniteChunks(pPos)
+    -- 后台异步流式加载（近身 1 环即时保底，外环 JobSystem 后台生成、每帧限额 1 块提交）
+    Voxel.update_streaming_async(pPos, 4, 6, 2026, 1, false)
     if pPos.y < -16.0 then
         local safeY = math.max(19.2, Voxel.get_top_solid(math.floor(pPos.x), math.floor(pPos.z)) + 1.5)
         pPos = Vec3(pPos.x, safeY, pPos.z)
@@ -1932,7 +1734,7 @@ function M:on_update(dt)
     end
 
     updateEnvironmentAndWeather(dt)
-    Voxel.sync_to_world()
+    Voxel.sync_to_world(1, pPos)
     drawHudAndInventory(leftClick, pPos)
 
     -- 自动化离屏视觉检查钩子（仅当外部显式注入 MINICRAFT_CAPTURE_DIR 环境变量时触发）

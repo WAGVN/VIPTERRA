@@ -661,3 +661,61 @@ TEST_CASE("VOX-FLUID-STREAM: 水/岩浆多步流动与断源排空 + 无限流�
     CHECK(voxels.GetBlock(2, 10, 2) == 15);
     std::filesystem::remove_all(persistDir, ec);
 }
+
+TEST_CASE("VOX-ASYNC-STREAM: 后台异步流式生成与单帧限流同步无掉帧、不穿地且析构安全") {
+    using namespace vipterra;
+
+    AssetManager assets;
+    World world;
+    PhysicsWorld physics;
+    REQUIRE(physics.Initialize(nullptr, &assets));
+
+    VoxelWorld voxels;
+    voxels.BuildDefaultAtlas(assets, nullptr);
+    VoxelTerrainProfile prof;
+    prof.enabled = true;
+    voxels.SetTerrainProfile(prof);
+
+    const Vec3 spawnPos(0.5f, 19.2f, 12.5f);
+    voxels.UpdateStreaming(spawnPos, 3, 6, 2026u, &world, 0, false);
+    voxels.SyncToWorld(world, assets, nullptr, &physics);
+
+    Entity player = world.CreateEntity("Player");
+    world.GetComponent<TransformComponent>(player)->position = spawnPos;
+    auto& cc = world.AddComponent<CharacterControllerComponent>(player);
+    cc.radius = 0.32f;
+    cc.standingHeight = 1.75f;
+    physics.SyncBodies(world);
+    REQUIRE(physics.TeleportCharacter(world, player, spawnPos));
+
+    std::vector<double> frameMs;
+    frameMs.reserve(180);
+    for (int f = 0; f < 180; ++f) {
+        const Vec3 pos = world.GetComponent<TransformComponent>(player)->position;
+        const auto t0 = std::chrono::steady_clock::now();
+        voxels.UpdateStreamingAsync(pos, 4, 6, 2026u, &world, 1, false);
+        voxels.SyncToWorld(world, assets, nullptr, &physics, 1, &pos);
+        const auto t1 = std::chrono::steady_clock::now();
+        frameMs.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+
+        physics.MoveCharacter(world, player, Vec3(8.2f, 0.0f, -4.0f), false);
+        physics.Step(world, 1.0f / 60.0f);
+
+        const IVec2 pChunk = VoxelWorld::WorldToChunk(
+            static_cast<int>(std::floor(pos.x)), static_cast<int>(std::floor(pos.z))
+        );
+        const VoxelChunk* ch = voxels.GetChunk(pChunk.x, pChunk.y);
+        REQUIRE(ch != nullptr);
+        CHECK(!ch->modifiedByUser);
+        CHECK(pos.y >= 4.0f);
+    }
+
+    std::sort(frameMs.begin(), frameMs.end());
+    const double p95 = frameMs[static_cast<std::size_t>(0.95 * static_cast<double>(frameMs.size() - 1))];
+    const double maxMs = frameMs.back();
+    MESSAGE("VOX-ASYNC-STREAM p95=", p95, " ms, max=", maxMs, " ms");
+    CHECK(p95 < 5.0);
+    CHECK(maxMs < 20.0);
+
+    physics.Shutdown();
+}

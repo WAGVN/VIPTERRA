@@ -671,6 +671,7 @@ void VoxelWorld::MarkChunkRingDirty(int cx, int cz) noexcept {
 
 void VoxelWorld::SetDimension(int dimensionId, World* ecsWorld) {
     if (m_currentDimension == dimensionId) return;
+    CancelAndDrainAsyncChunks();
     if (ecsWorld && m_activeDim) {
         for (auto& kv : m_activeDim->chunks) {
             DestroyChunkEntities(*kv.second, ecsWorld);
@@ -686,6 +687,7 @@ void VoxelWorld::SetDimension(int dimensionId, World* ecsWorld) {
 }
 
 void VoxelWorld::Clear(World* ecsWorld) {
+    CancelAndDrainAsyncChunks();
     auto& dim = CurrentDim();
     for (auto& kv : dim.chunks) {
         DestroyChunkEntities(*kv.second, ecsWorld);
@@ -1482,6 +1484,185 @@ void VoxelWorld::GenerateChunkTerrainInto(VoxelChunk& ch, std::uint32_t seed) co
     if (ch.blockEntities) ch.blockEntities->clear();
     ch.collisionDirty = true;
     ch.lightInitialized = false;
+    ch.modifiedByUser = false;
+
+    if (m_terrainProfile.enabled) {
+        const VoxelTerrainProfile& p = m_terrainProfile;
+        const int baseX = ch.cx * VoxelChunk::kSizeX;
+        const int baseZ = ch.cz * VoxelChunk::kSizeZ;
+        std::array<int, 256> topYMap{};
+        std::array<BlockId, 256> topIdMap{};
+
+        auto clampI = [](int v, int lo, int hi) noexcept { return v < lo ? lo : (v > hi ? hi : v); };
+        auto clampF = [](float v, float lo, float hi) noexcept { return v < lo ? lo : (v > hi ? hi : v); };
+
+        for (int lz = 0; lz < VoxelChunk::kSizeZ; ++lz) {
+            for (int lx = 0; lx < VoxelChunk::kSizeX; ++lx) {
+                const int wx = baseX + lx;
+                const int wz = baseZ + lz;
+                ch.SetBlock(lx, 0, lz, p.bedrock);
+
+                const float hills = Noise::Fbm2D(static_cast<float>(wx) * 0.032f, static_cast<float>(wz) * 0.032f, 4, 2.0f, 0.5f, 101u) * p.hillAmp;
+                const float ridge = std::max(0.0f, Noise::Ridged3D(static_cast<float>(wx) * 0.045f, 0.5f, static_cast<float>(wz) * 0.045f, 3, 2.0f, 0.5f, 202u));
+                const float lakeDist = std::sqrt(static_cast<float>((wx + 6) * (wx + 6) + (wz - 2) * (wz - 2)));
+                const float lakeDip = (lakeDist < 12.5f) ? ((1.0f - lakeDist / 12.5f) * 6.5f) : 0.0f;
+
+                // 近出生点保持原始冰川与火山地貌；远距区块通过低频温度噪声延续无限多群系
+                const float macroTemp = Noise::Fbm2D(static_cast<float>(wx) * 0.0045f, static_cast<float>(wz) * 0.0045f, 2, 2.0f, 0.5f, seed + 313u);
+                const float farBlend = clampF((std::sqrt(static_cast<float>(wx * wx + wz * wz)) - 48.0f) / 32.0f, 0.0f, 1.0f);
+                const float glacierFactor = (farBlend > 0.01f)
+                    ? std::max(clampF((-static_cast<float>(wz) - 10.0f) / 14.0f, 0.0f, 1.0f) * (1.0f - farBlend), clampF((-macroTemp - 0.12f) * 3.0f, 0.0f, 1.0f) * farBlend)
+                    : clampF((-static_cast<float>(wz) - 10.0f) / 14.0f, 0.0f, 1.0f);
+                const float spire = glacierFactor * (4.0f + ridge * p.ridgeAmp);
+
+                const float volDist = std::sqrt(static_cast<float>((wx - 13) * (wx - 13) + (wz + 1) * (wz + 1)));
+                int h = clampI(static_cast<int>(std::floor(p.baseHeight + hills - lakeDip + spire)), 5, 48);
+
+                const bool inVolcano = (volDist < 5.8f);
+                if (inVolcano) {
+                    h = clampI(static_cast<int>(std::floor(12.0f + volDist * 0.55f)), 11, 16);
+                } else if (volDist < 7.8f) {
+                    h = std::max(h, 17);
+                }
+
+                const bool isGlacier = (farBlend < 0.5f)
+                    ? ((static_cast<float>(wz) < p.glacierStartZ) || (static_cast<float>(wz) < -8.0f && (static_cast<float>(wx) + Noise::Perlin2D(static_cast<float>(wx) * 0.15f, static_cast<float>(wz) * 0.15f, 7u) * 5.0f) > 4.0f))
+                    : (macroTemp < -0.18f);
+
+                ch.biomes[VoxelChunk::ColumnIndex(lx, lz)] = isGlacier ? 2u : (inVolcano ? 3u : 0u);
+
+                int colTopY = 0;
+                BlockId colTopId = p.bedrock;
+                const int stoneTop = std::min(h, h - 4);
+                if (stoneTop >= 1) {
+                    for (int y = 1; y <= stoneTop; ++y) {
+                        const float ore = Noise::Perlin3D(static_cast<float>(wx) * 0.25f, static_cast<float>(y) * 0.25f, static_cast<float>(wz) * 0.25f, 505u);
+                        ch.SetBlock(lx, y, lz, (ore > 0.44f) ? ((y < 10) ? p.ironOre : p.coalOre) : p.stone);
+                    }
+                    colTopY = stoneTop;
+                    colTopId = p.stone;
+                }
+
+                for (int y = std::max(1, h - 3); y <= h; ++y) {
+                    BlockId id = p.stone;
+                    if (y == h) {
+                        if (inVolcano || volDist < 7.0f) {
+                            id = ((wx * 7 + wz * 3) % 5 == 0) ? p.obsidian : p.stone;
+                        } else if (isGlacier) {
+                            if (h >= 24 || ridge > 0.46f) id = p.blueIce;
+                            else if (h <= p.seaLevel + 1) id = p.glacierIce;
+                            else id = p.snowBlock;
+                        } else if (h <= p.seaLevel + 1) {
+                            id = p.sand;
+                        } else {
+                            id = p.grass;
+                        }
+                    } else {
+                        if (isGlacier) id = (h >= 24) ? p.blueIce : p.snowBlock;
+                        else if (h <= p.seaLevel + 1) id = p.sand;
+                        else if (!inVolcano && volDist >= 9.0f) id = p.dirt;
+                    }
+                    ch.SetBlock(lx, y, lz, id);
+                    colTopY = y;
+                    colTopId = id;
+                }
+
+                const int topLimit = inVolcano ? std::max(h, 14) : std::max(h, p.seaLevel);
+                if (topLimit > h) {
+                    if (inVolcano) {
+                        for (int y = h + 1; y <= topLimit; ++y) ch.SetBlock(lx, y, lz, p.lava);
+                        colTopY = topLimit;
+                        colTopId = p.lava;
+                    } else if (isGlacier) {
+                        for (int y = h + 1; y < p.seaLevel; ++y) ch.SetBlock(lx, y, lz, p.water);
+                        ch.SetBlock(lx, p.seaLevel, lz, p.glacierIce);
+                        colTopY = p.seaLevel;
+                        colTopId = p.glacierIce;
+                    } else {
+                        for (int y = h + 1; y <= p.seaLevel; ++y) ch.SetBlock(lx, y, lz, p.water);
+                        colTopY = p.seaLevel;
+                        colTopId = p.water;
+                    }
+                }
+
+                if (std::abs(wx - p.spawnClearX) <= p.spawnClearRadius && std::abs(wz - p.spawnClearZ) <= p.spawnClearRadius) {
+                    for (int y = 1; y <= 14; ++y) ch.SetBlock(lx, y, lz, p.stone);
+                    for (int y = 15; y <= 17; ++y) ch.SetBlock(lx, y, lz, p.dirt);
+                    ch.SetBlock(lx, p.spawnClearY, lz, p.grass);
+                    for (int y = p.spawnClearY + 1; y <= 30; ++y) ch.SetBlock(lx, y, lz, kBlockAir);
+                    colTopY = p.spawnClearY;
+                    colTopId = p.grass;
+                }
+
+                topYMap[static_cast<std::size_t>(lz * 16 + lx)] = colTopY;
+                topIdMap[static_cast<std::size_t>(lz * 16 + lx)] = colTopId;
+            }
+        }
+
+        // 植被装饰（树冠保留在区块内部 2 格安全边距内，避免跨区块截断）
+        for (int lz = 0; lz < VoxelChunk::kSizeZ; ++lz) {
+            for (int lx = 0; lx < VoxelChunk::kSizeX; ++lx) {
+                const int wx = baseX + lx;
+                const int wz = baseZ + lz;
+                if (std::abs(wx - p.spawnClearX) <= p.spawnClearRadius + 1 && std::abs(wz - p.spawnClearZ) <= p.spawnClearRadius + 1) continue;
+
+                const int topY = topYMap[static_cast<std::size_t>(lz * 16 + lx)];
+                const BlockId topId = topIdMap[static_cast<std::size_t>(lz * 16 + lx)];
+                const float r = Noise::Cellular2D(static_cast<float>(wx) * 0.23f, static_cast<float>(wz) * 0.23f, 808u);
+                const float rnd = std::abs(Noise::Perlin2D(static_cast<float>(wx) * 0.71f, static_cast<float>(wz) * 0.67f, 909u));
+
+                if (topId == p.grass) {
+                    if (lx >= 2 && lx <= 13 && lz >= 2 && lz <= 13 && r < 0.045f && topY + 6 < VoxelChunk::kSizeY) {
+                        for (int y = 1; y <= 4; ++y) ch.SetBlock(lx, topY + y, lz, p.oakLog);
+                        for (int dy = 3; dy <= 5; ++dy) {
+                            const int rad = (dy == 5) ? 1 : 2;
+                            for (int dz = -rad; dz <= rad; ++dz) {
+                                for (int dx = -rad; dx <= rad; ++dx) {
+                                    if (dx == 0 && dz == 0 && dy <= 4) continue;
+                                    if (std::abs(dx) == 2 && std::abs(dz) == 2 && dy == 4) continue;
+                                    if (ch.GetBlock(lx + dx, topY + dy, lz + dz) == kBlockAir) {
+                                        ch.SetBlock(lx + dx, topY + dy, lz + dz, p.oakLeaves);
+                                    }
+                                }
+                            }
+                        }
+                    } else if (rnd > 0.56f) {
+                        ch.SetBlock(lx, topY + 1, lz, p.tallGrass);
+                    } else if (rnd > 0.44f && ((wx * 13 + wz * 7) % 11 == 0)) {
+                        ch.SetBlock(lx, topY + 1, lz, p.redFlower);
+                    } else if (rnd > 0.40f && ((wx * 5 + wz * 17) % 13 == 0)) {
+                        ch.SetBlock(lx, topY + 1, lz, p.yellowFlower);
+                    }
+                } else if (topId == p.snowBlock) {
+                    if (lx >= 2 && lx <= 13 && lz >= 2 && lz <= 13 && r < 0.035f && topY < 26) {
+                        for (int y = 1; y <= 6; ++y) ch.SetBlock(lx, topY + y, lz, p.oakLog);
+                        for (int dy = 2; dy <= 7; ++dy) {
+                            const int rad = (dy >= 6) ? 1 : ((dy >= 4) ? 2 : 1);
+                            for (int dz = -rad; dz <= rad; ++dz) {
+                                for (int dx = -rad; dx <= rad; ++dx) {
+                                    if (dx == 0 && dz == 0 && dy <= 6) continue;
+                                    if (ch.GetBlock(lx + dx, topY + dy, lz + dz) == kBlockAir) {
+                                        ch.SetBlock(lx + dx, topY + dy, lz + dz, p.spruceLeaves);
+                                    }
+                                }
+                            }
+                        }
+                    } else if (rnd > 0.48f) {
+                        ch.SetBlock(lx, topY + 1, lz, p.snowLayer);
+                        ch.SetMeta(lx, topY + 1, lz, static_cast<std::uint16_t>(std::floor(rnd * 3.0f)));
+                    }
+                }
+            }
+        }
+
+        if (ch.cx == 0 && ch.cz == 0) {
+            ch.SetBlock(2, 19, 10, p.torch);
+        } else if (ch.cx == -1 && ch.cz == 0) {
+            ch.SetBlock(14, 19, 10, p.torch);
+        }
+        ch.MarkAllSectionsDirty();
+        return;
+    }
 
     const int baseX = ch.cx * VoxelChunk::kSizeX;
     const int baseZ = ch.cz * VoxelChunk::kSizeZ;
@@ -1597,6 +1778,156 @@ void VoxelWorld::GenerateChunkTerrainInto(VoxelChunk& ch, std::uint32_t seed) co
         }
     }
     ch.MarkAllSectionsDirty();
+}
+
+void VoxelWorld::SetTerrainProfile(const VoxelTerrainProfile& profile) {
+    m_terrainProfile = profile;
+    m_terrainProfile.enabled = true;
+}
+
+VoxelWorld::~VoxelWorld() {
+    CancelAndDrainAsyncChunks();
+}
+
+void VoxelWorld::CancelAndDrainAsyncChunks() {
+    m_asyncGeneration.fetch_add(1, std::memory_order_acq_rel);
+    while (m_inFlightAsyncJobs.load(std::memory_order_acquire) > 0) {
+        std::this_thread::yield();
+    }
+    std::lock_guard<std::mutex> lock(m_asyncMutex);
+    m_inFlightAsyncKeys.clear();
+    m_readyAsyncChunks.clear();
+}
+
+void VoxelWorld::UpdateStreamingAsync(
+    const Vec3& viewerPos,
+    int loadRadiusChunks,
+    int unloadRadiusChunks,
+    std::uint32_t seed,
+    World* ecsWorld,
+    int maxCommitPerFrame,
+    bool strictCircle
+) {
+    const IVec2 center = WorldToChunk(
+        static_cast<int>(std::floor(static_cast<double>(viewerPos.x) + m_worldOriginOffset.x)),
+        static_cast<int>(std::floor(static_cast<double>(viewerPos.z) + m_worldOriginOffset.z))
+    );
+    unloadRadiusChunks = std::max(loadRadiusChunks + 1, unloadRadiusChunks);
+    UnloadDistantChunks(viewerPos, unloadRadiusChunks, ecsWorld);
+
+    auto& dim = CurrentDim();
+    const std::uint64_t curGen = m_asyncGeneration.load(std::memory_order_acquire);
+    const int curDim = m_currentDimension;
+
+    // 1. 从后台完成队列每帧限额提交至主世界（防止单帧光照/网格抖动）
+    std::vector<IVec2> newlyCommitted;
+    {
+        std::lock_guard<std::mutex> lock(m_asyncMutex);
+        int committed = 0;
+        const int commitLimit = std::max(1, maxCommitPerFrame);
+        for (auto it = m_readyAsyncChunks.begin(); it != m_readyAsyncChunks.end(); ) {
+            if (it->generation != curGen || it->dimension != curDim || !it->chunk) {
+                it = m_readyAsyncChunks.erase(it);
+                continue;
+            }
+            const int dx = std::abs(it->chunk->cx - center.x);
+            const int dz = std::abs(it->chunk->cz - center.y);
+            if (dx > loadRadiusChunks + 1 || dz > loadRadiusChunks + 1) {
+                it = m_readyAsyncChunks.erase(it);
+                continue;
+            }
+            if (committed < commitLimit) {
+                const int cx = it->chunk->cx;
+                const int cz = it->chunk->cz;
+                const std::uint64_t key = PackChunkKey(cx, cz);
+                if (dim.chunks.find(key) == dim.chunks.end()) {
+                    dim.chunks.emplace(key, std::move(it->chunk));
+                    newlyCommitted.emplace_back(cx, cz);
+                    ++committed;
+                }
+                it = m_readyAsyncChunks.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (!newlyCommitted.empty()) {
+        m_cacheEpoch = NextGlobalCacheEpoch();
+        RecomputeLightingForBatch(newlyCommitted);
+    }
+
+    // 2. 扫描缺失区块：近身 1 环即时保底（防穿地），外环派发至 JobSystem 后台生成
+    struct Candidate {
+        int cx = 0;
+        int cz = 0;
+        int cheb = 0;
+        int distSq = 0;
+    };
+    const float rLim = strictCircle ? static_cast<float>(loadRadiusChunks) : (static_cast<float>(loadRadiusChunks) + 0.5f);
+    const float rLimSq = rLim * rLim;
+    std::vector<Candidate> candidates;
+    for (int dz = -loadRadiusChunks; dz <= loadRadiusChunks; ++dz) {
+        for (int dx = -loadRadiusChunks; dx <= loadRadiusChunks; ++dx) {
+            const int dSq = dx * dx + dz * dz;
+            if (static_cast<float>(dSq) > rLimSq) continue;
+            const int cx = center.x + dx;
+            const int cz = center.y + dz;
+            if (!GetChunk(cx, cz)) {
+                candidates.push_back({cx, cz, std::max(std::abs(dx), std::abs(dz)), dSq});
+            }
+        }
+    }
+    if (candidates.empty()) return;
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+        return a.distSq < b.distSq;
+    });
+
+    std::vector<IVec2> immediateLighting;
+    int inFlightCount = m_inFlightAsyncJobs.load(std::memory_order_acquire);
+    constexpr int kMaxInFlight = 4;
+
+    for (const Candidate& c : candidates) {
+        const std::uint64_t key = PackChunkKey(c.cx, c.cz);
+        if (c.cheb <= 1 || TryRestoreChunk(c.cx, c.cz)) {
+            if (!GetChunk(c.cx, c.cz)) {
+                VoxelChunk& ch = GetOrCreateChunk(c.cx, c.cz);
+                GenerateChunkTerrainInto(ch, seed);
+                immediateLighting.emplace_back(c.cx, c.cz);
+            }
+            continue;
+        }
+        if (inFlightCount >= kMaxInFlight) break;
+        {
+            std::lock_guard<std::mutex> lock(m_asyncMutex);
+            if (m_inFlightAsyncKeys.find(key) != m_inFlightAsyncKeys.end()) continue;
+            m_inFlightAsyncKeys.insert(key);
+        }
+        ++inFlightCount;
+        m_inFlightAsyncJobs.fetch_add(1, std::memory_order_relaxed);
+        const int cx = c.cx;
+        const int cz = c.cz;
+        JobSystem::Instance().Dispatch(JobPriority::Low, [this, cx, cz, key, seed, curGen, curDim]() {
+            auto chunk = std::make_unique<VoxelChunk>();
+            chunk->cx = cx;
+            chunk->cz = cz;
+            if (m_asyncGeneration.load(std::memory_order_acquire) == curGen) {
+                GenerateChunkTerrainInto(*chunk, seed);
+            }
+            {
+                std::lock_guard<std::mutex> lock(m_asyncMutex);
+                m_inFlightAsyncKeys.erase(key);
+                if (m_asyncGeneration.load(std::memory_order_acquire) == curGen) {
+                    m_readyAsyncChunks.push_back({curDim, curGen, std::move(chunk)});
+                }
+            }
+            m_inFlightAsyncJobs.fetch_sub(1, std::memory_order_release);
+        });
+    }
+
+    if (!immediateLighting.empty()) {
+        m_cacheEpoch = NextGlobalCacheEpoch();
+        RecomputeLightingForBatch(immediateLighting);
+    }
 }
 
 void VoxelWorld::GenerateChunkTerrain(int cx, int cz, std::uint32_t seed) {
