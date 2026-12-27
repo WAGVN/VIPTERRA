@@ -10,8 +10,8 @@
 2. **严格限定开发范围**：仅允许使用本工作目录（`e:\VIPTERRA`）内的代码、资源与 `engine/cmake/Dependencies.cmake` 显式锁定的开源依赖；**禁止引用本地其他项目的代码作为参考**。
 3. **测试优先**：每完成一个模块必须编写并运行对应的 `doctest` 单元测试；全功能集成测试场景必须覆盖全部 ECS 组件、完整 Lua API、渲染管线、物理、音频、AI 自动化流程与独立游戏导出。
 4. **架构解耦铁律**：
-   - 仓库采用 `engine/` 与 `games/` 并列解耦结构：`engine/` 存放引擎核心（`engine/core/`）、编辑器（`engine/editor/`）、运行时（`engine/runtime/`）、内置着色器（`engine/shaders/`）、CMake（`engine/cmake/`）与测试（`engine/tests/`）；`games/` 存放开发者独立游戏项目（引擎仓库默认仅保留 `games/README.md`）。
-   - `vipterra_core`（静态库）**严禁**包含或链接任何 `editor/` 代码或 `Dear ImGui` 依赖。
+   - 仓库采用 `engine/` 与 `games/` 并列解耦结构：`engine/` 存放引擎核心（`engine/core/`）、离线工具（`engine/tools/`：`vipterra_cook`）、编辑器（`engine/editor/`）、运行时（`engine/runtime/`）、内置着色器（`engine/shaders/`）、CMake（`engine/cmake/`）与测试（`engine/tests/`）；`games/` 存放开发者独立游戏项目（引擎仓库默认仅保留 `games/README.md`）。
+   - `vipterra_core`（静态库）、`vipterra_runtime` 与 `vipterra_cook` **严禁**包含或链接任何 `editor/` 代码或 `Dear ImGui` 依赖。
    - 发布态运行时 `vipterra_runtime`（`VIPTERRA_ENABLE_EDITOR=0`）**严禁**包含任何编辑功能。
    - 开发态运行时 `vipterra_runtime_dev`（`VIPTERRA_ENABLE_EDITOR=1`）通过 `IEngineOverlay` 接口嵌入编辑器。
    - 独立编辑器 `vipterra_editor` 链接 `vipterra_editor_lib` 与 `vipterra_core`。
@@ -31,7 +31,7 @@
 | 脚本系统 | Lua 5.4.8 + sol2 3.5.0 | 开启 `SOL_ALL_SAFETIES_ON=1`，所有 Lua 错误安全捕获不崩溃引擎 |
 | 资产与序列化 | tinygltf 2.9.7 + nlohmann/json 3.11.3 | `stb_image`/`stb_image_write`/`tinygltf` 仅在唯一实现文件 `StbImpl.cpp` 编译 |
 | 编辑器 UI | Dear ImGui v1.91.9b-docking | 仅链接至 `vipterra_editor_lib`，渲染后端采用自研 `ImGuiNvrhiBackend` |
-| 网络联机 | Winsock2 / POSIX BSD Sockets | 跨平台非阻塞 UDP `NetworkManager`（不可靠排序 + 可靠有序 ACK 分片） |
+| 网络联机 | Winsock2 / POSIX BSD Sockets | 跨平台非阻塞 UDP `NetworkManager`（不可靠排序 + 64 位 SACK 分片重传 + ChaCha20-Poly1305 PSK AEAD） |
 | 单元测试 | doctest 2.4.11 | 轻量、无重依赖，全部注册至 CTest |
 
 ---
@@ -79,9 +79,9 @@
 在向 `https://github.com/WAGVN/VIPTERRA` 执行任何提交/推送之前，必须逐项完成以下评审：
 
 1. **构建验证**：
-   - `vipterra_core`、`vipterra_editor_lib`、`vipterra_editor`、`vipterra_runtime`、`vipterra_runtime_dev`、`vipterra_unit_tests`、`vipterra_integration_tests` 全部在 Release 配置下编译通过。
+   - `vipterra_core`、`vipterra_editor_lib`、`vipterra_editor`、`vipterra_runtime`、`vipterra_runtime_dev`、`vipterra_cook`、`vipterra_unit_tests`、`vipterra_integration_tests`、`vipterra_benchmarks` 全部在 Release 配置下编译通过。
 2. **自动化测试**：
-   - `ctest --output-on-failure` 100% 通过（单元测试 + 全功能集成测试）。
+   - `ctest --output-on-failure` 100% 通过（单元测试 + 全功能集成测试），且 CPU 性能基准通过 `vipterra_benchmarks --cpu-only --repeats 5 --check-thresholds engine/tests/bench/ci_cpu_thresholds.json`。
 3. **视觉核验**：
    - 检查渲染测试与集成测试输出的 PNG 截帧，确认 PBR 材质、Poly Haven IBL、软阴影、SSAO、HDR 色调映射与 3D Gizmo 画面真实正确，无黑屏、翻转或穿帮。
 4. **解耦核验**：

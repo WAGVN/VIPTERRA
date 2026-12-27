@@ -30,8 +30,10 @@ VIPTERRA 采用 **`engine/`（引擎本体）与 `games/`（游戏项目）并�
 | `vipterra_editor` | 可执行文件 | 独立 3D 编辑器（支持 GUI、Batch、Stdio、HTTP 四种模式） | 是 |
 | `vipterra_runtime` | 可执行文件 | **纯发布态运行时**（`VIPTERRA_ENABLE_EDITOR=0`, `VIPTERRA_SHIPPING=1`），可直接对外分发 | **否** |
 | `vipterra_runtime_dev` | 可执行文件 | 开发态运行时（`VIPTERRA_ENABLE_EDITOR=1`），内嵌编辑器，按 `F1` 开关 | 是 |
+| `vipterra_cook` | 可执行文件 | 离线资产烘焙与区域存档诊断工具（`cook-tex` / `cook-mesh` / `inspect-region` / `migrate-region`） | **否** |
 | `vipterra_unit_tests` | 可执行文件 | 覆盖核心模块（数学噪声、ECS、骨骼动画、体素、地形/角色/载具/弹道、UI/粒子/UDP 网络等）的 `doctest` 单元测试 | 测试链接 |
 | `vipterra_integration_tests` | 可执行文件 | 全功能端到端集成测试（Blender 蒙皮与挂点 + 地形 + 体素 + 角色/载具 + 弹道/毒圈 + 雾/Bloom/粒子/HUD + UDP 网络 + 中文编辑器 UI + 游戏导出与纯发布冒烟校验） | 测试链接 |
+| `vipterra_benchmarks` | 可执行文件 | CPU 与 Headless GPU 5 次重复性能基准与回归门禁工具（支持 `--cpu-only`、`--check-thresholds`、`--compare-baseline`） | 否 |
 
 ---
 
@@ -155,9 +157,9 @@ ctest --test-dir build -C Release --output-on-failure
 1. **4-Cascade CSM Shadow Pass** (`shadow_depth.vert/.frag` + `instanced_shadow.vert` + `terrain_splat`)：4 层 `D32` `Texture2DArray` 级联软阴影（配合 `ObjectSSBO`/`BoneSSBO` + `PushConstants`、Texel Snapping、Cascade 2/3 跳帧缓存与 TerrainPatch 裁剪）。
 2. **Depth-Normal Prepass** (`depth_normal.vert/.frag` + `instanced_depth_normal.vert`)：输出视图空间编码法线（优先 `R10G10B10A2_UNORM`）与主深度 `D32`（跳过 `AlphaMode::Mask` 镂空材质避免预通道错误遮挡）。
 3. **SSAO + Bilateral Blur Pass**：半球核 + 4×4 旋转噪声 + 透视解析线性 Z 重建 + 边缘保持双边滤波（优先 `R8_UNORM`，开启时按需分配）。
-4. **Main HDR Forward + Outline + Terrain + Fog Pass** (`pbr_forward` / `instanced_pbr` / `outline` / `terrain_splat`)：优先 `R11G11B10_FLOAT`，6 平面 Gribb-Hartmann 视锥剔除、LOD、`VIPTERRA_SHADING_MODEL` 特化变体（`PBR`/`Toon`/`Unlit`/`Water`）、背面法线挤出描边、自动静态合批 + GPU 硬件实例化、硬件 `Compare Sampler` 8/4/2/2-tap PCF、硬件 `SRGBA8_UNORM` 解码、4 层地形稀疏权重 Splatting 与 Top-16 视锥裁剪光源。
+4. **Main HDR Forward + Clustered Forward+ + Outline + Terrain + Fog Pass** (`pbr_forward` / `instanced_pbr` / `cluster_cull.comp` / `outline` / `terrain_splat`)：优先 `R11G11B10_FLOAT`，6 平面 Gribb-Hartmann 视锥剔除 + `256×144` CPU Hi-Z 遮挡剔除、LOD、`VIPTERRA_SHADING_MODEL` 特化变体（`PBR`/`Toon`/`Unlit`/`Water`）、背面法线挤出描边、`castShadows` 分组持久静态合批 + GPU Indirect / 硬件实例化、硬件 `Compare Sampler` 8/4/2/2-tap PCF、硬件 `SRGBA8_UNORM` 解码、4 层地形稀疏权重 Splatting 与 `16×9×24` 分簇光照（最高 256 盏点/聚光灯）。
 5. **Skybox + DebugDraw + Particle & Trail Pass**：支持 HDRI 立方体贴图与 `ProceduralAtmosphere` 程序化昼夜大气天空（云层/太阳盘/夜间星空）、网格/碰撞体/3D Gizmo，以及 CPU 模拟的 GPU 公告板粒子与丝带刀光拖尾（`TrailRendererComponent`）。
-6. **Bloom & Tonemap Post-Process Pass** (`bloom.frag` -> `tonemap.frag`)：Bright-Pass 提取 + 高斯模糊、`ACES` / `Reinhard` / `Neutral` 色调映射、5-tap CAS 锐化、饱和度/对比度、暗角与屏幕染色（支持 `renderScale` 内部缩放与可选动态分辨率）。
+6. **TAA, Bloom & Tonemap Post-Process Pass** (`taa_resolve.frag` -> `bloom.frag` -> `tonemap.frag`)：Halton 抖动 TAA（YCoCg 历史裁剪与相机切换重置）、Bright-Pass 提取 + 高斯模糊、`ACES` / `Reinhard` / `Neutral` 色调映射、5-tap CAS 锐化、饱和度/对比度、暗角与屏幕染色（支持 `renderScale` 内部缩放与基于全帧墙钟耗时的迟滞动态分辨率）。
 7. **Pure-NVRHI 2D HUD Pass** (`ui_canvas.vert/.frag` + `UiCanvas`)：原生分辨率绘制、零 ImGui 依赖的扁平顶点批次渲染，支持 `R8_UNORM` 动态 TTF 字形图集、`DrawRadialFill`、`DrawCircleOutline` 与 `WorldToScreen` 投影。
 
 核心设置 `RenderSettings`：
@@ -180,7 +182,7 @@ ctest --test-dir build -C Release --output-on-failure
   - `FindVoxelPath`（体素 3D A* 步行/游泳/飞行）与 `NavGrid`（2.5D 地形网格 A* + String-Pulling 平滑）及 `NavAgentComponent` 自动转向追踪；
   - `AiSystem` 行为树与黑板、视锥感知与仇恨衰减/脱战牵引、NPC 昼夜日程；`WorldStreamer` 分区滞回流式加载与 `ShiftWorldOrigin` 大世界浮点原点偏移。
 - **通用 ARPG / 沙盒玩法系统与音频**：
-  - `CombatSystem`（属性修改器 + 元素/标签反应矩阵 + ICD + 顿帧 + 击退）、`InventoryRegistry`（有序/无序/工作站合成配方与权重掉落表）、`CameraSystem`（弹簧臂避障与震屏）、`QuestSystem`（分支对话图 + 依赖任务树）、`SaveSystem`（FNV-1a 校验和 + 原子写盘 + 体素区域包）；
+  - `CombatSystem`（属性修改器 + 元素/标签反应矩阵 + ICD + 顿帧 + 击退）、`InventoryRegistry`（有序/无序/工作站合成配方与权重掉落表）、`CameraSystem`（弹簧臂避障与震屏）、`QuestSystem`（分支对话图 + 依赖任务树）、`SaveSystem`（CRC32 校验 + 负载上限校验 + Schema 迁移注册表 + 原子写盘）与 `RegionPersistence`（`.vreg` 统一区域增量原子持久化与崩溃恢复）；
   - `AudioEngine` 在 5 路总线与 3D 音效基础上新增双轨 BGM `PlayMusic` / `CrossFadeMusic` / `StopMusic`。
 - **`PhysicsWorld`（JoltPhysics v5.3.0）**：
   - 支持 16 位 `collisionLayer` / `collisionMask` 位掩码碰撞过滤与 `LinearCast` 高速防穿透 CCD；
@@ -190,8 +192,8 @@ ctest --test-dir build -C Release --output-on-failure
   - 支持高速步枪弹丸亚步长积分（阻尼 + 重力 + 命中体 `hitboxTag` 伤害倍率计算）、弹性抛物线爆炸手雷与动态收缩 `PlayZoneState`（安全区实时半径/中心插值与圈外伤害判定）。
 - **`AudioEngine`（miniaudio 0.11.22）**：
   - 支持 5 路独立音量总线（`Master`, `SFX`, `Music`, `Voice`, `Ambient`）及 `PlayOneShot3D` 空间衰减（`Inverse` / `Linear` / `Exponential`），无声卡环境自动降级 `ma_backend_null`。
-- **`NetworkManager`（`vipterra/net/NetworkManager.h`）**：
-  - 跨平台非阻塞 UDP 套接字（魔数 `'VTNT'`），支持 `UnreliableSequenced` 与 `ReliableOrdered`（32 位 ACK 位掩码、自动重传与 64KB 分片重组）、`ByteWriter`/`ByteReader`、客户端 `SnapshotInterpolator` 与服务端 `LagCompensator` 历史姿态回溯。
+- **`NetworkManager` & `ReplicationSystem`（`vipterra/net/NetworkManager.h`, `vipterra/net/ReplicationSystem.h`）**：
+  - 跨平台非阻塞 UDP 套接字（魔数 `'VTNT'`），支持 4 字节 Cookie Challenge 握手、令牌桶限速、ChaCha20-Poly1305 PSK AEAD 加密、`UnreliableSequenced` 与 `ReliableOrdered`（**64 位 SACK 位掩码**、自动重传与 64KB 分片重组）、`ByteWriter`/`ByteReader`、客户端 `SnapshotInterpolator` 与服务端 `LagCompensator` 历史姿态回溯，以及 `ReplicationServer`/`ReplicationClient` 空间 AOI、优先级预算增量同步与预测和解。
 
 ---
 
