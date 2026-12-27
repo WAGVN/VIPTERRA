@@ -676,9 +676,32 @@ TEST_CASE("VOX-ASYNC-STREAM: 后台异步流式生成与单帧限流同步无掉
     prof.enabled = true;
     voxels.SetTerrainProfile(prof);
 
-    const Vec3 spawnPos(0.5f, 19.2f, 12.5f);
-    voxels.UpdateStreaming(spawnPos, 3, 6, 2026u, &world, 0, false);
+    voxels.UpdateStreaming(Vec3(0.5f, 42.5f, 12.5f), 3, 6, 2026u, &world, 0, false);
+    const Vec3 spawnPos(0.5f, static_cast<float>(voxels.GetTopSolidY(0, 12)) + 1.5f, 12.5f);
     voxels.SyncToWorld(world, assets, nullptr, &physics);
+
+    // 校验多群系地形包含深海盆地与高耸山地
+    int minSurfY = 255;
+    int maxSurfY = 0;
+    for (int z = -72; z <= 48; z += 12) {
+        for (int x = -72; x <= 72; x += 12) {
+            const Vec3 probe(static_cast<float>(x), 42.0f, static_cast<float>(z));
+            const IVec2 ccIdx = VoxelWorld::WorldToChunk(x, z);
+            if (!voxels.HasChunk(ccIdx.x, ccIdx.y)) {
+                voxels.GenerateChunkTerrain(ccIdx.x, ccIdx.y, 2026u);
+            }
+            for (int y = 200; y >= 1; --y) {
+                const BlockId bid = voxels.GetBlock(x, y, z);
+                if (bid != kBlockAir && bid != prof.water && bid != prof.glacierIce) {
+                    minSurfY = std::min(minSurfY, y);
+                    maxSurfY = std::max(maxSurfY, y);
+                    break;
+                }
+            }
+        }
+    }
+    CHECK(minSurfY <= prof.seaLevel - 8);
+    CHECK(maxSurfY >= prof.seaLevel + 28);
 
     Entity player = world.CreateEntity("Player");
     world.GetComponent<TransformComponent>(player)->position = spawnPos;
@@ -716,6 +739,20 @@ TEST_CASE("VOX-ASYNC-STREAM: 后台异步流式生成与单帧限流同步无掉
     MESSAGE("VOX-ASYNC-STREAM p95=", p95, " ms, max=", maxMs, " ms");
     CHECK(p95 < 5.0);
     CHECK(maxMs < 20.0);
+
+    // 校验流体四角平滑斜面网格（流动水侧面顶点不突兀伸出至 y+1）
+    voxels.SetBlockState(4, 52, 4, prof.water, 0u);
+    voxels.SetBlockState(5, 52, 4, prof.water, 3u);
+    MeshData testOp, testLiq;
+    voxels.RebuildChunkMeshes(0, 0, testOp, testLiq);
+    float maxFlowY = 0.0f;
+    for (const auto& v : testLiq.vertices) {
+        if (v.position.x >= 5.0f && v.position.x <= 6.0f && v.position.z >= 4.0f && v.position.z <= 5.0f &&
+            v.position.y >= 52.0f && v.position.y <= 53.05f) {
+            maxFlowY = std::max(maxFlowY, v.position.y);
+        }
+    }
+    CHECK(maxFlowY <= 52.89f);
 
     physics.Shutdown();
 }

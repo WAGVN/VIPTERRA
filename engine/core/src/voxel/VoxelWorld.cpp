@@ -1495,6 +1495,105 @@ void VoxelWorld::GenerateChunkTerrainInto(VoxelChunk& ch, std::uint32_t seed) co
 
         auto clampI = [](int v, int lo, int hi) noexcept { return v < lo ? lo : (v > hi ? hi : v); };
         auto clampF = [](float v, float lo, float hi) noexcept { return v < lo ? lo : (v > hi ? hi : v); };
+        auto smoothstepF = [&](float edge0, float edge1, float x) noexcept {
+            const float t = clampF((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+            return t * t * (3.0f - 2.0f * t);
+        };
+
+        // 预评估 18×18 扩展高度与群系缓冲，O(1) 计算陡坡悬崖法线梯度，避免重复噪声采样
+        constexpr int kPadW = 18;
+        struct ColInfo {
+            int h = 40;
+            float ridge = 0.0f;
+            bool inVolcano = false;
+            float volDist = 999.0f;
+            bool isGlacier = false;
+            bool isOcean = false;
+        };
+        std::array<ColInfo, kPadW * kPadW> colGrid{};
+
+        for (int pz = -1; pz <= VoxelChunk::kSizeZ; ++pz) {
+            for (int px = -1; px <= VoxelChunk::kSizeX; ++px) {
+                const int wx = baseX + px;
+                const int wz = baseZ + pz;
+                const float fwx = static_cast<float>(wx);
+                const float fwz = static_cast<float>(wz);
+
+                float cont = Noise::Fbm2D(fwx * 0.0052f, fwz * 0.0052f, 3, 2.0f, 0.5f, seed + 17u);
+                const float macroTemp = Noise::Fbm2D(fwx * 0.0042f, fwz * 0.0042f, 2, 2.0f, 0.5f, seed + 313u);
+                const float hills = Noise::Fbm2D(fwx * 0.022f, fwz * 0.022f, 4, 2.0f, 0.5f, 101u) * p.hillAmp;
+                const float ridgeRaw = std::max(0.0f, Noise::Ridged3D(fwx * 0.015f, 0.5f, fwz * 0.015f, 4, 2.05f, 0.5f, 202u));
+                const float ridgeSharp = std::pow(clampF(ridgeRaw, 0.0f, 1.0f), 1.45f);
+
+                // 出生点周边视野构造：西侧开阔深海海湾、北侧巍峨雪山群峰，远距区块无缝过渡到纯大陆噪声
+                const float dxSpawn = fwx - static_cast<float>(p.spawnClearX);
+                const float dzSpawn = fwz - static_cast<float>(p.spawnClearZ);
+                const float distSpawn = std::sqrt(dxSpawn * dxSpawn + dzSpawn * dzSpawn);
+                const float farBlend = smoothstepF(52.0f, 96.0f, distSpawn);
+
+                if (farBlend < 0.999f) {
+                    const float nearW = 1.0f - farBlend;
+                    const float bayMask = smoothstepF(-10.0f, -34.0f, fwx) * smoothstepF(-32.0f, 18.0f, fwz);
+                    const float northMtnMask = smoothstepF(-12.0f, -36.0f, fwz);
+                    const float meadowMask = 1.0f - smoothstepF(10.0f, 28.0f, distSpawn);
+                    cont = cont * (0.45f + 0.55f * farBlend)
+                         - bayMask * 0.42f * nearW
+                         + northMtnMask * 0.38f * nearW
+                         + meadowMask * 0.14f * nearW;
+                }
+
+                float hF = p.baseHeight + hills * 0.72f;
+                bool isOcean = false;
+                if (cont < -0.04f) {
+                    // 深海盆地：水深可达 6~26 格（海底 y=10..30，海平面 y=36）
+                    const float oceanDepth = smoothstepF(-0.04f, -0.45f, cont);
+                    hF = static_cast<float>(p.seaLevel) - 2.0f - oceanDepth * 24.0f + hills * 0.25f;
+                    isOcean = (cont < -0.08f);
+                } else if (cont < 0.12f) {
+                    // 沿海沙滩与缓坡平原
+                    const float coastT = smoothstepF(-0.04f, 0.12f, cont);
+                    hF = static_cast<float>(p.seaLevel) - 2.0f + coastT * 6.5f + hills * (0.35f + 0.40f * coastT);
+                } else {
+                    // 连绵高山与尖锐山脊（峰顶可达 y=75..136）
+                    const float mtnMask = smoothstepF(0.12f, 0.44f, cont);
+                    hF += mtnMask * (14.0f + ridgeSharp * p.ridgeAmp);
+                }
+
+                const float volDist = std::sqrt(static_cast<float>((wx - 13) * (wx - 13) + (wz + 1) * (wz + 1)));
+                const bool inVolcano = (volDist < 5.8f);
+                if (inVolcano) {
+                    hF = static_cast<float>(p.seaLevel) - 2.0f + volDist * 0.55f;
+                    isOcean = false;
+                } else if (volDist < 8.4f) {
+                    const float rimH = static_cast<float>(p.seaLevel + 7) - (volDist - 5.8f) * 1.4f;
+                    hF = std::max(hF, rimH);
+                }
+
+                // 出生点草甸平滑融合，避免突兀断崖
+                const float rSpawn = static_cast<float>(p.spawnClearRadius);
+                if (distSpawn <= rSpawn + 4.5f) {
+                    const float blendT = smoothstepF(rSpawn, rSpawn + 4.5f, distSpawn);
+                    hF = static_cast<float>(p.spawnClearY) * (1.0f - blendT) + hF * blendT;
+                }
+
+                const bool isGlacier = (farBlend < 0.5f)
+                    ? ((fwz < p.glacierStartZ) || (fwz < -12.0f && (fwx + Noise::Perlin2D(fwx * 0.15f, fwz * 0.15f, 7u) * 5.0f) > 4.0f))
+                    : (macroTemp < -0.20f);
+
+                ColInfo ci;
+                ci.h = clampI(static_cast<int>(std::floor(hF)), 6, 150);
+                ci.ridge = ridgeSharp;
+                ci.inVolcano = inVolcano;
+                ci.volDist = volDist;
+                ci.isGlacier = isGlacier;
+                ci.isOcean = isOcean && (ci.h < p.seaLevel - 2);
+                colGrid[static_cast<std::size_t>((pz + 1) * kPadW + (px + 1))] = ci;
+            }
+        }
+
+        auto colAt = [&](int px, int pz) -> const ColInfo& {
+            return colGrid[static_cast<std::size_t>((pz + 1) * kPadW + (px + 1))];
+        };
 
         for (int lz = 0; lz < VoxelChunk::kSizeZ; ++lz) {
             for (int lx = 0; lx < VoxelChunk::kSizeX; ++lx) {
@@ -1502,34 +1601,15 @@ void VoxelWorld::GenerateChunkTerrainInto(VoxelChunk& ch, std::uint32_t seed) co
                 const int wz = baseZ + lz;
                 ch.SetBlock(lx, 0, lz, p.bedrock);
 
-                const float hills = Noise::Fbm2D(static_cast<float>(wx) * 0.032f, static_cast<float>(wz) * 0.032f, 4, 2.0f, 0.5f, 101u) * p.hillAmp;
-                const float ridge = std::max(0.0f, Noise::Ridged3D(static_cast<float>(wx) * 0.045f, 0.5f, static_cast<float>(wz) * 0.045f, 3, 2.0f, 0.5f, 202u));
-                const float lakeDist = std::sqrt(static_cast<float>((wx + 6) * (wx + 6) + (wz - 2) * (wz - 2)));
-                const float lakeDip = (lakeDist < 12.5f) ? ((1.0f - lakeDist / 12.5f) * 6.5f) : 0.0f;
+                const ColInfo& ci = colAt(lx, lz);
+                const int h = ci.h;
+                const float slopeX = static_cast<float>(std::abs(colAt(lx + 1, lz).h - colAt(lx - 1, lz).h)) * 0.5f;
+                const float slopeZ = static_cast<float>(std::abs(colAt(lx, lz + 1).h - colAt(lx, lz - 1).h)) * 0.5f;
+                const float slope = std::max(slopeX, slopeZ);
 
-                // 近出生点保持原始冰川与火山地貌；远距区块通过低频温度噪声延续无限多群系
-                const float macroTemp = Noise::Fbm2D(static_cast<float>(wx) * 0.0045f, static_cast<float>(wz) * 0.0045f, 2, 2.0f, 0.5f, seed + 313u);
-                const float farBlend = clampF((std::sqrt(static_cast<float>(wx * wx + wz * wz)) - 48.0f) / 32.0f, 0.0f, 1.0f);
-                const float glacierFactor = (farBlend > 0.01f)
-                    ? std::max(clampF((-static_cast<float>(wz) - 10.0f) / 14.0f, 0.0f, 1.0f) * (1.0f - farBlend), clampF((-macroTemp - 0.12f) * 3.0f, 0.0f, 1.0f) * farBlend)
-                    : clampF((-static_cast<float>(wz) - 10.0f) / 14.0f, 0.0f, 1.0f);
-                const float spire = glacierFactor * (4.0f + ridge * p.ridgeAmp);
-
-                const float volDist = std::sqrt(static_cast<float>((wx - 13) * (wx - 13) + (wz + 1) * (wz + 1)));
-                int h = clampI(static_cast<int>(std::floor(p.baseHeight + hills - lakeDip + spire)), 5, 48);
-
-                const bool inVolcano = (volDist < 5.8f);
-                if (inVolcano) {
-                    h = clampI(static_cast<int>(std::floor(12.0f + volDist * 0.55f)), 11, 16);
-                } else if (volDist < 7.8f) {
-                    h = std::max(h, 17);
-                }
-
-                const bool isGlacier = (farBlend < 0.5f)
-                    ? ((static_cast<float>(wz) < p.glacierStartZ) || (static_cast<float>(wz) < -8.0f && (static_cast<float>(wx) + Noise::Perlin2D(static_cast<float>(wx) * 0.15f, static_cast<float>(wz) * 0.15f, 7u) * 5.0f) > 4.0f))
-                    : (macroTemp < -0.18f);
-
-                ch.biomes[VoxelChunk::ColumnIndex(lx, lz)] = isGlacier ? 2u : (inVolcano ? 3u : 0u);
+                const bool highSnowPeak = (h >= p.seaLevel + 34);
+                ch.biomes[VoxelChunk::ColumnIndex(lx, lz)] =
+                    ci.inVolcano ? 3u : ((ci.isGlacier || highSnowPeak) ? 2u : (ci.isOcean ? 1u : 0u));
 
                 int colTopY = 0;
                 BlockId colTopId = p.bedrock;
@@ -1537,43 +1617,52 @@ void VoxelWorld::GenerateChunkTerrainInto(VoxelChunk& ch, std::uint32_t seed) co
                 if (stoneTop >= 1) {
                     for (int y = 1; y <= stoneTop; ++y) {
                         const float ore = Noise::Perlin3D(static_cast<float>(wx) * 0.25f, static_cast<float>(y) * 0.25f, static_cast<float>(wz) * 0.25f, 505u);
-                        ch.SetBlock(lx, y, lz, (ore > 0.44f) ? ((y < 10) ? p.ironOre : p.coalOre) : p.stone);
+                        ch.SetBlock(lx, y, lz, (ore > 0.44f) ? ((y < 32) ? p.ironOre : p.coalOre) : p.stone);
                     }
                     colTopY = stoneTop;
                     colTopId = p.stone;
                 }
 
+                const bool rockyCliff = (h >= p.seaLevel + 10 && slope >= 2.1f && !ci.inVolcano);
+                const bool deepSeabed = (h <= p.seaLevel - 8);
+                const bool sandyCoast = (!ci.inVolcano && !ci.isGlacier && !deepSeabed && h <= p.seaLevel + 2 && slope < 2.2f);
+
                 for (int y = std::max(1, h - 3); y <= h; ++y) {
                     BlockId id = p.stone;
                     if (y == h) {
-                        if (inVolcano || volDist < 7.0f) {
+                        if (ci.inVolcano || ci.volDist < 7.2f) {
                             id = ((wx * 7 + wz * 3) % 5 == 0) ? p.obsidian : p.stone;
-                        } else if (isGlacier) {
-                            if (h >= 24 || ridge > 0.46f) id = p.blueIce;
-                            else if (h <= p.seaLevel + 1) id = p.glacierIce;
+                        } else if (rockyCliff) {
+                            id = (h >= p.seaLevel + 46 && ci.ridge > 0.48f) ? p.snowBlock : p.stone;
+                        } else if (highSnowPeak || (ci.isGlacier && h > p.seaLevel)) {
+                            if (h >= p.seaLevel + 46 && ci.ridge > 0.42f) id = p.blueIce;
                             else id = p.snowBlock;
-                        } else if (h <= p.seaLevel + 1) {
+                        } else if (deepSeabed) {
+                            id = (((wx * 13 + wz * 17) & 3) == 0) ? p.sand : p.stone;
+                        } else if (sandyCoast) {
                             id = p.sand;
                         } else {
                             id = p.grass;
                         }
                     } else {
-                        if (isGlacier) id = (h >= 24) ? p.blueIce : p.snowBlock;
-                        else if (h <= p.seaLevel + 1) id = p.sand;
-                        else if (!inVolcano && volDist >= 9.0f) id = p.dirt;
+                        if (rockyCliff || deepSeabed) id = p.stone;
+                        else if (highSnowPeak || (ci.isGlacier && h > p.seaLevel)) id = (h >= p.seaLevel + 46) ? p.blueIce : p.snowBlock;
+                        else if (sandyCoast) id = p.sand;
+                        else if (!ci.inVolcano && ci.volDist >= 9.0f) id = p.dirt;
                     }
                     ch.SetBlock(lx, y, lz, id);
                     colTopY = y;
                     colTopId = id;
                 }
 
-                const int topLimit = inVolcano ? std::max(h, 14) : std::max(h, p.seaLevel);
+                const int lavaLevel = p.seaLevel + 3;
+                const int topLimit = ci.inVolcano ? std::max(h, lavaLevel) : std::max(h, p.seaLevel);
                 if (topLimit > h) {
-                    if (inVolcano) {
+                    if (ci.inVolcano) {
                         for (int y = h + 1; y <= topLimit; ++y) ch.SetBlock(lx, y, lz, p.lava);
                         colTopY = topLimit;
                         colTopId = p.lava;
-                    } else if (isGlacier) {
+                    } else if (ci.isGlacier) {
                         for (int y = h + 1; y < p.seaLevel; ++y) ch.SetBlock(lx, y, lz, p.water);
                         ch.SetBlock(lx, p.seaLevel, lz, p.glacierIce);
                         colTopY = p.seaLevel;
@@ -1586,10 +1675,10 @@ void VoxelWorld::GenerateChunkTerrainInto(VoxelChunk& ch, std::uint32_t seed) co
                 }
 
                 if (std::abs(wx - p.spawnClearX) <= p.spawnClearRadius && std::abs(wz - p.spawnClearZ) <= p.spawnClearRadius) {
-                    for (int y = 1; y <= 14; ++y) ch.SetBlock(lx, y, lz, p.stone);
-                    for (int y = 15; y <= 17; ++y) ch.SetBlock(lx, y, lz, p.dirt);
+                    for (int y = 1; y <= p.spawnClearY - 4; ++y) ch.SetBlock(lx, y, lz, p.stone);
+                    for (int y = p.spawnClearY - 3; y <= p.spawnClearY - 1; ++y) ch.SetBlock(lx, y, lz, p.dirt);
                     ch.SetBlock(lx, p.spawnClearY, lz, p.grass);
-                    for (int y = p.spawnClearY + 1; y <= 30; ++y) ch.SetBlock(lx, y, lz, kBlockAir);
+                    for (int y = p.spawnClearY + 1; y <= p.spawnClearY + 16; ++y) ch.SetBlock(lx, y, lz, kBlockAir);
                     colTopY = p.spawnClearY;
                     colTopId = p.grass;
                 }
@@ -1610,31 +1699,52 @@ void VoxelWorld::GenerateChunkTerrainInto(VoxelChunk& ch, std::uint32_t seed) co
                 const BlockId topId = topIdMap[static_cast<std::size_t>(lz * 16 + lx)];
                 const float r = Noise::Cellular2D(static_cast<float>(wx) * 0.23f, static_cast<float>(wz) * 0.23f, 808u);
                 const float rnd = std::abs(Noise::Perlin2D(static_cast<float>(wx) * 0.71f, static_cast<float>(wz) * 0.67f, 909u));
+                const float forestNoise = Noise::Fbm2D(static_cast<float>(wx) * 0.018f, static_cast<float>(wz) * 0.018f, 2, 2.0f, 0.5f, 404u);
+                const float slopeX = static_cast<float>(std::abs(colAt(lx + 1, lz).h - colAt(lx - 1, lz).h)) * 0.5f;
+                const float slopeZ = static_cast<float>(std::abs(colAt(lx, lz + 1).h - colAt(lx, lz - 1).h)) * 0.5f;
+                const float slope = std::max(slopeX, slopeZ);
 
                 if (topId == p.grass) {
-                    if (lx >= 2 && lx <= 13 && lz >= 2 && lz <= 13 && r < 0.045f && topY + 6 < VoxelChunk::kSizeY) {
-                        for (int y = 1; y <= 4; ++y) ch.SetBlock(lx, topY + y, lz, p.oakLog);
-                        for (int dy = 3; dy <= 5; ++dy) {
-                            const int rad = (dy == 5) ? 1 : 2;
-                            for (int dz = -rad; dz <= rad; ++dz) {
-                                for (int dx = -rad; dx <= rad; ++dx) {
-                                    if (dx == 0 && dz == 0 && dy <= 4) continue;
-                                    if (std::abs(dx) == 2 && std::abs(dz) == 2 && dy == 4) continue;
-                                    if (ch.GetBlock(lx + dx, topY + dy, lz + dz) == kBlockAir) {
-                                        ch.SetBlock(lx + dx, topY + dy, lz + dz, p.oakLeaves);
+                    const bool alpineSpruceZone = (topY >= p.seaLevel + 16 && topY <= p.seaLevel + 34 && slope < 1.8f);
+                    const float treeThresh = (forestNoise > 0.08f) ? 0.062f : 0.024f;
+                    if (lx >= 2 && lx <= 13 && lz >= 2 && lz <= 13 && r < treeThresh && topY + 8 < VoxelChunk::kSizeY) {
+                        if (alpineSpruceZone) {
+                            for (int y = 1; y <= 6; ++y) ch.SetBlock(lx, topY + y, lz, p.oakLog);
+                            for (int dy = 2; dy <= 7; ++dy) {
+                                const int rad = (dy >= 6) ? 1 : ((dy >= 4) ? 2 : 1);
+                                for (int dz = -rad; dz <= rad; ++dz) {
+                                    for (int dx = -rad; dx <= rad; ++dx) {
+                                        if (dx == 0 && dz == 0 && dy <= 6) continue;
+                                        if (ch.GetBlock(lx + dx, topY + dy, lz + dz) == kBlockAir) {
+                                            ch.SetBlock(lx + dx, topY + dy, lz + dz, p.spruceLeaves);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (slope < 1.6f && topY < p.seaLevel + 24) {
+                            for (int y = 1; y <= 4; ++y) ch.SetBlock(lx, topY + y, lz, p.oakLog);
+                            for (int dy = 3; dy <= 5; ++dy) {
+                                const int rad = (dy == 5) ? 1 : 2;
+                                for (int dz = -rad; dz <= rad; ++dz) {
+                                    for (int dx = -rad; dx <= rad; ++dx) {
+                                        if (dx == 0 && dz == 0 && dy <= 4) continue;
+                                        if (std::abs(dx) == 2 && std::abs(dz) == 2 && dy == 4) continue;
+                                        if (ch.GetBlock(lx + dx, topY + dy, lz + dz) == kBlockAir) {
+                                            ch.SetBlock(lx + dx, topY + dy, lz + dz, p.oakLeaves);
+                                        }
                                     }
                                 }
                             }
                         }
-                    } else if (rnd > 0.56f) {
+                    } else if (rnd > 0.56f && slope < 1.8f) {
                         ch.SetBlock(lx, topY + 1, lz, p.tallGrass);
-                    } else if (rnd > 0.44f && ((wx * 13 + wz * 7) % 11 == 0)) {
+                    } else if (rnd > 0.44f && ((wx * 13 + wz * 7) % 11 == 0) && slope < 1.8f) {
                         ch.SetBlock(lx, topY + 1, lz, p.redFlower);
-                    } else if (rnd > 0.40f && ((wx * 5 + wz * 17) % 13 == 0)) {
+                    } else if (rnd > 0.40f && ((wx * 5 + wz * 17) % 13 == 0) && slope < 1.8f) {
                         ch.SetBlock(lx, topY + 1, lz, p.yellowFlower);
                     }
                 } else if (topId == p.snowBlock) {
-                    if (lx >= 2 && lx <= 13 && lz >= 2 && lz <= 13 && r < 0.035f && topY < 26) {
+                    if (lx >= 2 && lx <= 13 && lz >= 2 && lz <= 13 && r < 0.032f && topY < p.seaLevel + 40 && slope < 1.6f && topY + 8 < VoxelChunk::kSizeY) {
                         for (int y = 1; y <= 6; ++y) ch.SetBlock(lx, topY + y, lz, p.oakLog);
                         for (int dy = 2; dy <= 7; ++dy) {
                             const int rad = (dy >= 6) ? 1 : ((dy >= 4) ? 2 : 1);
@@ -1647,7 +1757,7 @@ void VoxelWorld::GenerateChunkTerrainInto(VoxelChunk& ch, std::uint32_t seed) co
                                 }
                             }
                         }
-                    } else if (rnd > 0.48f) {
+                    } else if (rnd > 0.48f && slope < 1.8f && topY + 1 < VoxelChunk::kSizeY) {
                         ch.SetBlock(lx, topY + 1, lz, p.snowLayer);
                         ch.SetMeta(lx, topY + 1, lz, static_cast<std::uint16_t>(std::floor(rnd * 3.0f)));
                     }
@@ -1656,9 +1766,17 @@ void VoxelWorld::GenerateChunkTerrainInto(VoxelChunk& ch, std::uint32_t seed) co
         }
 
         if (ch.cx == 0 && ch.cz == 0) {
-            ch.SetBlock(2, 19, 10, p.torch);
+            const int ty = topYMap[10 * 16 + 2];
+            const BlockId tid = topIdMap[10 * 16 + 2];
+            if (tid != p.water && tid != p.lava && ty + 1 < VoxelChunk::kSizeY) {
+                ch.SetBlock(2, ty + 1, 10, p.torch);
+            }
         } else if (ch.cx == -1 && ch.cz == 0) {
-            ch.SetBlock(14, 19, 10, p.torch);
+            const int ty = topYMap[10 * 16 + 14];
+            const BlockId tid = topIdMap[10 * 16 + 14];
+            if (tid != p.water && tid != p.lava && ty + 1 < VoxelChunk::kSizeY) {
+                ch.SetBlock(14, ty + 1, 10, p.torch);
+            }
         }
         ch.MarkAllSectionsDirty();
         return;
@@ -2265,6 +2383,46 @@ void VoxelWorld::RebuildChunkMeshes(
         if (!resolveCell(lx, ly, lz, target, olx, olz)) return kBlockAir;
         return target->GetBlock(olx, ly, olz);
     };
+    auto getMetaFast = [&](int lx, int ly, int lz) noexcept -> std::uint16_t {
+        const VoxelChunk* target = nullptr;
+        int olx = 0, olz = 0;
+        if (!resolveCell(lx, ly, lz, target, olx, olz)) return 0u;
+        return target->GetMeta(olx, ly, olz);
+    };
+    auto computeLiquidCornerHeight = [&](int lx, int ly, int lz, int dx, int dz, BlockId liquidId) noexcept -> float {
+        float sum = 0.0f;
+        float weight = 0.0f;
+        for (int oz = 0; oz <= 1; ++oz) {
+            for (int ox = 0; ox <= 1; ++ox) {
+                const int cx = lx + dx - 1 + ox;
+                const int cz = lz + dz - 1 + oz;
+                const BlockId above = getBlockFast(cx, ly + 1, cz);
+                if (above == liquidId) {
+                    return 1.0f;
+                }
+                const BlockId bid = getBlockFast(cx, ly, cz);
+                if (bid == liquidId) {
+                    const std::uint16_t m = getMetaFast(cx, ly, cz);
+                    if ((m & 0x0Fu) == 0u) {
+                        return 0.88f;
+                    }
+                    const float h = ((m & 0x08u) != 0u)
+                        ? 0.95f
+                        : std::max(0.12f, 0.88f - static_cast<float>(m & 0x07u) * 0.11f);
+                    sum += h;
+                    weight += 1.0f;
+                } else {
+                    const BlockDef* bd = getDefFast(bid);
+                    if (!bd || !bd->opaque) {
+                        sum += 0.04f;
+                        weight += 0.65f;
+                    }
+                }
+            }
+        }
+        if (weight <= 0.0f) return 0.88f;
+        return std::clamp(sum / weight, 0.10f, 1.0f);
+    };
     auto isOpaqueFast = [&](int lx, int ly, int lz) noexcept -> bool {
         const BlockDef* d = getDefFast(getBlockFast(lx, ly, lz));
         return d && d->opaque;
@@ -2388,6 +2546,7 @@ void VoxelWorld::RebuildChunkMeshes(
                         }
 
                         auto getTintType = [&](int faceIdx) noexcept -> std::uint32_t {
+                            if (def->liquid && def->lightEmission > 0) return 5u;
                             if (def->lightEmission > 0) return 4u;
                             if (id == 1) return (faceIdx == 2) ? 1u : 2u;
                             if (def->tintByBiome) return (def->shape == BlockShape::CrossPlant) ? 1u : 3u;
@@ -2492,6 +2651,15 @@ void VoxelWorld::RebuildChunkMeshes(
                             continue;
                         }
 
+                        // 预计算流体四角插值高度（使水/岩浆流呈光滑斜面，消除侧面突兀竖墙）
+                        float liqH00 = 1.0f, liqH10 = 1.0f, liqH11 = 1.0f, liqH01 = 1.0f;
+                        if (def->liquid) {
+                            liqH00 = computeLiquidCornerHeight(lx, ly, lz, 0, 0, id);
+                            liqH10 = computeLiquidCornerHeight(lx, ly, lz, 1, 0, id);
+                            liqH11 = computeLiquidCornerHeight(lx, ly, lz, 1, 1, id);
+                            liqH01 = computeLiquidCornerHeight(lx, ly, lz, 0, 1, id);
+                        }
+
                         // 标准全立方体：保留每个像素瓷砖的独立四边形（适配 2D 纹理图集与顶角平滑 AO）
                         for (int fi = 0; fi < 6; ++fi) {
                             const FaceBasis& fb = faces[fi];
@@ -2502,7 +2670,12 @@ void VoxelWorld::RebuildChunkMeshes(
                             const BlockDef* nDef = getDefFast(nId);
 
                             if (def->liquid) {
-                                if (nId == id || (nDef && nDef->opaque)) continue;
+                                if (nId == id) continue;
+                                if (nDef && nDef->opaque) {
+                                    if (fi != 2 || std::min(std::min(liqH00, liqH10), std::min(liqH11, liqH01)) >= 0.98f) {
+                                        continue;
+                                    }
+                                }
                             } else {
                                 if (nDef && nDef->opaque) continue;
                                 if (nId == id && !def->opaque) continue;
@@ -2514,23 +2687,87 @@ void VoxelWorld::RebuildChunkMeshes(
                             const Vec2 uvMin(col * invCols + padU, row * invRows + padV);
                             const Vec2 uvMax((col + 1) * invCols - padU, (row + 1) * invRows - padV);
 
-                            float topDrop = 0.0f;
-                            if (def->liquid && fi == 2) {
-                                if ((meta & 0x07u) > 0 && (meta & 0x08u) == 0) {
-                                    topDrop = std::min(0.85f, static_cast<float>(meta & 0x07u) * 0.11f);
-                                } else if (m_realisticWater && !isHighEmissive && getBlockFast(lx, ly + 1, lz) != id) {
-                                    topDrop = 0.10f;
-                                }
-                            }
-                            const Vec3 faceCenter = blockCenter + fb.normal * 0.5f - Vec3(0.0f, topDrop, 0.0f);
-                            const Vec3 hr = fb.right * 0.5f;
-                            const Vec3 hu = fb.up * 0.5f;
-
                             const std::uint32_t tintType = getTintType(fi);
                             // 每个暴露面只查询一次外部空气格的双通道光照
                             const std::uint8_t sunU8 = getSunFast(nlx, nly, nlz);
                             const std::uint8_t blkU8 = getBlkFast(nlx, nly, nlz);
                             const UVec4 faceJoints(sunU8, blkU8, tintType, 0u);
+
+                            if (def->liquid) {
+                                const float fy = static_cast<float>(ly);
+                                const float fx = static_cast<float>(lx);
+                                const float fz = static_cast<float>(lz);
+                                Vec3 v0, v1, v2, v3;
+                                Vec3 faceN = fb.normal;
+                                switch (fi) {
+                                    case 2: // +Y
+                                        v0 = Vec3(fx,        fy + liqH01, fz + 1.0f);
+                                        v1 = Vec3(fx + 1.0f, fy + liqH11, fz + 1.0f);
+                                        v2 = Vec3(fx + 1.0f, fy + liqH10, fz);
+                                        v3 = Vec3(fx,        fy + liqH00, fz);
+                                        {
+                                            const Vec3 crossN = glm::cross(v1 - v0, v2 - v0);
+                                            const float len = glm::length(crossN);
+                                            faceN = (len > 1e-4f) ? (crossN / len) : Vec3(0.0f, 1.0f, 0.0f);
+                                        }
+                                        break;
+                                    case 0: // +X
+                                        v0 = Vec3(fx + 1.0f, fy,          fz + 1.0f);
+                                        v1 = Vec3(fx + 1.0f, fy,          fz);
+                                        v2 = Vec3(fx + 1.0f, fy + liqH10, fz);
+                                        v3 = Vec3(fx + 1.0f, fy + liqH11, fz + 1.0f);
+                                        break;
+                                    case 1: // -X
+                                        v0 = Vec3(fx, fy,          fz);
+                                        v1 = Vec3(fx, fy,          fz + 1.0f);
+                                        v2 = Vec3(fx, fy + liqH01, fz + 1.0f);
+                                        v3 = Vec3(fx, fy + liqH00, fz);
+                                        break;
+                                    case 4: // +Z
+                                        v0 = Vec3(fx,        fy,          fz + 1.0f);
+                                        v1 = Vec3(fx + 1.0f, fy,          fz + 1.0f);
+                                        v2 = Vec3(fx + 1.0f, fy + liqH11, fz + 1.0f);
+                                        v3 = Vec3(fx,        fy + liqH01, fz + 1.0f);
+                                        break;
+                                    case 5: // -Z
+                                        v0 = Vec3(fx + 1.0f, fy,          fz);
+                                        v1 = Vec3(fx,        fy,          fz);
+                                        v2 = Vec3(fx,        fy + liqH00, fz);
+                                        v3 = Vec3(fx + 1.0f, fy + liqH10, fz);
+                                        break;
+                                    default: // -Y
+                                        v0 = blockOrigin + Vec3(0.0f, 0.0f, 0.0f);
+                                        v1 = blockOrigin + Vec3(1.0f, 0.0f, 0.0f);
+                                        v2 = blockOrigin + Vec3(1.0f, 0.0f, 1.0f);
+                                        v3 = blockOrigin + Vec3(0.0f, 0.0f, 1.0f);
+                                        break;
+                                }
+
+                                if (def->lightEmission > 0) {
+                                    const Vec4 cFull(1.0f);
+                                    AppendVertexAOQuad(
+                                        *dstV, *dstI,
+                                        v0, v1, v2, v3,
+                                        faceN, fb.right, uvMin, uvMax,
+                                        cFull, cFull, cFull, cFull,
+                                        1.0f, 1.0f, 1.0f, 1.0f, faceJoints
+                                    );
+                                } else {
+                                    const Vec4 cLiq(Vec3(fb.shade), 1.0f);
+                                    AppendVertexAOQuad(
+                                        *dstV, *dstI,
+                                        v0, v1, v2, v3,
+                                        faceN, fb.right, uvMin, uvMax,
+                                        cLiq, cLiq, cLiq, cLiq,
+                                        1.0f, 1.0f, 1.0f, 1.0f, faceJoints
+                                    );
+                                }
+                                continue;
+                            }
+
+                            const Vec3 faceCenter = blockCenter + fb.normal * 0.5f;
+                            const Vec3 hr = fb.right * 0.5f;
+                            const Vec3 hu = fb.up * 0.5f;
 
                             if (def->lightEmission > 0) {
                                 const Vec4 cFull(1.0f);
@@ -2885,23 +3122,24 @@ void VoxelWorld::SyncToWorld(
 
         auto setupMaterial = [&](PbrMaterialData& mat, bool isLiquid, bool isCutout, bool isEmissive = false) {
             mat.name = isEmissive ? "VoxelEmissiveMat" : (isLiquid ? "VoxelWaterMat" : (isCutout ? "VoxelCutoutMat" : "VoxelOpaqueMat"));
-            mat.baseColorTexture = m_atlasTextureKey;
+            const bool realisticLiq = isLiquid && m_realisticWater;
+            mat.baseColorTexture = realisticLiq ? std::string{} : m_atlasTextureKey;
             mat.normalTexture = (isLiquid || isEmissive) ? std::string{} : m_atlasNormalKey;
             mat.normalScale = m_atlasNormalScale;
             mat.emissiveTexture = isEmissive ? m_atlasTextureKey : std::string{};
             mat.emissiveFactor = isEmissive ? Vec3(1.85f, 1.35f, 0.85f) : Vec3(0.0f);
-            mat.nearestFilter = true;
+            mat.nearestFilter = !realisticLiq;
             mat.voxelDynamicLighting = true;
             mat.metallicFactor = 0.0f;
-            mat.roughnessFactor = isLiquid ? 0.12f : (isEmissive ? 0.65f : m_atlasRoughness);
+            mat.roughnessFactor = isLiquid ? 0.08f : (isEmissive ? 0.65f : m_atlasRoughness);
             mat.alphaMode = isLiquid ? AlphaMode::Blend : ((isCutout || isEmissive) ? AlphaMode::Mask : AlphaMode::Opaque);
             mat.alphaCutoff = 0.5f;
-            mat.doubleSided = isCutout || isEmissive || (isLiquid && m_realisticWater);
-            if (isLiquid && m_realisticWater) {
+            mat.doubleSided = isCutout || isEmissive || realisticLiq;
+            if (realisticLiq) {
                 mat.shadingModel = ShadingModel::Water;
-                mat.waterWaveScale = 1.45f;
-                mat.waterWaveSpeed = 1.15f;
-                mat.baseColorFactor = Vec4(0.85f, 0.95f, 1.0f, 0.76f);
+                mat.waterWaveScale = 1.25f;
+                mat.waterWaveSpeed = 1.05f;
+                mat.baseColorFactor = Vec4(0.10f, 0.48f, 0.64f, 0.86f);
             } else {
                 mat.shadingModel = ShadingModel::PBR;
                 mat.baseColorFactor = Vec4(1.0f);

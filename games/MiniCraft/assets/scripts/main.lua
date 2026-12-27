@@ -96,7 +96,8 @@ local S = {
     stepTimer = 0.0, hungerTimer = 0.0, lavaTickTimer = 0.0, fluidTickTimer = 0.0, simFrame = 0,
     isSprinting = false, lastWPressTime = -10.0,
     isCrouching = false, isFlying = false, lastSpacePressTime = -10.0, eyeHeight = 1.56,
-    pigs = {}, arrows = {}, saplings = {}, droppedItems = {}, heldParts = {}, heldType = "", slashTrail = nil,
+    pigs = {}, pigHerdChecked = {}, pigSpawnTimer = 0.0,
+    arrows = {}, saplings = {}, droppedItems = {}, heldParts = {}, heldType = "", slashTrail = nil,
     captureDir = nil, captureDone = {}
 }
 
@@ -362,7 +363,10 @@ end
 local function getBiomeAt(wx, wz)
     local lavaDistSq = (wx - 13) * (wx - 13) + (wz + 1) * (wz + 1)
     if lavaDistSq <= 64 then return "VOLCANO" end
-    if wz < -12 or (wz < -8 and wx > 6) then return "GLACIER" end
+    local topY = Voxel.get_top_solid(wx, wz)
+    if topY < 35 and Voxel.get_block(wx, 36, wz) == B.WATER then return "OCEAN" end
+    if topY >= 64 then return "MOUNTAIN" end
+    if wz < -18 or (wz < -12 and wx > 6) then return "GLACIER" end
     if Noise.fbm2d(wx * 0.04, wz * 0.04, 2, 2.0, 0.5, 42) > 0.15 then return "FOREST" end
     return "PLAINS"
 end
@@ -371,8 +375,8 @@ local function buildWorldTerrain()
     Voxel.clear()
     Voxel.set_persistence_dir("project://saves/world_chunks")
     Voxel.set_terrain_profile({
-        sea_level = 14, base_height = 16.5, hill_amp = 7.5, ridge_amp = 13.0, glacier_start_z = -12.0,
-        spawn_clear_x = 0, spawn_clear_z = 12, spawn_clear_y = 18, spawn_clear_radius = 2,
+        sea_level = 36, base_height = 40.0, hill_amp = 14.0, ridge_amp = 48.0, glacier_start_z = -18.0,
+        spawn_clear_x = 0, spawn_clear_z = 12, spawn_clear_y = 41, spawn_clear_radius = 3,
         bedrock = B.BEDROCK, stone = B.STONE, dirt = B.DIRT, grass = B.GRASS, sand = B.SAND,
         water = B.WATER, lava = B.LAVA, obsidian = B.OBSIDIAN, coal_ore = B.COAL_ORE, iron_ore = B.IRON_ORE,
         oak_log = B.OAK_LOG, oak_leaves = B.OAK_LEAVES, spruce_leaves = B.SPRUCE_LEAVES,
@@ -380,7 +384,7 @@ local function buildWorldTerrain()
         snow_layer = B.SNOW_LAYER, snow_block = B.SNOW_BLOCK, glacier_ice = B.GLACIER_ICE,
         blue_ice = B.BLUE_ICE, torch = B.TORCH
     })
-    Voxel.update_streaming(Vec3(0.5, 19.2, 12.5), 3, 6, 2026, 0, false)
+    Voxel.update_streaming(Vec3(0.5, 42.5, 12.5), 4, 6, 2026, 0, false)
     S.terrainVer = (S.terrainVer or 0) + 1
     Voxel.sync_to_world()
 end
@@ -432,6 +436,123 @@ local function spawnPig(x, y, z)
         hurtTimer = 0.0, panicTimer = 0.0, walkPhase = math.random() * 6.28, vy = 0.0,
         isHurtTint = false, gX = nil, gZ = nil, gY = y, gVer = -1
     })
+end
+
+local MAX_WILD_PIGS = 20
+local PIG_HERD_CHANCE = 0.16
+local PIG_DESPAWN_DIST_SQ = 86.0 * 86.0
+
+local function destroyPig(pig)
+    if pig.dead then return end
+    pig.dead = true
+    if pig.body and World.is_alive(pig.body) then World.destroy_entity(pig.body) end
+    if pig.head and World.is_alive(pig.head) then World.destroy_entity(pig.head) end
+    if pig.snout and World.is_alive(pig.snout) then World.destroy_entity(pig.snout) end
+    if pig.legs then
+        for _, lg in ipairs(pig.legs) do
+            if lg and World.is_alive(lg) then World.destroy_entity(lg) end
+        end
+    end
+    if pig.entity and World.is_alive(pig.entity) then World.destroy_entity(pig.entity) end
+end
+
+local function isPassableForPig(bid)
+    return bid == B.AIR or bid == B.TALL_GRASS or bid == B.RED_FLOWER or bid == B.YELLOW_FLOWER or bid == B.SNOW_LAYER
+end
+
+local function findPigGroundY(wx, wz)
+    local cx, cz = math.floor(wx / 16.0), math.floor(wz / 16.0)
+    if not Voxel.has_chunk(cx, cz) then return nil, nil end
+    local topY = Voxel.get_top_solid(wx, wz)
+    if topY < 37 or topY > 68 then return nil, nil end
+    local topId = Voxel.get_block(wx, topY, wz)
+    if topId ~= B.GRASS and topId ~= B.DIRT then return nil, nil end
+    if not isPassableForPig(Voxel.get_block(wx, topY + 1, wz)) then return nil, nil end
+    if not isPassableForPig(Voxel.get_block(wx, topY + 2, wz)) then return nil, nil end
+    return topY + 1.0, topId
+end
+
+-- 按群落聚簇刷猪：满足条件时一次刷新 3~5 只形成猪群，否则一只不刷
+local function trySpawnPigHerdAt(anchorX, anchorZ, minCount, maxCount, maxAllowed, allowFallback)
+    if maxAllowed <= 0 then return 0 end
+    local ay, aid = findPigGroundY(anchorX, anchorZ)
+    if not ay or aid ~= B.GRASS then return 0 end
+
+    local want = math.min(maxAllowed, math.random(minCount, maxCount))
+    local spots = {}
+    for attempt = 1, 16 do
+        local ang = math.random() * 6.283185
+        local rad = 1.6 + math.random() * 5.0
+        local sx = math.floor(anchorX + math.cos(ang) * rad)
+        local sz = math.floor(anchorZ + math.sin(ang) * rad)
+        local sy = findPigGroundY(sx, sz)
+        if sy and math.abs(sy - ay) <= 3.0 then
+            table.insert(spots, { sx + 0.5, sy, sz + 0.5 })
+            if #spots >= want then break end
+        end
+    end
+    if #spots < minCount and not allowFallback then return 0 end
+    if #spots == 0 and allowFallback then
+        table.insert(spots, { anchorX + 0.5, ay, anchorZ + 0.5 })
+    end
+    for _, pt in ipairs(spots) do
+        spawnPig(pt[1], pt[2], pt[3])
+    end
+    return #spots
+end
+
+local function updateWildPigSpawning(dt, pPos)
+    S.pigSpawnTimer = S.pigSpawnTimer + dt
+    if S.pigSpawnTimer < 0.75 then return end
+    S.pigSpawnTimer = 0.0
+
+    for i = #S.pigs, 1, -1 do
+        local pig = S.pigs[i]
+        if pig.dead or (not World.is_alive(pig.entity)) then
+            table.remove(S.pigs, i)
+        else
+            local pp = pig.entity:get_transform().position
+            local dx, dz = pp.x - pPos.x, pp.z - pPos.z
+            local distSq = dx * dx + dz * dz
+            local pcx, pcz = math.floor(pp.x / 16.0), math.floor(pp.z / 16.0)
+            if distSq > PIG_DESPAWN_DIST_SQ or (not Voxel.has_chunk(pcx, pcz)) then
+                destroyPig(pig)
+                table.remove(S.pigs, i)
+            end
+        end
+    end
+
+    local pcx, pcz = math.floor(pPos.x / 16.0), math.floor(pPos.z / 16.0)
+    for k, coord in pairs(S.pigHerdChecked) do
+        if math.abs(coord.cx - pcx) > 8 or math.abs(coord.cz - pcz) > 8 then
+            S.pigHerdChecked[k] = nil
+        end
+    end
+
+    local avail = MAX_WILD_PIGS - #S.pigs
+    if avail < 3 then return end
+
+    for dcz = -4, 4 do
+        for dcx = -4, 4 do
+            local cx, cz = pcx + dcx, pcz + dcz
+            local key = tostring(cx) .. "_" .. tostring(cz)
+            if not S.pigHerdChecked[key] and Voxel.has_chunk(cx, cz) then
+                local centerX, centerZ = cx * 16 + 8, cz * 16 + 8
+                local dx, dz = centerX - pPos.x, centerZ - pPos.z
+                if (dx * dx + dz * dz) >= 20.0 * 20.0 then
+                    S.pigHerdChecked[key] = { cx = cx, cz = cz }
+                    local h = math.abs((cx * 374761393 + cz * 668265263 + 1442695041) % 10000) / 10000.0
+                    if h < PIG_HERD_CHANCE then
+                        local spawned = trySpawnPigHerdAt(cx * 16 + 6, cz * 16 + 6, 3, 5, avail, false)
+                        if spawned == 0 then
+                            spawned = trySpawnPigHerdAt(cx * 16 + 10, cz * 16 + 10, 3, 5, avail, false)
+                        end
+                        if spawned > 0 then return end
+                    end
+                end
+            end
+        end
+    end
 end
 
 local function clearHeldModel()
@@ -574,8 +695,8 @@ local function updateEnvironmentAndWeather(dt)
     Renderer.set_sky_palette(zenith, horizon, Vec3(0.14, 0.16, 0.20), sunCol, cloudCov, cloudSpd, 0.95)
     Renderer.set_ibl_intensity(lerp(0.42, 1.0, dayF) * (S.isRaining and 0.78 or 1.0))
 
-    local fogDens = S.isRaining and 0.018 or (season.name == "WINTER" and 0.010 or 0.0045)
-    Renderer.set_fog(true, horizon * (0.35 + 0.55 * dayF), fogDens, 18.0, 0.015)
+    local fogDens = S.isRaining and 0.015 or (season.name == "WINTER" and 0.0075 or 0.0028)
+    Renderer.set_fog(true, horizon * (0.35 + 0.55 * dayF), fogDens, 30.0, 0.012)
     Renderer.set_bloom(true, 0.92, lerp(0.45, 0.34, dayF))
     Renderer.set_color_grading(season.name == "AUTUMN" and 1.15 or (S.isRaining and 0.88 or 1.12), 1.07)
 
@@ -1220,9 +1341,10 @@ function M:on_start()
     setupBlocks()
     buildWorldTerrain()
 
-    -- 玩家物理胶囊角色
+    -- 玩家物理胶囊角色（根据地形动态贴地出生）
+    local spawnY = math.max(41.5, Voxel.get_top_solid(0, 12) + 1.5)
     S.player = World.create_entity("Player")
-    S.player:get_transform().position = Vec3(0.5, 19.2, 12.5)
+    S.player:get_transform().position = Vec3(0.5, spawnY, 12.5)
     local cc = S.player:add_character_controller()
     cc.radius = 0.32
     cc.standing_height = 1.75
@@ -1230,7 +1352,7 @@ function M:on_start()
     cc.jump_speed = 6.9
     cc.max_step_height = 0.58
     cc.swim_speed = 4.2
-    Physics.teleport_character(S.player, Vec3(0.5, 19.2, 12.5))
+    Physics.teleport_character(S.player, Vec3(0.5, spawnY, 12.5))
 
     -- 绑定动态手持火把光源、火山熔岩点光源、雨雪与通用粒子发射器
     S.torchLight = World.create_entity("TorchPointLight")
@@ -1240,8 +1362,9 @@ function M:on_start()
     tl.range = 14.0
     tl.intensity = 0.0
 
+    local lavaTopY = math.max(39.0, Voxel.get_top_solid(13, -1))
     S.lavaLight = World.create_entity("LavaPointLight")
-    S.lavaLight:get_transform().position = Vec3(13.0, 17.5, -1.0)
+    S.lavaLight:get_transform().position = Vec3(13.0, lavaTopY + 2.5, -1.0)
     local ll = S.lavaLight:add_light()
     ll.type = LightType.Point
     ll.color = Vec3(1.0, 0.42, 0.12)
@@ -1267,7 +1390,7 @@ function M:on_start()
     spe.start_color = Vec4(0.96, 0.98, 1.0, 0.92); spe.end_color = Vec4(0.96, 0.98, 1.0, 0.15)
 
     S.emberEmitter = World.create_entity("LavaEmbers")
-    S.emberEmitter:get_transform().position = Vec3(13.0, 15.2, -1.0)
+    S.emberEmitter:get_transform().position = Vec3(13.0, lavaTopY + 0.6, -1.0)
     local epe = S.emberEmitter:add_particle_emitter()
     epe.playing = true; epe.additive = true; epe.spawn_rate = 18.0; epe.max_particles = 96
     epe.min_lifetime = 0.8; epe.max_lifetime = 1.6
@@ -1301,13 +1424,13 @@ function M:on_start()
     S.slots[15] = { id = "glass",        count = 12 }
     S.slots[16] = { id = "oak_log",      count = 8 }
 
-    -- 投放 7 只基础积木猪到草坡视野内
-    local pigSpots = {
-        { -3.5, 19.5,  5.5 }, {  4.5, 19.5,  4.5 }, { -8.5, 18.5,  7.5 },
-        {  8.5, 19.5,  8.0 }, {  1.5, 19.5, -2.5 }, { -12.0, 19.5, -3.5 },
-        {  6.5, 19.5, 13.5 }
-    }
-    for _, pt in ipairs(pigSpots) do spawnPig(pt[1], pt[2], pt[3]) end
+    -- 初始在出生点附近草坡投放 1 群（4 只）猪群，远方区块由 updateWildPigSpawning 按群落概率自然刷新
+    S.pigHerdChecked["0_0"] = { cx = 0, cz = 0 }
+    S.pigHerdChecked["0_1"] = { cx = 0, cz = 1 }
+    local starterSpawned = trySpawnPigHerdAt(2, 4, 3, 4, 4, true)
+    if starterSpawned == 0 then
+        trySpawnPigHerdAt(-2, 10, 3, 4, 4, true)
+    end
 
     if not S.captureDir then
         Input.set_cursor_locked(true)
@@ -1394,7 +1517,7 @@ function M:on_update(dt)
     -- 后台异步流式加载（近身 1 环即时保底，外环 JobSystem 后台生成、每帧限额 1 块提交）
     Voxel.update_streaming_async(pPos, 4, 6, 2026, 1, false)
     if pPos.y < -16.0 then
-        local safeY = math.max(19.2, Voxel.get_top_solid(math.floor(pPos.x), math.floor(pPos.z)) + 1.5)
+        local safeY = math.max(41.5, Voxel.get_top_solid(math.floor(pPos.x), math.floor(pPos.z)) + 1.5)
         pPos = Vec3(pPos.x, safeY, pPos.z)
         Physics.teleport_character(S.player, pPos)
     end
@@ -1691,17 +1814,24 @@ function M:on_update(dt)
                 local dx, dz = -math.sin(pig.yaw), -math.cos(pig.yaw)
                 local nx, nz = pp.x + dx * spd * dt, pp.z + dz * spd * dt
                 local bx, by, bz = math.floor(nx), math.floor(pp.y + 0.1), math.floor(nz)
-                local ahead = Voxel.get_block(bx, by, bz)
-                local aheadUp = Voxel.get_block(bx, by + 1, bz)
                 local chunkLoaded = Voxel.has_chunk(math.floor(nx / 16.0), math.floor(nz / 16.0))
-                if not chunkLoaded or ahead == B.WATER or ahead == B.LAVA then
+                if not chunkLoaded then
                     pig.yaw = pig.yaw + 2.2
-                elseif ahead ~= B.AIR and aheadUp == B.AIR then
-                    pp = Vec3(nx, by + 1.0, nz)
-                elseif ahead == B.AIR then
-                    pp = Vec3(nx, pp.y, nz)
                 else
-                    pig.yaw = pig.yaw + 1.8
+                    local nextTopY = Voxel.get_top_solid(bx, bz)
+                    local nextTopId = Voxel.get_block(bx, nextTopY, bz)
+                    local ahead = Voxel.get_block(bx, by, bz)
+                    local aheadUp = Voxel.get_block(bx, by + 1, bz)
+                    local dropH = math.floor(pp.y + 0.1) - (nextTopY + 1)
+                    if nextTopId == B.WATER or nextTopId == B.LAVA or ahead == B.WATER or ahead == B.LAVA or dropH > 2 then
+                        pig.yaw = pig.yaw + 2.2
+                    elseif ahead ~= B.AIR and ahead ~= B.TALL_GRASS and aheadUp == B.AIR then
+                        pp = Vec3(nx, by + 1.0, nz)
+                    elseif isPassableForPig(ahead) then
+                        pp = Vec3(nx, pp.y, nz)
+                    else
+                        pig.yaw = pig.yaw + 1.8
+                    end
                 end
                 pig.walkPhase = pig.walkPhase + dt * (spd * 5.0)
                 local swing = math.sin(pig.walkPhase) * 26.0
@@ -1733,6 +1863,7 @@ function M:on_update(dt)
         end
     end
 
+    updateWildPigSpawning(dt, pPos)
     updateEnvironmentAndWeather(dt)
     Voxel.sync_to_world(1, pPos)
     drawHudAndInventory(leftClick, pPos)

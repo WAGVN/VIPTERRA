@@ -1108,15 +1108,15 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
         if (!m_ctx.voxels) return;
         VoxelTerrainProfile p;
         p.enabled = true;
-        p.seaLevel = tbl.get_or("sea_level", 14);
-        p.baseHeight = tbl.get_or("base_height", 16.5f);
-        p.hillAmp = tbl.get_or("hill_amp", 7.5f);
-        p.ridgeAmp = tbl.get_or("ridge_amp", 13.0f);
-        p.glacierStartZ = tbl.get_or("glacier_start_z", -12.0f);
+        p.seaLevel = tbl.get_or("sea_level", 36);
+        p.baseHeight = tbl.get_or("base_height", 40.0f);
+        p.hillAmp = tbl.get_or("hill_amp", 14.0f);
+        p.ridgeAmp = tbl.get_or("ridge_amp", 48.0f);
+        p.glacierStartZ = tbl.get_or("glacier_start_z", -18.0f);
         p.spawnClearX = tbl.get_or("spawn_clear_x", 0);
         p.spawnClearZ = tbl.get_or("spawn_clear_z", 12);
-        p.spawnClearY = tbl.get_or("spawn_clear_y", 18);
-        p.spawnClearRadius = tbl.get_or("spawn_clear_radius", 2);
+        p.spawnClearY = tbl.get_or("spawn_clear_y", 41);
+        p.spawnClearRadius = tbl.get_or("spawn_clear_radius", 3);
         auto getBid = [&](const char* k, BlockId def) {
             return static_cast<BlockId>(tbl.get_or(k, static_cast<int>(def)));
         };

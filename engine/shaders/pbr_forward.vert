@@ -114,6 +114,8 @@ void main() {
         uint tintType = inJoints.z;
         if (tintType == 4u) {
             outVertexColor = vec4(baseTint * vec3(1.0, 0.94, 0.78), inColor.a);
+        } else if (tintType == 5u) {
+            outVertexColor = vec4(baseTint, 0.75);
         } else {
             float sun = (float(inJoints.x) / 15.0) * scene.timeParams.y;
             float blk = float(inJoints.y) / 15.0;

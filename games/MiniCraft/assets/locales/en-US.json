@@ -41,6 +41,8 @@
     "season.winter": "WINTER",
 
     "biome.volcano": "VOLCANO",
+    "biome.ocean": "OCEAN",
+    "biome.mountain": "MOUNTAIN",
     "biome.glacier": "GLACIER",
     "biome.forest": "FOREST",
     "biome.plains": "PLAINS",

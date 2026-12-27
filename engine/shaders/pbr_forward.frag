@@ -115,6 +115,60 @@ vec3 RotateY(vec3 v, float rad) {
     return vec3(c * v.x + s * v.z, v.y, -s * v.x + c * v.z);
 }
 
+vec2 LiquidHash2(vec2 p) {
+    p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
+    return -1.0 + 2.0 * fract(sin(p) * 43758.5453123);
+}
+
+// 2D 平滑梯度噪声（带解析导数，供真实水波法线与熔岩流动共享）
+vec3 LiquidNoiseGrad(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    vec2 du = 6.0 * f * (1.0 - f);
+
+    vec2 ga = LiquidHash2(i + vec2(0.0, 0.0));
+    vec2 gb = LiquidHash2(i + vec2(1.0, 0.0));
+    vec2 gc = LiquidHash2(i + vec2(0.0, 1.0));
+    vec2 gd = LiquidHash2(i + vec2(1.0, 1.0));
+
+    float va = dot(ga, f - vec2(0.0, 0.0));
+    float vb = dot(gb, f - vec2(1.0, 0.0));
+    float vc = dot(gc, f - vec2(0.0, 1.0));
+    float vd = dot(gd, f - vec2(1.0, 1.0));
+
+    float k0 = va;
+    float k1 = vb - va;
+    float k2 = vc - va;
+    float k3 = va - vb - vc + vd;
+    float val = k0 + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+    vec2 d = mix(ga, gb, u.x) + (mix(gc, gd, u.x) - mix(ga, gb, u.x)) * u.y
+           + du * vec2(k1 + k3 * u.y, k2 + k3 * u.x);
+    return vec3(val, d);
+}
+
+// 4 层旋转多尺度水波 FBM，返回 (高度, dH/dx, dH/dz)
+vec3 WaterWaveFbm(vec2 xz, float t) {
+    const mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
+    vec2 p = xz * 0.65;
+    float sumH = 0.0;
+    vec2 sumD = vec2(0.0);
+    float amp = 0.50;
+    mat2 m = mat2(1.0, 0.0, 0.0, 1.0);
+
+    for (int i = 0; i < 4; ++i) {
+        float dirSign = (i % 2 == 0) ? 1.0 : -1.0;
+        vec2 flow = vec2(0.45 * dirSign, 0.32) * t * (0.75 + 0.30 * float(i));
+        vec3 ng = LiquidNoiseGrad(p + flow);
+        sumH += amp * ng.x;
+        sumD += amp * (m * ng.yz);
+        p = (rot * p) * 1.92;
+        m = m * rot * 1.92;
+        amp *= 0.52;
+    }
+    return vec3(sumH, sumD);
+}
+
 vec3 SrgbToLinear(vec3 c) {
     return pow(max(c, vec3(0.0)), vec3(2.2));
 }
@@ -223,6 +277,31 @@ void main() {
     outColor = vec4(ApplyDistanceFog(albedo + emissive), baseColor.a);
     return;
 #else
+#if VIPTERRA_SHADING_MODEL == 0
+    // 动态体素熔岩（当 voxelFlags=1、带自发光贴图且顶点 Alpha 哨兵为 0.75 时触发）
+    if (obj.voxelFlags.x > 0.5 && obj.extraFlags.x > 0.5 && inVertexColor.a > 0.65 && inVertexColor.a < 0.85) {
+        float lt = scene.timeParams.x * 0.28;
+        float isLavaFall = 1.0 - smoothstep(0.35, 0.75, abs(inWorldNormal.y));
+        vec2 lavaUv = mix(inWorldPos.xz, vec2(inWorldPos.x + inWorldPos.z, inWorldPos.y * 1.35 + lt * 2.4), isLavaFall) * 0.72;
+        vec3 w0 = LiquidNoiseGrad(lavaUv * 0.85 + vec2(lt * 0.35, -lt * 0.25));
+        vec3 w1 = LiquidNoiseGrad(lavaUv * 1.65 + w0.yz * 0.45 + vec2(-lt * 0.28, lt * 0.42));
+        vec3 w2 = LiquidNoiseGrad(lavaUv * 3.40 + w1.yz * 0.30 - vec2(lt * 0.55, lt * 0.35));
+        float magma = clamp(0.50 + 0.35 * w0.x + 0.28 * w1.x + 0.16 * w2.x, 0.0, 1.0);
+        float pulse = 0.88 + 0.12 * sin(scene.timeParams.x * 2.2 + magma * 6.0);
+
+        vec3 crustCol = vec3(0.08, 0.018, 0.008);
+        vec3 redCol   = vec3(0.95, 0.14, 0.02);
+        vec3 glowCol  = vec3(2.45, 0.88, 0.08);
+        vec3 coreCol  = vec3(3.40, 2.15, 0.52);
+
+        vec3 lavaCol = mix(crustCol, redCol, smoothstep(0.26, 0.48, magma));
+        lavaCol = mix(lavaCol, glowCol, smoothstep(0.48, 0.70, magma));
+        lavaCol = mix(lavaCol, coreCol, smoothstep(0.70, 0.90, magma));
+        lavaCol *= pulse * (1.0 + 0.35 * isLavaFall);
+        outColor = vec4(ApplyDistanceFog(lavaCol), 1.0);
+        return;
+    }
+#endif
     // 2. 金属度与粗糙度
     float metallic = obj.materialParams.x;
     float roughness = obj.materialParams.y;
@@ -251,16 +330,28 @@ void main() {
     float iblIntensity = scene.cameraPos.w * max(scene.timeParams.y, 0.05);
 
 #if VIPTERRA_SHADING_MODEL == 3
-    // 4. 动态水体着色模型
-    float t = scene.timeParams.x * obj.waterRimExtra.z;
+    // 4. 真实多尺度水体着色模型（4 层旋转波纹 + 瀑布侧面流沫 + 深浅视角吸收 + 天空反射）
+    float t = scene.timeParams.x * max(obj.waterRimExtra.z, 0.1);
     float sc = max(obj.waterRimExtra.y, 0.1);
-    vec2 p = inWorldPos.xz * sc;
-    float wx = sin(p.x * 2.1 + t * 1.7) * 0.08 + cos(p.y * 3.3 - t * 1.3) * 0.06;
-    float wz = cos(p.y * 2.5 + t * 1.5) * 0.08 + sin(p.x * 2.9 + t * 1.9) * 0.06;
-    N = normalize(N + vec3(wx, 0.0, wz));
+    float isSide = 1.0 - smoothstep(0.35, 0.75, abs(N.y));
+
+    vec2 waveCoord = mix(inWorldPos.xz, vec2(inWorldPos.x + inWorldPos.z, inWorldPos.y + t * 3.4), isSide) * sc;
+    vec3 wv = WaterWaveFbm(waveCoord, t);
+    float rippleAmp = mix(0.18, 0.24, isSide);
+    vec3 ripplePerturb = mix(vec3(wv.y, 0.0, wv.z), vec3(wv.y * 0.5, wv.z * 0.65, wv.y * 0.5), isSide) * rippleAmp;
+    N = normalize(N + ripplePerturb);
     NdotV = max(dot(N, V), 1e-4);
+
     vec3 R = RotateY(reflect(-V, N), scene.shadowParams.w);
-    vec3 envRefl = textureLod(samplerCube(uPrefilterMap, uClampSampler), R, 0.4).rgb * iblIntensity;
+    vec3 envRefl = textureLod(samplerCube(uPrefilterMap, uClampSampler), R, 0.25).rgb * iblIntensity;
+
+    // 当使用程序化天空盒时，EnvCube 可能为默认弱值，补充解析天空梯度反射让水面清澈映天
+    float reflUp = clamp(R.y, 0.0, 1.0);
+    vec3 skyHorizon = max(scene.fogParams1.rgb, vec3(0.08, 0.16, 0.24));
+    vec3 skyZenith = vec3(0.12, 0.36, 0.78) * iblIntensity;
+    vec3 analyticSkyRefl = mix(skyHorizon, skyZenith, pow(reflUp, 0.55));
+    vec3 waterRefl = max(envRefl, analyticSkyRefl * (0.45 + 0.55 * iblIntensity));
+
     float fresnel = 0.02 + 0.98 * pow(clamp(1.0 - NdotV, 0.0, 1.0), 5.0);
 
     vec3 sunSpec = vec3(0.0);
@@ -270,12 +361,29 @@ void main() {
         if (int(scene.lights[i].positionType.w) == 0) {
             vec3 L = normalize(-scene.lights[i].directionRange.xyz);
             vec3 H = normalize(V + L);
-            float spec = pow(max(dot(N, H), 0.0), 160.0);
-            sunSpec += scene.lights[i].colorIntensity.rgb * scene.lights[i].colorIntensity.w * spec * 2.2;
+            float NdotH = max(dot(N, H), 0.0);
+            float sharpGlint = pow(NdotH, 320.0) * 3.4;
+            float broadSheen = pow(NdotH, 32.0) * 0.28;
+            sunSpec += scene.lights[i].colorIntensity.rgb * scene.lights[i].colorIntensity.w * (sharpGlint + broadSheen);
         }
     }
-    vec3 waterCol = mix(albedo * (0.45 + 0.55 * iblIntensity), envRefl, clamp(fresnel * 1.15, 0.08, 0.92)) + sunSpec + emissive;
-    float waterAlpha = clamp(baseColor.a * 0.72 + fresnel * 0.48, 0.38, 0.94);
+
+    // 俯视呈现清澈浅水蓝绿与微弱焦散，掠射呈现深邃海蓝与天光镜面反射
+    vec3 shallowCol = albedo * vec3(0.65, 1.25, 1.15);
+    vec3 deepCol    = albedo * vec3(0.12, 0.36, 0.62);
+    float caustic = smoothstep(0.15, 0.65, wv.x) * 0.14 * iblIntensity;
+    vec3 bodyCol = mix(deepCol, shallowCol + vec3(caustic * 0.4, caustic * 0.85, caustic), pow(NdotV, 0.75))
+                 * (0.38 + 0.62 * iblIntensity);
+
+    // 瀑布侧壁与波峰白沫
+    float crestFoam = smoothstep(0.32, 0.68, wv.x) * 0.22;
+    float cascadeFoam = isSide * smoothstep(-0.05, 0.45, wv.x) * 0.55;
+    float foam = clamp(crestFoam + cascadeFoam, 0.0, 0.72);
+    vec3 foamCol = vec3(0.86, 0.94, 0.98) * (0.35 + 0.65 * iblIntensity);
+
+    vec3 waterCol = mix(bodyCol, waterRefl, clamp(fresnel * 1.18, 0.06, 0.94)) + sunSpec + emissive;
+    waterCol = mix(waterCol, foamCol, foam);
+    float waterAlpha = clamp(0.46 + fresnel * 0.48 + foam * 0.32, 0.44, 0.95);
     outColor = vec4(ApplyDistanceFog(waterCol), waterAlpha);
     return;
 #else

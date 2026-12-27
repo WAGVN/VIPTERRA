@@ -393,15 +393,15 @@ struct VoxelTickResult {
 
 struct VoxelTerrainProfile {
     bool enabled = false;
-    int seaLevel = 14;
-    float baseHeight = 16.5f;
-    float hillAmp = 7.5f;
-    float ridgeAmp = 13.0f;
-    float glacierStartZ = -12.0f;
+    int seaLevel = 36;
+    float baseHeight = 40.0f;
+    float hillAmp = 14.0f;
+    float ridgeAmp = 48.0f;
+    float glacierStartZ = -18.0f;
     int spawnClearX = 0;
     int spawnClearZ = 12;
-    int spawnClearY = 18;
-    int spawnClearRadius = 2;
+    int spawnClearY = 41;
+    int spawnClearRadius = 3;
 
     BlockId bedrock = 32;
     BlockId stone = 3;
