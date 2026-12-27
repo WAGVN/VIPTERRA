@@ -555,3 +555,59 @@ TEST_CASE("SAVE-02: 存档 64MB 上限防 OOM、截断/篡改 CRC32 校验、V1 
 
     fs::remove_all(dir, ec);
 }
+
+TEST_CASE("VOX-COLLISION: 非碰撞重网格化(火把/水/光照)不得清除区块 Jolt CompoundShape 碰撞体") {
+    using namespace vipterra;
+
+    VoxelWorld voxels;
+    AssetManager assets;
+    World world;
+    PhysicsWorld physics;
+    REQUIRE(physics.Initialize(nullptr, &assets));
+    voxels.BuildDefaultAtlas(assets, nullptr);
+
+    // 1. 构造实心石质平台（y=10）并同步至物理世界（走 CompoundShape 路径）
+    for (int z = 0; z < 16; ++z) {
+        for (int x = 0; x < 16; ++x) {
+            voxels.SetBlock(x, 10, z, 1); // Stone
+        }
+    }
+    voxels.RecomputeAllLighting();
+    voxels.SyncToWorld(world, assets, nullptr, &physics);
+
+    Entity player = world.CreateEntity("Player");
+    world.GetComponent<TransformComponent>(player)->position = Vec3(8.0f, 11.2f, 8.0f);
+    auto& cc = world.AddComponent<CharacterControllerComponent>(player);
+    cc.radius = 0.32f;
+    cc.standingHeight = 1.75f;
+    physics.SyncBodies(world);
+    REQUIRE(physics.TeleportCharacter(world, player, Vec3(8.0f, 11.2f, 8.0f)));
+
+    for (int i = 0; i < 30; ++i) {
+        physics.Step(world, 1.0f / 60.0f);
+    }
+    const float yBefore = world.GetComponent<TransformComponent>(player)->position.y;
+    CHECK(yBefore >= 10.95f);
+    CHECK(yBefore <= 11.5f);
+    CHECK(cc.isGrounded);
+
+    // 2. 在平台表面放置非碰撞方块（或触发仅 meshDirty=true、collisionDirty=false 的重网格化）
+    //    此前 SyncToWorld 因 CompoundShape 未注册 collisionKey 资产而误判 hasCollision=false，导致清除区块碰撞体
+    voxels.SetBlock(4, 11, 4, 8); // Water（非实心流体，不产生实心碰撞）
+    voxels.SyncToWorld(world, assets, nullptr, &physics);
+    physics.SyncBodies(world);
+
+    for (int i = 0; i < 60; ++i) {
+        physics.Step(world, 1.0f / 60.0f);
+    }
+
+    const RaycastHit floorHit = physics.Raycast(Vec3(2.0f, 14.0f, 2.0f), Vec3(0.0f, -1.0f, 0.0f), 10.0f);
+    CHECK(floorHit.hit);
+    CHECK(floorHit.point.y == doctest::Approx(11.0f).epsilon(0.05f));
+
+    const float yAfter = world.GetComponent<TransformComponent>(player)->position.y;
+    CHECK(yAfter >= 10.95f);
+    CHECK(cc.isGrounded);
+
+    physics.Shutdown();
+}

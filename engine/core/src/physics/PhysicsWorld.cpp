@@ -1735,6 +1735,7 @@ bool PhysicsWorld::SetEntityHeightFieldShape(
         }
         m_impl->entityToBody.erase(it);
     }
+    m_impl->bodyStates.erase(packed);
 
     JPH::BodyCreationSettings bcs(
         *shapePtr, ToJph(originOffset), JPH::Quat::sIdentity(),
@@ -1836,6 +1837,7 @@ bool PhysicsWorld::SetEntityCompoundShape(
         }
         m_impl->entityToBody.erase(it);
     }
+    m_impl->bodyStates.erase(packed);
 
     auto wrapper = std::static_pointer_cast<OpaqueJoltShape>(opaqueShape);
     if (!wrapper || !wrapper->shape) {

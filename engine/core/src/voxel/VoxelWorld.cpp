@@ -2409,8 +2409,11 @@ void VoxelWorld::SyncToWorld(
         const std::size_t waveCount = std::min(kWaveSize, dirtyChunks.size() - waveStart);
         std::vector<BuiltChunkMeshes> built(waveCount);
         for (std::size_t i = 0; i < waveCount; ++i) {
-            built[i].ch = dirtyChunks[waveStart + i];
-            built[i].builtCollision = dirtyChunks[waveStart + i]->collisionDirty;
+            VoxelChunk* ch = dirtyChunks[waveStart + i];
+            built[i].ch = ch;
+            const bool missingEntity = ch->opaqueEntity.IsNull() || !world.IsAlive(ch->opaqueEntity);
+            built[i].builtCollision = ch->collisionDirty
+                || (ch->hasCollision && (missingEntity || (physics && !world.HasComponent<ColliderComponent>(ch->opaqueEntity))));
         }
 
         auto buildOne = [&](std::size_t i) {
@@ -2488,8 +2491,11 @@ void VoxelWorld::SyncToWorld(
         };
 
         const bool hasRenderOpaque = !opaqueMesh.indices.empty();
-        const bool hasCollision = item.builtCollision ? !collisionMesh.indices.empty() : (assets.GetMesh(collisionKey) != nullptr);
-        if (item.builtCollision && !collisionMesh.indices.empty() && !item.builtCompoundShape) {
+        if (item.builtCollision) {
+            ch.hasCollision = !collisionMesh.indices.empty();
+        }
+        const bool hasCollision = ch.hasCollision || (assets.GetMesh(collisionKey) != nullptr);
+        if (item.builtCollision && ch.hasCollision && !item.builtCompoundShape) {
             assets.RegisterMesh(collisionKey, std::move(collisionMesh));
         }
 
@@ -2535,6 +2541,8 @@ void VoxelWorld::SyncToWorld(
                 }
             } else {
                 // 无碰撞（如全是空气或仅含非实心/液体）时彻底移除碰撞组件，避免 SyncBodies 回退至视觉网格
+                ch.hasCollision = false;
+                assets.UnregisterMesh(collisionKey);
                 if (physics) physics->InvalidateBody(ch.opaqueEntity);
                 if (world.HasComponent<ColliderComponent>(ch.opaqueEntity)) {
                     world.RemoveComponent<ColliderComponent>(ch.opaqueEntity);

@@ -141,6 +141,7 @@ struct VoxelChunk {
     mutable std::uint16_t sectionDirtyMask = 0xFFFFu;
     bool meshDirty = true;
     bool collisionDirty = true;
+    bool hasCollision = false;
     bool lightInitialized = false;
     bool modifiedByUser = false; // 仅玩家/脚本编辑置位，程序化生成保持 false（流式卸载时仅脏块落盘）
 
