@@ -5,11 +5,14 @@
 
 #include <doctest/doctest.h>
 
+#include <fstream>
+
 #include "vipterra/ai/AiSystem.h"
 #include "vipterra/ai/NavigationSystem.h"
 #include "vipterra/asset/AssetManager.h"
 #include "vipterra/asset/ProceduralMesh.h"
 #include "vipterra/asset/SceneSerializer.h"
+#include "vipterra/core/RegionPersistence.h"
 #include "vipterra/ecs/TransformSystem.h"
 #include "vipterra/gameplay/BallisticsSystem.h"
 #include "vipterra/gameplay/CameraSystem.h"
@@ -703,4 +706,110 @@ TEST_CASE("T3-07: StreamingNavWorld 多层动态障碍、异步体素寻路、RV
 
         physics.Shutdown();
     }
+}
+
+TEST_CASE("T3-09: RegionArchive 统一原子区域持久化、崩溃恢复、异步刷盘、Schema 迁移与 CLI 检查") {
+    using namespace vipterra;
+    namespace fs = std::filesystem;
+    const fs::path rootDir = fs::temp_directory_path() / "vipterra_test_t3_09";
+    std::error_code ec;
+    fs::remove_all(rootDir, ec);
+    fs::create_directories(rootDir, ec);
+
+    // 1. 统一体素 + 流式实体 + 地形增量写入与原子落盘
+    {
+        auto archive = std::make_shared<RegionArchive>();
+        REQUIRE(archive->OpenAndRecoverDirectory(rootDir.string()));
+        archive->PutRecord(RegionRecordKind::VoxelChunk, 1, 2, 1u, {10, 20, 30, 40});
+        archive->PutRecord(RegionRecordKind::TerrainDelta, 1, 2, 1u, {5, 6, 7});
+
+        World w;
+        WorldStreamer streamer;
+        streamer.Configure(64.0f, 0, 1, 4);
+        streamer.SetCellStateStore(std::make_shared<RegionCellStateStore>(archive, 1u));
+        streamer.SetCellCallbacks(
+            [&](int cx, int cz, std::vector<Entity>& out) {
+                Entity e = w.CreateEntity("RegProp_" + std::to_string(cx) + "_" + std::to_string(cz));
+                out.push_back(e);
+            },
+            nullptr
+        );
+        streamer.Update(w, Vec3(16.0f, 0.0f, 16.0f));
+        streamer.FlushPersistence(&w);
+        archive->FlushAsync();
+        archive->WaitAsyncFlushes();
+        REQUIRE(fs::exists(archive->GetRegionFilePath(0, 0)));
+    }
+
+    // 2. 模拟崩溃残留：截断的 .tmp 不得破坏主 .vreg；完整有效 .tmp 必须自动提升恢复
+    const std::string reg00 = (rootDir / "r.0.0.vreg").string();
+    const std::string badTmp = reg00 + ".tmp";
+    {
+        std::ofstream ofs(badTmp, std::ios::binary | std::ios::trunc);
+        const char junk[8] = {'V', 'R', 'E', 'G', 1, 0, 0, 0};
+        ofs.write(junk, sizeof(junk));
+    }
+    {
+        RegionArchive recArchive;
+        REQUIRE(recArchive.OpenAndRecoverDirectory(rootDir.string()));
+        CHECK(recArchive.GetDiscardedCorruptTmpCount() == 1u);
+        CHECK(!fs::exists(badTmp));
+
+        RegionRecord vRec, tRec, eRec;
+        REQUIRE(recArchive.GetRecord(RegionRecordKind::VoxelChunk, 1, 2, vRec));
+        CHECK(vRec.payload == std::vector<std::uint8_t>{10, 20, 30, 40});
+        REQUIRE(recArchive.GetRecord(RegionRecordKind::TerrainDelta, 1, 2, tRec));
+        CHECK(tRec.payload == std::vector<std::uint8_t>{5, 6, 7});
+        REQUIRE(recArchive.GetRecord(RegionRecordKind::CellEntities, 0, 0, eRec));
+        CHECK(!eRec.payload.empty());
+    }
+
+    // 写入一个有效的新 .tmp 并验证崩溃恢复提升
+    {
+        RegionRecord newRec;
+        newRec.kind = RegionRecordKind::VoxelChunk;
+        newRec.localX = 0;
+        newRec.localZ = 0;
+        newRec.schemaVersion = 1u;
+        newRec.payload = {99, 88, 77};
+        const std::string tmpValid = (rootDir / "r.1.0.vreg.tmp").string();
+        std::vector<RegionRecord> list{newRec};
+        // 手动写到临时文件并重命名为 r.1.0.vreg.tmp
+        REQUIRE(RegionArchive::WriteRegionFileAtomic((rootDir / "r.1.0.vreg").string(), 1, 0, list));
+        fs::rename(rootDir / "r.1.0.vreg", tmpValid, ec);
+        REQUIRE(!ec);
+
+        RegionArchive rec2;
+        REQUIRE(rec2.OpenAndRecoverDirectory(rootDir.string()));
+        CHECK(rec2.GetRecoveredTmpCount() == 1u);
+        RegionRecord got;
+        REQUIRE(rec2.GetRecord(RegionRecordKind::VoxelChunk, 8, 0, got));
+        CHECK(got.payload == std::vector<std::uint8_t>{99, 88, 77});
+    }
+
+    // 3. Schema 迁移 (v1 -> v2) 与 vipterra_cook inspect-region CLI 检验
+    {
+        RegionArchive mig;
+        mig.RegisterMigration(RegionRecordKind::VoxelChunk, 1u, 2u, [](std::vector<std::uint8_t>& data) {
+            data.push_back(0xAAu);
+            return true;
+        });
+        REQUIRE(mig.MigrateRegionFile(reg00, 2u));
+
+        RegionInspectSummary sum;
+        REQUIRE(RegionArchive::InspectRegionFile(reg00, sum));
+        CHECK(sum.valid);
+        CHECK(sum.recordCount == 3u);
+        CHECK(sum.voxelRecords == 1u);
+        CHECK(sum.entityRecords == 1u);
+        CHECK(sum.terrainRecords == 1u);
+
+        const fs::path cookExe = fs::path(VIPTERRA_BINARY_DIR) / "bin" / "Release" / "vipterra_cook.exe";
+        if (fs::exists(cookExe)) {
+            const std::string cmd = "\"\"" + cookExe.string() + "\" inspect-region \"" + reg00 + "\"\"";
+            CHECK(std::system(cmd.c_str()) == 0);
+        }
+    }
+
+    fs::remove_all(rootDir, ec);
 }

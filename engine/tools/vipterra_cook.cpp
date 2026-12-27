@@ -7,7 +7,9 @@
 #include "vipterra/asset/AssetPipeline.h"
 #include "vipterra/asset/HdriLoader.h"
 #include "vipterra/core/Log.h"
+#include "vipterra/core/RegionPersistence.h"
 
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -21,7 +23,9 @@ int main(int argc, char** argv) {
         std::cout << "Usage:\n"
                   << "  vipterra_cook cook-tex <in.png> <out.vtex> [--format bc1|bc5|bc7] [--linear]\n"
                   << "  vipterra_cook cook-mesh <in.glb> <out.vmesh>\n"
-                  << "  vipterra_cook verify <asset.vtex|asset.vmesh>\n";
+                  << "  vipterra_cook verify <asset.vtex|asset.vmesh>\n"
+                  << "  vipterra_cook inspect-region <file.vreg>\n"
+                  << "  vipterra_cook migrate-region <file.vreg> <targetVer>\n";
         return 1;
     }
 
@@ -89,6 +93,29 @@ int main(int argc, char** argv) {
         }
         std::cerr << "Unrecognized or corrupt cooked asset: " << path << "\n";
         return 4;
+    }
+
+    if (cmd == "inspect-region" && argc >= 3) {
+        RegionInspectSummary sum;
+        if (!RegionArchive::InspectRegionFile(argv[2], sum) || !sum.valid) {
+            std::cerr << "Invalid or corrupt region file: " << argv[2] << "\n";
+            return 4;
+        }
+        std::cout << "VREG OK: region=(" << sum.regionX << "," << sum.regionZ << ") records=" << sum.recordCount
+                  << " voxel=" << sum.voxelRecords << " entity=" << sum.entityRecords
+                  << " terrain=" << sum.terrainRecords << "\n";
+        return 0;
+    }
+
+    if (cmd == "migrate-region" && argc >= 4) {
+        const std::uint32_t targetVer = static_cast<std::uint32_t>(std::max(1, std::atoi(argv[3])));
+        RegionArchive archive;
+        if (!archive.MigrateRegionFile(argv[2], targetVer)) {
+            std::cerr << "Failed to migrate region file: " << argv[2] << "\n";
+            return 5;
+        }
+        std::cout << "Migrated " << argv[2] << " -> schema v" << targetVer << "\n";
+        return 0;
     }
 
     std::cerr << "Invalid arguments\n";
