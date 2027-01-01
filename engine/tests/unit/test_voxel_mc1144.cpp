@@ -797,8 +797,25 @@ TEST_CASE("VOX-ASYNC-STREAM: 后台异步流式生成与单帧限流同步无掉
     const double p95 = frameMs[static_cast<std::size_t>(0.95 * static_cast<double>(frameMs.size() - 1))];
     const double maxMs = frameMs.back();
     MESSAGE("VOX-ASYNC-STREAM p95=", p95, " ms, max=", maxMs, " ms");
-    CHECK(p95 < 5.0);
-    CHECK(maxMs < 20.0);
+    // ASan/UBSan 插桩会带来约 2~4 倍运行开销，性能阈值仅在常规 Release 构建下生效；
+    // 消毒器作业仍会完整执行功能与越界检查，但不对墙钟耗时做硬性门禁。
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    constexpr double kP95BudgetMs = 25.0;
+    constexpr double kMaxBudgetMs = 60.0;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+    constexpr double kP95BudgetMs = 25.0;
+    constexpr double kMaxBudgetMs = 60.0;
+#else
+    constexpr double kP95BudgetMs = 5.0;
+    constexpr double kMaxBudgetMs = 20.0;
+#endif
+#else
+    constexpr double kP95BudgetMs = 5.0;
+    constexpr double kMaxBudgetMs = 20.0;
+#endif
+    CHECK(p95 < kP95BudgetMs);
+    CHECK(maxMs < kMaxBudgetMs);
 
     // 校验流体四角平滑斜面网格（流动水侧面顶点不突兀伸出至 y+1）
     voxels.SetBlockState(4, 52, 4, prof.water, 0u);

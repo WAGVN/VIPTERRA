@@ -183,7 +183,9 @@ std::future<Result> SaveSystem::SaveBinaryAsync(std::string path, std::uint32_t 
     struct AsyncPathQueueState {
         std::mutex mapMutex;
         struct PathSlot {
-            std::uint64_t latestSeq = 0;
+            // 写者（调用线程）递增 latestSeq，读者（JobSystem 工作线程）读取并比较，
+            // 必须使用原子变量避免 TSan 判定的跨线程数据竞争。
+            std::atomic<std::uint64_t> latestSeq{0};
             std::mutex writeMutex;
         };
         std::unordered_map<std::string, std::shared_ptr<PathSlot>> slots;
@@ -198,12 +200,12 @@ std::future<Result> SaveSystem::SaveBinaryAsync(std::string path, std::uint32_t 
         auto& ptr = s_asyncState.slots[resolvedKey];
         if (!ptr) ptr = std::make_shared<AsyncPathQueueState::PathSlot>();
         slot = ptr;
-        seq = ++slot->latestSeq;
+        seq = slot->latestSeq.fetch_add(1, std::memory_order_relaxed) + 1;
     }
 
     return JobSystem::Instance().Submit([p = std::move(path), formatVersion, buf = std::move(payload), slot, seq]() {
         std::lock_guard<std::mutex> wLock(slot->writeMutex);
-        if (seq < slot->latestSeq) {
+        if (seq < slot->latestSeq.load(std::memory_order_relaxed)) {
             return Result::Ok(); // 已被更新的存盘请求取代，跳过旧快照避免乱序覆盖
         }
         return SaveBinaryRaw(p, formatVersion, buf.data(), buf.size());

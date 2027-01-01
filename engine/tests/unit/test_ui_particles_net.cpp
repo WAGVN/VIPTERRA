@@ -264,9 +264,11 @@ TEST_CASE("NetworkManager UDP loopback 1 Server + 2 Clients, 24KB Reliable fragm
         CHECK(rxPackets[1] == maxPayload);
         CHECK(c1.GetUnackedCount(0) == 0u);
 
-        // 停止 c2 轮询并推进服务器超时，验证死连接被自动回收
-        server.SetPeerTimeoutSeconds(0.5f);
-        for (int i = 0; i < 40; ++i) {
+        // 停止 c2 轮询并推进服务器超时，验证死连接被自动回收。
+        // 超时阈值必须明显大于客户端 0.5s 心跳周期，否则静默客户端 c1 的心跳也会在边界处
+        // 被一并判定掉线（macOS 调度抖动下会暴露该测试假设问题）。
+        server.SetPeerTimeoutSeconds(1.0f);
+        for (int i = 0; i < 80; ++i) {
             server.Poll(0.02f);
             c1.Poll(0.02f);
         }
@@ -468,14 +470,25 @@ TEST_CASE("T3-08: 16 客户端权威复制、空间 AOI、带宽预算、预测�
         }
     }
 
-    // 等待全部 16 客户端完成加密挑战握手
-    for (int step = 0; step < 60; ++step) {
+    // 等待全部 16 客户端完成加密挑战握手：服务端在收到 ConnectChallengeResp 后立即标记 connected，
+    // 而客户端只有收到 ConnectAccept 才会写入 localClientId；必须两端都就绪后才能继续，
+    // 不能仅以服务端计数为准（macOS 上调度差异会令 Accept 尚未被客户端处理）。
+    auto allClientsReady = [&]() {
+        if (srvNet.GetConnectedPeerCount() != static_cast<std::size_t>(kClients)) return false;
+        for (int i = 0; i < kClients; ++i) {
+            if (cliNets[i]->GetLocalClientId() == 0u) return false;
+        }
+        return true;
+    };
+    for (int step = 0; step < 240 && !allClientsReady(); ++step) {
         srvNet.Poll(0.016f);
         for (int i = 0; i < kClients; ++i) cliNets[i]->Poll(0.016f);
-        if (srvNet.GetConnectedPeerCount() == static_cast<std::size_t>(kClients)) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (!allClientsReady()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     REQUIRE(srvNet.GetConnectedPeerCount() == static_cast<std::size_t>(kClients));
+    for (int i = 0; i < kClients; ++i) {
+        CHECK(cliNets[i]->GetLocalClientId() != 0u);
+    }
 
     // 注册 16 个玩家实体（前 15 个在原点附近相互可见，第 16 个在 200m 外超出 AOI）以及 30 个额外实体测试带宽预算
     for (int i = 0; i < kClients; ++i) {
