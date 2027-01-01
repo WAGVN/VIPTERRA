@@ -123,7 +123,9 @@ TEST_CASE("SKN-01 - 多 primitive glTF 蒙皮、非单位缩放与 Root/MeshNode
     CHECK(world.GetComponent<TransformComponent>(rigNode)->scale.x == doctest::Approx(1.2f));
 
     // 多 primitive 子实体必须通过 SkeletonLinkComponent 关联到同一 AnimatorComponent
-    const auto& children = world.GetChildrenRaw(rigNode);
+    // 注意：后续 CreateEntity/AddComponent 可能触发组件池扩容，必须先对子节点列表做快照，
+    // 不能持有 GetChildrenRaw 返回的引用跨结构变更使用（否则 macOS/libc++ 下会悬空崩溃）。
+    const std::vector<Entity> children = world.GetChildrenRaw(rigNode);
     REQUIRE(children.size() == 2);
     for (Entity sub : children) {
         CHECK(world.HasComponent<MeshRendererComponent>(sub));

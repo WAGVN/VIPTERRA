@@ -18,7 +18,9 @@
 #include "vipterra/ui/UiCanvas.h"
 
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <thread>
 #include <vector>
 
 TEST_CASE("ParticleSystem emission, flipbook frames, and lifetime expiry") {
