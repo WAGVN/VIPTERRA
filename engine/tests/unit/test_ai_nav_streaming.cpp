@@ -813,3 +813,170 @@ TEST_CASE("T3-09: RegionArchive 统一原子区域持久化、崩溃恢复、异
 
     fs::remove_all(rootDir, ec);
 }
+
+TEST_CASE("Streaming & Voxel Regression: start==goal origin offset, async pathfinding under chunk churn, and parent-child cell persistence") {
+    namespace fs = std::filesystem;
+
+    // 1. start == goal 在非零世界原点偏移下应正确减去偏移坐标
+    {
+        VoxelWorld vw;
+        vw.GetOrCreateChunk(6, -3);
+        vw.SetWorldOriginOffsetD(glm::dvec3(100.0, 0.0, -50.0));
+        const auto path = NavigationSystem::FindVoxelPath(vw, IVec3(105, 2, -45), IVec3(105, 2, -45));
+        REQUIRE(path.size() == 1u);
+        CHECK(path[0].x == doctest::Approx(5.5f));
+        CHECK(path[0].y == doctest::Approx(2.0f));
+        CHECK(path[0].z == doctest::Approx(5.5f));
+    }
+
+    // 2. 异步体素寻路与并发区块流式加卸载/销毁稳定性（验证共享读写锁与析构排空）
+    {
+        VoxelWorld vw;
+        World w;
+        NavigationSystem navSys;
+        std::vector<Entity> agents;
+        for (int i = 0; i < 4; ++i) {
+            Entity a = w.CreateEntity("ChurnAgent_" + std::to_string(i));
+            w.AddComponent<NavAgentComponent>(a);
+            agents.push_back(a);
+        }
+        for (int iter = 0; iter < 12; ++iter) {
+            const float vx = static_cast<float>((iter % 3) * 16);
+            vw.UpdateStreaming(Vec3(vx, 32.0f, 0.0f), 1, 2, 1337u + static_cast<std::uint32_t>(iter), &w, 4, true);
+            for (Entity a : agents) {
+                navSys.RequestVoxelPathAsync(w, a, &vw, IVec3(2, 40, 2), IVec3(12, 40, 12));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            navSys.Update(w, nullptr, 0.0f);
+        }
+        navSys.Clear();
+        vw.ClearAllDimensions(&w);
+    }
+
+    // 3. WorldStreamer 父子层级持久化往返不应重复生成子实体
+    const std::string persistDir = (fs::temp_directory_path() / "vipterra_test_streamer_hierarchy_reg").string();
+    std::error_code ec;
+    fs::remove_all(persistDir, ec);
+    {
+        World world;
+        WorldStreamer streamer;
+        streamer.Configure(64.0f, 0, 1, 4);
+        streamer.SetPersistenceDirectory(persistDir);
+        bool seeded = false;
+        streamer.SetCellCallbacks(
+            [&](int cx, int cz, std::vector<Entity>& out) {
+                if (cx == 0 && cz == 0 && !seeded) {
+                    seeded = true;
+                    Entity parent = world.CreateEntity("ParentRoot");
+                    Entity child = world.CreateEntity("ChildLeaf");
+                    world.SetParent(child, parent);
+                    out.push_back(parent);
+                }
+            },
+            nullptr
+        );
+
+        streamer.Update(world, Vec3(16.0f, 0.0f, 16.0f));
+        REQUIRE(streamer.IsCellLoaded(0, 0));
+        CHECK(world.GetAliveEntities().size() == 2u);
+
+        // 卸载 -> Flush -> 重载两次，验证实总数始终保持 2（父+子），不发生子实体指数复制
+        for (int round = 0; round < 2; ++round) {
+            streamer.Update(world, Vec3(512.0f, 0.0f, 512.0f));
+            CHECK(!streamer.IsCellLoaded(0, 0));
+            CHECK(world.GetAliveEntities().empty());
+            streamer.FlushPersistence(&world);
+
+            streamer.Update(world, Vec3(16.0f, 0.0f, 16.0f));
+            REQUIRE(streamer.IsCellLoaded(0, 0));
+            CHECK(world.GetAliveEntities().size() == 2u);
+            Entity rParent = world.FindEntityByName("ParentRoot");
+            Entity rChild = world.FindEntityByName("ChildLeaf");
+            REQUIRE(world.IsAlive(rParent));
+            REQUIRE(world.IsAlive(rChild));
+            CHECK(world.GetParent(rChild) == rParent);
+        }
+
+        streamer.Clear(&world);
+        CHECK(world.GetAliveEntities().empty());
+    }
+    fs::remove_all(persistDir, ec);
+}
+
+TEST_CASE("AI & Streaming Regression: BT memory growth safety, AppendScheduleEntry, Walk drop clearance & negative cell boundaries") {
+    // 1. BtRepeater 与 BtTimeout 在子节点向 Blackboard 动态插入大量键时不发生悬垂崩溃
+    {
+        World w;
+        AiSystem ai;
+        Entity e = w.CreateEntity("MemGrowNpc");
+        ai.AttachBehaviorTree(e, std::make_shared<BtSequence>(std::vector<std::shared_ptr<BtNode>>{
+            std::make_shared<BtRepeater>(4u, std::make_shared<BtAction>([](World&, Entity, Blackboard& bb, float) {
+                const int idx = bb.Get<int>("counter", 0);
+                bb.Set<int>("dyn_key_" + std::to_string(idx), idx * 10);
+                bb.Set<int>("counter", idx + 1);
+                return BtStatus::Success;
+            })),
+            std::make_shared<BtTimeout>(0.02f, std::make_shared<BtAction>([](World&, Entity, Blackboard&, float) {
+                return BtStatus::Running;
+            }))
+        }));
+        for (int f = 0; f < 6; ++f) {
+            ai.Update(w, 0.01f, 0.2f);
+        }
+        CHECK(ai.GetBlackboard(e).Get<int>("counter") == 4);
+    }
+
+    // 2. AppendScheduleEntry 追加多条目不互相覆盖，且 QueryScheduleActivity 支持跨天 fmod 归环
+    {
+        AiSystem ai;
+        ai.AppendScheduleEntry("Smith", {0.0f, 0.5f, "Forge"});
+        ai.AppendScheduleEntry("Smith", {0.5f, 1.0f, "Rest"});
+        CHECK(ai.QueryScheduleActivity("Smith", 0.25f) == "Forge");
+        CHECK(ai.QueryScheduleActivity("Smith", 0.75f) == "Rest");
+        CHECK(ai.QueryScheduleActivity("Smith", 1.25f) == "Forge");
+    }
+
+    // 3. FindVoxelPath Walk 下落须校验落差上方头顶净空；CancelPathRequest 清除 pathPending
+    {
+        VoxelWorld vw;
+        vw.GetOrCreateChunk(0, 0);
+        // 构造 y=5 平台（起点 (2,6,5)）跳落至 y=4 槽位 (3,5,5)，但在 (3,6,5) 和 (3,7,5) 封堵头顶净空！
+        vw.SetBlock(2, 5, 5, 3);
+        vw.SetBlock(3, 4, 5, 3);
+        vw.SetBlock(3, 6, 5, 3);
+        vw.SetBlock(3, 7, 5, 3);
+        VoxelPathParams params;
+        params.mode = VoxelMoveMode::Walk;
+        params.agentHeightBlocks = 2;
+        const auto blockedDrop = NavigationSystem::FindVoxelPath(vw, IVec3(2, 6, 5), IVec3(3, 5, 5), params);
+        CHECK(blockedDrop.empty());
+
+        World w;
+        NavigationSystem nav;
+        Entity agent = w.CreateEntity("CancelAgent");
+        w.AddComponent<NavAgentComponent>(agent);
+        nav.RequestVoxelPathAsync(w, agent, &vw, IVec3(2, 6, 5), IVec3(2, 6, 5));
+        nav.CancelPathRequest(agent, &w);
+        CHECK_FALSE(w.GetComponent<NavAgentComponent>(agent)->pathPending);
+    }
+
+    // 4. WorldStreamer 负坐标边界单元精确对齐与递归树 Clear
+    {
+        World world;
+        WorldStreamer streamer;
+        streamer.Configure(64.0f, 0, 1, 8);
+        streamer.SetCellCallbacks(
+            [&](int, int, std::vector<Entity>& out) {
+                Entity root = world.CreateEntity("CellRoot");
+                Entity child = world.CreateEntity("CellChild");
+                world.SetParent(child, root);
+                out.push_back(root);
+            },
+            nullptr
+        );
+        streamer.Update(world, Vec3(-64.0f, 0.0f, -64.0f));
+        CHECK(streamer.IsCellLoaded(-1, -1));
+        streamer.Clear(&world);
+        CHECK(world.GetAliveEntities().empty());
+    }
+}

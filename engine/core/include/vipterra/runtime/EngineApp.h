@@ -150,6 +150,8 @@ public:
     const VoxelStreamingConfig& GetVoxelStreamingConfig() const noexcept { return m_voxelStreaming; }
 
 private:
+    void ShutdownInternal();
+
     EngineConfig m_config;
     VoxelStreamingConfig m_voxelStreaming;
     bool m_autoOriginShift = false;

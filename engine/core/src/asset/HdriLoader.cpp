@@ -36,8 +36,17 @@ void StbiSkipStream(void* user, int n) {
 int StbiEofStream(void* user) {
     auto* ctx = static_cast<StbiIfstreamCtx*>(user);
     if (!ctx) return 1;
-    return ctx->ifs.eof() ? 1 : 0;
+    return (ctx->ifs.eof() || ctx->ifs.fail()) ? 1 : 0;
 }
+
+struct StbiFlipGuard {
+    explicit StbiFlipGuard(bool flipY) noexcept {
+        stbi_set_flip_vertically_on_load_thread(flipY ? 1 : 0);
+    }
+    ~StbiFlipGuard() {
+        stbi_set_flip_vertically_on_load_thread(0);
+    }
+};
 
 stbi_io_callbacks MakeIfstreamCallbacks() noexcept {
     return stbi_io_callbacks{&StbiReadStream, &StbiSkipStream, &StbiEofStream};
@@ -53,7 +62,7 @@ bool ImageIO::LoadHdriRGBA32F(const std::string& path, ImageDataRGBA32F& outImag
         return false;
     }
 
-    stbi_set_flip_vertically_on_load_thread(flipY ? 1 : 0);
+    const StbiFlipGuard flipGuard(flipY);
     int w = 0, h = 0, comp = 0;
     const stbi_io_callbacks cb = MakeIfstreamCallbacks();
     float* raw = stbi_loadf_from_callbacks(&cb, &ctx, &w, &h, &comp, 4);
@@ -79,7 +88,7 @@ bool ImageIO::LoadImageRGBA8(const std::string& path, ImageDataRGBA8& outImage, 
         return false;
     }
 
-    stbi_set_flip_vertically_on_load_thread(flipY ? 1 : 0);
+    const StbiFlipGuard flipGuard(flipY);
     int w = 0, h = 0, comp = 0;
     const stbi_io_callbacks cb = MakeIfstreamCallbacks();
     stbi_uc* raw = stbi_load_from_callbacks(&cb, &ctx, &w, &h, &comp, 4);

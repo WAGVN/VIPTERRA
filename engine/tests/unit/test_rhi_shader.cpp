@@ -4,6 +4,7 @@
  */
 
 #include <doctest/doctest.h>
+#include "../TestSupport.h"
 
 #include "vipterra/rhi/ShaderCompiler.h"
 #include "vipterra/rhi/VulkanContext.h"
@@ -39,7 +40,7 @@ TEST_CASE("RHI - NVRHI Vulkan Headless 初始化与离屏 Clear 回读") {
     VulkanContextConfig cfg;
     cfg.headless = true;
     cfg.enableValidation = true;
-    REQUIRE(ctx.Initialize(nullptr, cfg));
+    VIPTERRA_REQUIRE_VULKAN(ctx.Initialize(nullptr, cfg));
     CHECK_FALSE(ctx.GetGpuName().empty());
 
     nvrhi::IDevice* dev = ctx.GetDevice();

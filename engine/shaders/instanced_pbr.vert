@@ -57,6 +57,7 @@ layout(set = 0, binding = 0) uniform SceneUBO {
     vec4 voxelGrassTint;
     vec4 voxelLeavesTint;
     LightGpu lights[16];
+    vec4 clusterParams;
 } scene;
 
 layout(std430, set = 0, binding = 10) readonly buffer ObjectSSBO {

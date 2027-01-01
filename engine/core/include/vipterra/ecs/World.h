@@ -107,6 +107,16 @@ public:
         assert(IsAlive(entity));
         const std::size_t typeId = ComponentTypeRegistry::Id<T>();
         auto& pool = GetOrCreatePoolById<T>(typeId);
+        if constexpr (std::is_same_v<T, TagComponent>) {
+            if (const auto* oldTag = pool.Get(entity)) {
+                if (oldTag->uuid.IsValid()) {
+                    auto it = m_uuidIndex.find(oldTag->uuid);
+                    if (it != m_uuidIndex.end() && it->second == entity) {
+                        m_uuidIndex.erase(it);
+                    }
+                }
+            }
+        }
         T& comp = pool.Emplace(entity, std::forward<Args>(args)...);
         if (typeId < 64) {
             m_slots[entity.index].componentMask |= (std::uint64_t(1) << typeId);
@@ -179,6 +189,27 @@ public:
                         auto it = m_uuidIndex.find(tag->uuid);
                         if (it != m_uuidIndex.end() && it->second == entity) {
                             m_uuidIndex.erase(it);
+                        }
+                    }
+                }
+            }
+            if constexpr (std::is_same_v<T, HierarchyComponent>) {
+                if (auto* hier = pool->Get(entity)) {
+                    if (IsAlive(hier->parent)) {
+                        if (auto* parentHier = pool->Get(hier->parent)) {
+                            auto& ch = parentHier->children;
+                            ch.erase(std::remove(ch.begin(), ch.end(), entity), ch.end());
+                        }
+                    }
+                    const std::vector<Entity> childrenCopy = hier->children;
+                    for (Entity child : childrenCopy) {
+                        if (IsAlive(child)) {
+                            if (auto* childHier = pool->Get(child)) {
+                                childHier->parent = Entity::Null();
+                            }
+                            if (auto* childTf = GetComponent<TransformComponent>(child)) {
+                                childTf->InvalidateLocalCache();
+                            }
                         }
                     }
                 }

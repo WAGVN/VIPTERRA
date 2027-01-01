@@ -10,7 +10,7 @@
 VIPTERRA 采用**引擎源码与游戏项目彻底并列解耦**的目录架构，并通过 `engine://` 与 `project://` URI 方案解析各自资源：
 
 - `engine/core/`：`vipterra_core` 核心静态库（**严禁**包含任何 `editor/` 代码或 `Dear ImGui` 依赖）
-- `engine/tools/`：`vipterra_cook` 离线资产烘焙与区域存档诊断命令行工具（`cook-tex` `.vtex` BC1/BC5/BC7、`cook-mesh` QEM LOD `.vmesh`、`inspect-region`/`migrate-region` `.vreg`，仅链接 `vipterra_core`，无 `editor/`/`ImGui` 依赖）
+- `engine/tools/`：`vipterra_cook` 离线资产烘焙与区域存档诊断工具，以及 `vipterra_pack` 单文件发布打包器（把纯发布运行时、游戏资源与着色器追加封装为一个 exe，均仅链接 `vipterra_core`，无 `editor/`/`ImGui` 依赖）
 - `engine/editor/`：`vipterra_editor_lib` 与独立编辑器可执行文件 `vipterra_editor`（自研 `ImGuiNvrhiBackend`、3D Gizmo、撤销重做、40+ AI JSON-RPC 命令、独立游戏导出器）
 - `engine/runtime/`：`vipterra_runtime` 纯发布态运行时（`VIPTERRA_ENABLE_EDITOR=0`）与 `vipterra_runtime_dev` 开发态运行时（按 `F1` 呼出/隐藏内嵌编辑器）
 - `engine/shaders/`：内置 Vulkan GLSL 450 着色器源码（启动时通过内嵌 `glslang` 编译为 SPIR-V 并缓存至 `${VIPTERRA_BINARY_DIR}/shader_cache`）
@@ -73,7 +73,7 @@ VIPTERRA 采用**引擎源码与游戏项目彻底并列解耦**的目录架构�
 # 1. 配置项目（CMake 4.x 需传入策略下限 3.5；全平台免外部 Vulkan SDK）
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
 
-# 2. 编译全部 9 个目标（Windows MSVC / Linux / macOS 通用）
+# 2. 编译全部构建目标（Windows MSVC / Linux / macOS 通用）
 cmake --build build --config Release --parallel
 
 # 3. 运行单元测试、全功能集成测试与性能基准套件（5 次重复）
@@ -97,6 +97,16 @@ ctest --test-dir build -C Release --output-on-failure
 ./build/bin/Release/vipterra_runtime --project games/MyGame/project.vipproj
 ```
 
+### 单文件发布（双击即玩）
+
+`games/MiniCraft` 提供完整可复现的无控制台 GUI 发布宿主与一键打包脚本：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File games/MiniCraft/package-release.ps1
+```
+
+产物 `dist/MiniCraft.exe` 已内嵌发布运行时、全部游戏资源与引擎着色器，不依赖与它同目录的任何文件；在装有 Vulkan 显卡驱动的 Windows x64 上双击即可进入游戏。详细说明见 [MiniCraft 单文件发布说明](docs/MiniCraft单文件发布说明.md)。
+
 ---
 
 ## 文档索引
@@ -104,3 +114,4 @@ ctest --test-dir build -C Release --output-on-failure
 - [VIPTERRA 开发规范（AGENTS.md）](AGENTS.md)
 - [游戏项目目录与工作流指南（games/README.md）](games/README.md)
 - [VIPTERRA 中文使用说明书](docs/VIPTERRA使用说明书.md)
+- [MiniCraft 单文件发布说明](docs/MiniCraft单文件发布说明.md)

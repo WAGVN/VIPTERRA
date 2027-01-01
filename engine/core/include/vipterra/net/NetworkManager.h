@@ -89,6 +89,7 @@ public:
     void WriteU32(std::uint32_t v);
     void WriteI32(std::int32_t v);
     void WriteF32(float v);
+    void WriteF64(double v);
     void WriteVec3(const Vec3& v);
     void WriteQuat(const Quat& q);
     void WriteString(const std::string& s);
@@ -111,6 +112,7 @@ public:
     bool ReadU32(std::uint32_t& v);
     bool ReadI32(std::int32_t& v);
     bool ReadF32(float& v);
+    bool ReadF64(double& v);
     bool ReadVec3(Vec3& v);
     bool ReadQuat(Quat& q);
     bool ReadString(std::string& s);
@@ -183,6 +185,7 @@ public:
 
     void PushSnapshot(std::uint64_t networkId, const PoseSnapshot& snap);
     bool Sample(std::uint64_t networkId, double renderTime, Vec3& outPos, Quat& outRot) const;
+    void RemoveEntity(std::uint64_t networkId);
     void Clear();
 
 private:

@@ -10,6 +10,17 @@
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
+#if defined(_WIN32)
+#define GLFW_EXPOSE_NATIVE_WIN32
+#include <GLFW/glfw3native.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace vipterra {
 
@@ -19,14 +30,18 @@ bool s_joystick1Present = false;
 bool s_joystick1Checked = false;
 bool s_joystick1IsGamepad = false;
 
-void EnsureGlfwInit() {
+bool EnsureGlfwInit() {
     if (s_glfwRefCount == 0) {
         glfwSetErrorCallback([](int code, const char* desc) {
             VIPTERRA_LOG_ERROR("GLFW", "Error (", code, "): ", desc ? desc : "unknown");
         });
-        glfwInit();
+        if (glfwInit() != GLFW_TRUE) {
+            VIPTERRA_LOG_ERROR("GLFW", "glfwInit failed");
+            return false;
+        }
     }
     ++s_glfwRefCount;
+    return true;
 }
 
 void ReleaseGlfw() {
@@ -41,11 +56,16 @@ Window::~Window() {
 }
 
 bool Window::Initialize(const WindowConfig& config) {
+    if (m_window || m_headless) {
+        Shutdown();
+    }
     m_width = config.width > 0 ? config.width : 1280;
     m_height = config.height > 0 ? config.height : 720;
     m_windowWidth = m_width;
     m_windowHeight = m_height;
     m_headless = config.headless;
+    m_headlessShouldClose = false;
+    m_resized = false;
     m_minimized = false;
 
     if (m_headless) {
@@ -53,9 +73,12 @@ bool Window::Initialize(const WindowConfig& config) {
         return true;
     }
 
-    EnsureGlfwInit();
+    if (!EnsureGlfwInit()) {
+        return false;
+    }
     if (!glfwVulkanSupported()) {
         VIPTERRA_LOG_ERROR("Window", "Vulkan is not supported on this system/GLFW environment!");
+        ReleaseGlfw();
         return false;
     }
 
@@ -66,8 +89,25 @@ bool Window::Initialize(const WindowConfig& config) {
     m_window = glfwCreateWindow(m_width, m_height, config.title.c_str(), nullptr, nullptr);
     if (!m_window) {
         VIPTERRA_LOG_ERROR("Window", "Failed to create GLFW window");
+        ReleaseGlfw();
         return false;
     }
+
+#if defined(_WIN32)
+    // 若宿主 exe 内嵌了 ID=1 的图标资源（发布游戏通常如此），同时用作标题栏大/小图标
+    if (HWND hwnd = glfwGetWin32Window(m_window)) {
+        HINSTANCE instance = GetModuleHandleW(nullptr);
+        HICON largeIcon = static_cast<HICON>(LoadImageW(
+            instance, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED
+        ));
+        HICON smallIcon = static_cast<HICON>(LoadImageW(
+            instance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED
+        ));
+        if (largeIcon) SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(largeIcon));
+        if (smallIcon) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon));
+    }
+#endif
 
     glfwSetWindowUserPointer(m_window, this);
 
@@ -166,6 +206,9 @@ void Window::Shutdown() {
         ReleaseGlfw();
     }
     m_headless = false;
+    m_headlessShouldClose = false;
+    m_minimized = false;
+    m_resized = false;
 }
 
 void Window::PollEvents() {
@@ -198,12 +241,15 @@ void Window::PollEvents() {
 }
 
 bool Window::ShouldClose() const {
-    if (m_headless || !m_window) return false;
+    if (m_headless) return m_headlessShouldClose;
+    if (!m_window) return false;
     return glfwWindowShouldClose(m_window) != 0;
 }
 
 void Window::RequestClose() {
-    if (!m_headless && m_window) {
+    if (m_headless) {
+        m_headlessShouldClose = true;
+    } else if (m_window) {
         glfwSetWindowShouldClose(m_window, GLFW_TRUE);
     }
 }
@@ -225,13 +271,16 @@ void Window::SetCursorLocked(bool locked) {
     }
 }
 
-std::vector<const char*> Window::GetRequiredVulkanInstanceExtensions() {
-    EnsureGlfwInit();
+std::vector<std::string> Window::GetRequiredVulkanInstanceExtensions() {
+    std::vector<std::string> result;
+    if (!EnsureGlfwInit()) return result;
     std::uint32_t count = 0;
     const char** exts = glfwGetRequiredInstanceExtensions(&count);
-    std::vector<const char*> result;
     if (exts && count > 0) {
-        result.assign(exts, exts + count);
+        result.reserve(count);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            if (exts[i]) result.emplace_back(exts[i]);
+        }
     }
     ReleaseGlfw();
     return result;

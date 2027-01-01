@@ -4,6 +4,7 @@
  */
 
 #include <doctest/doctest.h>
+#include "../TestSupport.h"
 
 #ifdef VIPTERRA_HAS_EDITOR_TESTS
 
@@ -19,7 +20,24 @@
 #include "vipterra/runtime/EngineApp.h"
 
 #include <nvrhi/utils.h>
+#include <chrono>
+#include <cmath>
 #include <cstdlib>
+#include <stdexcept>
+#include <thread>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 using namespace vipterra;
 using namespace vipterra::editor;
@@ -78,7 +96,7 @@ TEST_CASE("Editor - AI 原生 JSON-RPC 端到端建场景、模拟、截帧与�
     cfg.startPlaying = false;
 
     EngineApp app;
-    REQUIRE(app.Initialize(cfg));
+    VIPTERRA_REQUIRE_VULKAN(app.Initialize(cfg));
 
     TransformGizmo gizmo;
     UndoRedoStack undo;
@@ -168,12 +186,15 @@ TEST_CASE("Editor - GameExporter 导出纯发布可执行游戏并独立启动�
     opt.projectSourceDir = "test_output/smoke_proj";
     opt.entryScene = "scenes/main.vscene";
     opt.outputDir = "export_test";
-    opt.runSmokeTest = true;
+    // 冒烟测试需要真实 Vulkan 设备（CI 无 GPU 时只校验导出产物，不启动运行时）
+    opt.runSmokeTest = vipterra::test::HasVulkanDevice();
     opt.smokeTestFrames = 5;
 
     const ExportReport rep = GameExporter::Export(opt);
     CHECK(rep.ok);
-    CHECK(rep.smokeTestPassed);
+    if (opt.runSmokeTest) {
+        CHECK(rep.smokeTestPassed);
+    }
     CHECK(FileSystem::Exists(rep.exportedExecutablePath));
     CHECK(FileSystem::Exists(rep.exportManifestPath));
 
@@ -184,7 +205,10 @@ TEST_CASE("Editor - GameExporter 导出纯发布可执行游戏并独立启动�
 
 TEST_CASE("Editor - 中文字体加载与 NVRHI 离屏编辑器 UI 渲染验证") {
     const std::string fontPath = EditorLayer::FindChineseFontPath();
-    REQUIRE_FALSE(fontPath.empty());
+    if (fontPath.empty()) {
+        MESSAGE("跳过中文字体用例：当前系统未安装可用的中文字体（CI 可安装 fonts-noto-cjk）");
+        return;
+    }
     CHECK(FileSystem::Exists(fontPath));
 
     EngineConfig cfg;
@@ -197,7 +221,7 @@ TEST_CASE("Editor - 中文字体加载与 NVRHI 离屏编辑器 UI 渲染验证"
     cfg.startPlaying = false;
 
     EngineApp app;
-    REQUIRE(app.Initialize(cfg));
+    VIPTERRA_REQUIRE_VULKAN(app.Initialize(cfg));
 
     // 先渲染一帧 3D 场景，确保 3D 视口纹理内容就绪
     app.GetRenderer().GetSettings().drawGrid = true;
@@ -289,6 +313,263 @@ TEST_CASE("Editor - 中文字体加载与 NVRHI 离屏编辑器 UI 渲染验证"
     if (std::getenv("VIPTERRA_KEEP_TEST_OUTPUT") == nullptr) {
         std::error_code ec;
         fs::remove_all("test_output", ec);
+    }
+}
+
+TEST_CASE("Editor Regression: TransformGizmo NaN-safe rotation & cache invalidation + GameExporter filename sanitization") {
+    // 1. Rotate 在射线命中平面正心零向量时不产生 NaN 四元数，且正确刷新缓存局部矩阵
+    TransformComponent tf;
+    tf.position = Vec3(0.0f);
+    tf.rotation = Quat(1.0f, 0.0f, 0.0f, 0.0f);
+    (void)tf.GetLocalMatrix();
+
+    TransformGizmo gizmo;
+    gizmo.SetMode(GizmoMode::Rotate);
+    gizmo.SetSpace(GizmoSpace::World);
+
+    const Ray hitRing{Vec3(0.9f, 5.0f, 0.0f), Vec3(0.0f, -1.0f, 0.0f)};
+    const Ray hitCenter{Vec3(0.0f, 5.0f, 0.0f), Vec3(0.0f, -1.0f, 0.0f)};
+    (void)gizmo.UpdateInteraction(hitRing, true, true, false, tf, Vec3(0.0f, 0.0f, 5.0f));
+    (void)gizmo.UpdateInteraction(hitCenter, true, false, false, tf, Vec3(0.0f, 0.0f, 5.0f));
+    (void)gizmo.UpdateInteraction(hitCenter, false, false, true, tf, Vec3(0.0f, 0.0f, 5.0f));
+    CHECK(std::isfinite(tf.rotation.w));
+    CHECK(std::isfinite(tf.rotation.x));
+    CHECK(std::isfinite(tf.rotation.y));
+    CHECK(std::isfinite(tf.rotation.z));
+
+    TransformGizmo::ApplyDelta(tf, GizmoMode::Translate, GizmoSpace::World, Vec3(4.0f, 1.0f, -2.0f));
+    const Mat4 localM = tf.GetLocalMatrix();
+    CHECK(localM[3][0] == doctest::Approx(4.0f));
+    CHECK(localM[3][1] == doctest::Approx(1.0f));
+    CHECK(localM[3][2] == doctest::Approx(-2.0f));
+
+    // 2. GameExporter 非法字符与目录穿越游戏名清理 + 非 Shell 直接子进程冒烟启动
+    const std::string runtimeBin = GameExporter::LocateShippingRuntimeBinary();
+    if (!runtimeBin.empty()) {
+        std::error_code ec;
+        fs::remove_all("export_reg_test", ec);
+        fs::remove_all("test_output_reg", ec);
+        {
+            World scene;
+            Entity cam = scene.CreateEntity("MainCam");
+            scene.AddComponent<CameraComponent>(cam).isPrimary = true;
+            REQUIRE(SceneSerializer::SaveScene(scene, "test_output_reg/scenes/main.vscene").ok);
+        }
+
+        ExportOptions opt;
+        opt.gameName = "../Bad:Game*Name?";
+        opt.projectSourceDir = "test_output_reg";
+        opt.entryScene = "scenes/main.vscene";
+        opt.outputDir = "export_reg_test";
+        opt.runSmokeTest = vipterra::test::HasVulkanDevice();
+        opt.smokeTestFrames = 2;
+
+        const ExportReport rep = GameExporter::Export(opt);
+        CHECK(rep.ok);
+        if (opt.runSmokeTest) {
+            CHECK(rep.smokeTestPassed);
+        }
+        const fs::path exportedPath = fs::u8path(rep.exportedExecutablePath);
+        CHECK(exportedPath.parent_path().filename() == "export_reg_test");
+        CHECK(exportedPath.filename().string().find("..") == std::string::npos);
+        CHECK(FileSystem::Exists(rep.exportedExecutablePath));
+
+        fs::remove_all("export_reg_test", ec);
+        fs::remove_all("test_output_reg", ec);
+    }
+}
+
+namespace {
+std::string SendLocalhostHttpRequest(int port, const std::string& rawHttp) {
+#if defined(_WIN32)
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return {};
+    SOCKET sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock == INVALID_SOCKET) {
+        WSACleanup();
+        return {};
+    }
+#else
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) return {};
+#endif
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<std::uint16_t>(port));
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+
+    std::string response;
+    if (connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+        send(sock, rawHttp.data(), static_cast<int>(rawHttp.size()), 0);
+        char buf[4096];
+        for (;;) {
+            const int n = recv(sock, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            response.append(buf, static_cast<std::size_t>(n));
+        }
+    }
+#if defined(_WIN32)
+    closesocket(sock);
+    WSACleanup();
+#else
+    close(sock);
+#endif
+    return response;
+}
+} // namespace
+
+TEST_CASE("Editor Regression: UndoRedo exception safety, parented Gizmo, JSON-RPC validation, Exporter guards & AiBridge HTTP") {
+    // 1. UndoRedoStack 异常安全（undo 抛异常时命令仍保留在 undo 栈且不推入 redo 栈）
+    {
+        UndoRedoStack stack;
+        int val = 10;
+        stack.Push({
+            "ThrowOnce",
+            [&]() {
+                if (val == 20) {
+                    val = 15;
+                    throw std::runtime_error("simulated undo error");
+                }
+                val = 10;
+            },
+            [&]() { val = 20; }
+        }, true);
+        CHECK(val == 20);
+        CHECK_THROWS_AS(stack.Undo(), std::runtime_error);
+        CHECK(stack.CanUndo());
+        CHECK_FALSE(stack.CanRedo());
+        CHECK(stack.Undo());
+        CHECK(val == 10);
+        CHECK(stack.CanRedo());
+    }
+
+    // 2. TransformGizmo 父子节点世界轴 Delta 变换 + 近平行射线防 NaN
+    {
+        TransformComponent childTf;
+        childTf.position = Vec3(0.0f);
+        // 父节点位于 (10, 0, 0) 并绕 Y 轴旋转 90°
+        const Mat4 parentWorld = glm::translate(Mat4(1.0f), Vec3(10.0f, 0.0f, 0.0f)) *
+                                 glm::rotate(Mat4(1.0f), glm::radians(90.0f), Vec3(0.0f, 1.0f, 0.0f));
+        TransformGizmo::ApplyDelta(childTf, GizmoMode::Translate, GizmoSpace::World, Vec3(1.0f, 0.0f, 0.0f), parentWorld);
+        const Vec3 worldPos = Vec3(parentWorld * Vec4(childTf.position, 1.0f));
+        CHECK(worldPos.x == doctest::Approx(11.0f).epsilon(0.01));
+        CHECK(worldPos.z == doctest::Approx(0.0f).epsilon(0.01));
+
+        TransformGizmo gizmo;
+        gizmo.SetMode(GizmoMode::Translate);
+        // 近平行射线（沿着 +X 方向发射）应有限无 NaN 返回
+        const Ray parallelRay{Vec3(-5.0f, 0.0f, 0.0f), Vec3(1.0f, 0.0f, 0.0f)};
+        const GizmoAxis picked = gizmo.PickAxis(parallelRay, childTf, 1.0f, parentWorld);
+        CHECK((picked == GizmoAxis::X || picked == GizmoAxis::None));
+    }
+
+    // 3. EditorCommandRegistry JSON-RPC 2.0 校验 + 路径穿越保护 + AiAutomationBridge HTTP 鉴权/CSRF 防护
+    if (vipterra::test::HasVulkanDevice()) {
+        EngineConfig cfg;
+        cfg.headless = true;
+        cfg.enableAudioNullFallback = true;
+        cfg.enableValidation = false;
+        cfg.project.windowWidth = 320;
+        cfg.project.windowHeight = 180;
+        cfg.startPlaying = false;
+
+        EngineApp app;
+        REQUIRE(app.Initialize(cfg));
+
+        TransformGizmo gizmo;
+        UndoRedoStack undo;
+        Entity selected = Entity::Null();
+        CameraViewOverride editorCam;
+        EditorCommandRegistry reg;
+        reg.RegisterDefaults({ &app, &gizmo, &undo, &selected, &editorCam, nullptr, nullptr, nullptr });
+
+        const Json emptyBatch = reg.HandleJsonRpc(Json::array());
+        REQUIRE(emptyBatch.contains("error"));
+        CHECK(emptyBatch["error"]["code"].get<int>() == -32600);
+
+        const Json badParams = reg.HandleJsonRpc({ {"jsonrpc", "2.0"}, {"id", 10}, {"method", "scene.summary"}, {"params", 123} });
+        REQUIRE(badParams.contains("error"));
+        CHECK(badParams["error"]["code"].get<int>() == -32602);
+
+        CHECK(reg.Execute("project.create_game", { {"name", "../Escape"}, {"baseDir", "test_output_reg_cmd"} }).value("ok", true) == false);
+        CHECK(reg.Execute("project.create_game", { {"name", "CON"}, {"baseDir", "test_output_reg_cmd"} }).value("ok", true) == false);
+        CHECK(reg.Execute("camera.set_editor_view", { {"position", {1, 2, 3}}, {"target", {1, 2, 3}} }).value("ok", true) == false);
+
+        AiAutomationBridge bridge;
+        int boundPort = 0;
+        for (int p = 48210; p <= 48260; ++p) {
+            if (bridge.StartHttpServer(p)) {
+                boundPort = p;
+                break;
+            }
+        }
+        REQUIRE(boundPort > 0);
+        // 同端口二次启动必须同步失败返回 false
+        AiAutomationBridge duplicate;
+        CHECK_FALSE(duplicate.StartHttpServer(boundPort));
+
+        // 含 Origin 请求头的跨站请求必须被 403 拒绝
+        const std::string csrfResp = SendLocalhostHttpRequest(
+            boundPort,
+            "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(boundPort) +
+            "\r\nOrigin: http://evil.example\r\nContent-Length: 2\r\n\r\n{}"
+        );
+        CHECK(csrfResp.find("403 Forbidden") != std::string::npos);
+
+        // 合法本地 POST /rpc 请求在主线程 PumpPendingRequests 下返回 200 OK
+        const std::string payload = R"({"jsonrpc":"2.0","id":77,"method":"scene.summary","params":{}})";
+        const std::string rawReq =
+            "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(boundPort) +
+            "\r\nContent-Length: " + std::to_string(payload.size()) + "\r\n\r\n" + payload;
+        std::string rpcResp;
+        std::thread clientThread([&]() { rpcResp = SendLocalhostHttpRequest(boundPort, rawReq); });
+        for (int iter = 0; iter < 100; ++iter) {
+            bridge.PumpPendingRequests(reg);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        clientThread.join();
+        CHECK(rpcResp.find("200 OK") != std::string::npos);
+        CHECK(rpcResp.find("\"id\":77") != std::string::npos);
+
+        bridge.StopHttpServer();
+        app.Shutdown();
+        std::error_code ec;
+        fs::remove_all("test_output_reg_cmd", ec);
+    }
+
+    // 4. GameExporter 校验：复制着色器文件数 > 0、禁止导出到源码目录内部、Windows 保留名 CON 安全转义
+    const std::string runtimeBin = GameExporter::LocateShippingRuntimeBinary();
+    if (!runtimeBin.empty()) {
+        std::error_code ec;
+        fs::remove_all("test_output_exp_guard", ec);
+        fs::remove_all("test_output_exp_src", ec);
+        {
+            World scene;
+            Entity cam = scene.CreateEntity("MainCam");
+            scene.AddComponent<CameraComponent>(cam).isPrimary = true;
+            REQUIRE(SceneSerializer::SaveScene(scene, "test_output_exp_src/scenes/main.vscene").ok);
+        }
+
+        ExportOptions insideSrc;
+        insideSrc.gameName = "BadSelf";
+        insideSrc.projectSourceDir = "test_output_exp_src";
+        insideSrc.outputDir = "test_output_exp_src/scenes/nested_out";
+        CHECK_FALSE(GameExporter::Export(insideSrc).ok);
+
+        ExportOptions reserved;
+        reserved.gameName = "CON";
+        reserved.projectSourceDir = "test_output_exp_src";
+        reserved.entryScene = "scenes/main.vscene";
+        reserved.outputDir = "test_output_exp_guard";
+        reserved.runSmokeTest = false;
+        const ExportReport rep = GameExporter::Export(reserved);
+        CHECK(rep.ok);
+        CHECK(rep.copiedAssetFiles > 0u);
+        const std::string exeBase = fs::u8path(rep.exportedExecutablePath).filename().string();
+        CHECK(exeBase.rfind("_CON", 0) == 0);
+
+        fs::remove_all("test_output_exp_guard", ec);
+        fs::remove_all("test_output_exp_src", ec);
     }
 }
 

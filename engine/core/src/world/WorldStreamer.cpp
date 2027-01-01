@@ -36,22 +36,58 @@ namespace {
 class DiskCellStateStore final : public ICellStateStore {
 public:
     explicit DiskCellStateStore(std::string dir) : m_dir(std::move(dir)) {}
+    ~DiskCellStateStore() override { Flush(); }
 
     bool SaveCellState(int cx, int cz, const std::vector<std::uint8_t>& data) override {
         if (m_dir.empty()) return false;
         const std::uint64_t key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(cx)) << 32) |
                                   static_cast<std::uint32_t>(cz);
         const std::string path = m_dir + "/cell_" + std::to_string(cx) + "_" + std::to_string(cz) + ".vcell";
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_writeCache[key] = data;
-        m_pending.erase(
-            std::remove_if(m_pending.begin(), m_pending.end(),
-                [](const std::future<Result>& f) {
-                    return !f.valid() || f.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-                }),
-            m_pending.end()
+        std::shared_ptr<StoreState> state = m_state;
+        std::uint64_t seq = 0;
+        std::shared_ptr<std::mutex> keyMutex;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            seq = state->nextSeq++;
+            state->writeCache[key] = CachedWrite{data, seq};
+            auto& mtxPtr = state->keyWriteMutexes[key];
+            if (!mtxPtr) mtxPtr = std::make_shared<std::mutex>();
+            keyMutex = mtxPtr;
+            m_pending.erase(
+                std::remove_if(m_pending.begin(), m_pending.end(),
+                    [](const std::future<Result>& f) {
+                        return !f.valid() || f.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+                    }),
+                m_pending.end()
+            );
+        }
+        std::future<Result> fut = JobSystem::Instance().Submit(
+            [state, keyMutex, key, seq, path, bytes = data]() -> Result {
+                std::lock_guard<std::mutex> ioLock(*keyMutex);
+                {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    auto it = state->writeCache.find(key);
+                    if (it != state->writeCache.end() && it->second.seq > seq) {
+                        // 已有更新序号等待或已落盘，跳过过期版本覆盖新数据
+                        return Result::Ok();
+                    }
+                }
+                Result res = SaveSystem::SaveBinary(path, 1u, bytes);
+                {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    auto it = state->writeCache.find(key);
+                    if (it != state->writeCache.end() && it->second.seq == seq) {
+                        state->writeCache.erase(it);
+                    }
+                }
+                return res;
+            },
+            JobPriority::Low
         );
-        m_pending.push_back(SaveSystem::SaveBinaryAsync(path, 1u, data));
+        if (fut.valid()) {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            m_pending.push_back(std::move(fut));
+        }
         return true;
     }
 
@@ -60,9 +96,9 @@ public:
         const std::uint64_t key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(cx)) << 32) |
                                   static_cast<std::uint32_t>(cz);
         {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            if (auto it = m_writeCache.find(key); it != m_writeCache.end()) {
-                outData = it->second;
+            std::lock_guard<std::mutex> lock(m_state->mutex);
+            if (auto it = m_state->writeCache.find(key); it != m_state->writeCache.end()) {
+                outData = it->second.data;
                 return true;
             }
         }
@@ -74,7 +110,7 @@ public:
     void Flush() override {
         std::vector<std::future<Result>> futs;
         {
-            std::lock_guard<std::mutex> lock(m_mutex);
+            std::lock_guard<std::mutex> lock(m_state->mutex);
             futs.swap(m_pending);
         }
         for (auto& f : futs) {
@@ -83,9 +119,19 @@ public:
     }
 
 private:
+    struct CachedWrite {
+        std::vector<std::uint8_t> data;
+        std::uint64_t seq = 0;
+    };
+    struct StoreState {
+        std::mutex mutex;
+        std::unordered_map<std::uint64_t, CachedWrite> writeCache;
+        std::unordered_map<std::uint64_t, std::shared_ptr<std::mutex>> keyWriteMutexes;
+        std::uint64_t nextSeq = 1;
+    };
+
     std::string m_dir;
-    std::mutex m_mutex;
-    std::unordered_map<std::uint64_t, std::vector<std::uint8_t>> m_writeCache;
+    std::shared_ptr<StoreState> m_state = std::make_shared<StoreState>();
     std::vector<std::future<Result>> m_pending;
 };
 
@@ -107,8 +153,9 @@ std::vector<std::uint8_t> SerializeCellEntities(
 ) {
     const Vec3 origin = ComputeCellOrigin(cx, cz, cellSize, originOffset);
     std::vector<Entity> all;
+    std::unordered_set<std::uint64_t> seen;
     std::function<void(Entity)> collect = [&](Entity e) {
-        if (!world.IsAlive(e)) return;
+        if (!world.IsAlive(e) || !seen.insert(e.Pack()).second) return;
         all.push_back(e);
         for (Entity c : world.GetChildrenRaw(e)) {
             collect(c);
@@ -191,7 +238,11 @@ bool DeserializeCellEntities(
                 if (auto it = uuidToEntity.find(sl->animatorUuid); it != uuidToEntity.end()) sl->animatorEntity = it->second;
             }
         }
-        outEntities.insert(outEntities.end(), created.begin(), created.end());
+        for (Entity e : created) {
+            if (world.GetParent(e).IsNull()) {
+                outEntities.push_back(e);
+            }
+        }
         return true;
     } catch (...) {
         return false;
@@ -207,10 +258,10 @@ std::uint64_t WorldStreamer::PackCellKey(int cx, int cz) noexcept {
 }
 
 IVec2 WorldStreamer::WorldToCell(const Vec3& pos) const noexcept {
-    const double inv = 1.0 / static_cast<double>(std::max(1.0f, m_cellSize));
+    const double cell = static_cast<double>(std::max(1.0f, m_cellSize));
     const double wx = static_cast<double>(pos.x) + m_originOffset.x;
     const double wz = static_cast<double>(pos.z) + m_originOffset.z;
-    return IVec2(static_cast<int>(std::floor(wx * inv)), static_cast<int>(std::floor(wz * inv)));
+    return IVec2(static_cast<int>(std::floor(wx / cell)), static_cast<int>(std::floor(wz / cell)));
 }
 
 void WorldStreamer::Configure(float cellSize, int loadRadius, int unloadRadius, int maxLoadsPerFrame) {
@@ -456,6 +507,7 @@ void WorldStreamer::UpdateHlodProxies(World& world, const IVec2& center) {
         auto& mr = world.AddComponent<MeshRendererComponent>(proxy);
         mr.meshPath = desiredMesh;
         mr.castShadows = false;
+        TransformSystem::UpdateSubtree(world, proxy);
         m_hlodProxies[key] = HlodProxyState{proxy, desiredLevel};
     }
 }
@@ -479,16 +531,23 @@ void WorldStreamer::FlushAsyncLoads(World& world) {
             lc.cx = payload.cx;
             lc.cz = payload.cz;
             const Vec3 cellOrigin = ComputeCellOrigin(payload.cx, payload.cz, m_cellSize, m_originOffset);
+            bool restored = false;
             if (payload.hasSavedState) {
-                DeserializeCellEntities(world, payload.savedBytes, cellOrigin, lc.entities);
-            } else if (payload.hasPrefab) {
-                Entity inst = SceneSerializer::InstantiatePrefab(
-                    world, payload.prefabPath, cellOrigin, std::nullopt, std::string{}, false
-                );
-                if (!inst.IsNull()) lc.entities.push_back(inst);
+                restored = DeserializeCellEntities(world, payload.savedBytes, cellOrigin, lc.entities);
             }
-            if (m_onLoad && !payload.hasSavedState) {
-                m_onLoad(payload.cx, payload.cz, lc.entities);
+            if (!restored) {
+                if (payload.hasPrefab || m_cellPrefabs.find(key) != m_cellPrefabs.end()) {
+                    const std::string prefab = payload.hasPrefab ? payload.prefabPath : m_cellPrefabs.at(key);
+                    if (!prefab.empty()) {
+                        Entity inst = SceneSerializer::InstantiatePrefab(
+                            world, prefab, cellOrigin, std::nullopt, std::string{}, false
+                        );
+                        if (!inst.IsNull()) lc.entities.push_back(inst);
+                    }
+                }
+                if (m_onLoad) {
+                    m_onLoad(payload.cx, payload.cz, lc.entities);
+                }
             }
             m_loadedCells.emplace(key, std::move(lc));
         }
@@ -498,6 +557,13 @@ void WorldStreamer::FlushAsyncLoads(World& world) {
 
 void WorldStreamer::Update(World& world, const Vec3& viewerPos) {
     if (!m_enabled) return;
+    m_cancelledAsyncLoads.erase(
+        std::remove_if(m_cancelledAsyncLoads.begin(), m_cancelledAsyncLoads.end(),
+            [](const std::future<PreparedCellPayload>& f) {
+                return !f.valid() || f.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+            }),
+        m_cancelledAsyncLoads.end()
+    );
     const IVec2 center = WorldToCell(viewerPos);
     const bool centerMoved = !m_hasLastCenter || (center != m_lastCenter);
 
@@ -545,6 +611,9 @@ void WorldStreamer::Update(World& world, const Vec3& viewerPos) {
         for (auto it = m_asyncLoads.begin(); it != m_asyncLoads.end(); ) {
             if (isBeyondUnload(it->second.cx, it->second.cz) || !IsCellAllowedByDataLayer(it->first)) {
                 if (it->second.cancelled) it->second.cancelled->store(true, std::memory_order_release);
+                if (it->second.future.valid()) {
+                    m_cancelledAsyncLoads.push_back(std::move(it->second.future));
+                }
                 it = m_asyncLoads.erase(it);
             } else {
                 ++it;
@@ -610,7 +679,8 @@ void WorldStreamer::Update(World& world, const Vec3& viewerPos) {
         return true;
     };
 
-    // 先将队列前沿有磁盘 IO / 预制体的分区异步提交给 JobSystem（无磁盘/回调的纯回调分区走主线程预算提交）
+    // 限制同时在途异步任务数，避免一次排空整个队列导致后续预取无法工作及并发 IO 过载
+    const std::size_t maxAsyncInFlight = static_cast<std::size_t>(std::max(4, m_budget.maxCellsPerFrame * 2));
     while (m_queueCursor < m_pendingQueue.size()) {
         const PendingCell cell = m_pendingQueue[m_queueCursor];
         const std::uint64_t key = PackCellKey(cell.cx, cell.cz);
@@ -622,6 +692,7 @@ void WorldStreamer::Update(World& world, const Vec3& viewerPos) {
         const std::string prefabPath = (pIt != m_cellPrefabs.end()) ? pIt->second : std::string{};
         const bool needsAsyncIo = m_asyncLoading && ((m_cellStore != nullptr) || !prefabPath.empty());
         if (needsAsyncIo) {
+            if (m_asyncLoads.size() >= maxAsyncInFlight) break;
             ++m_queueCursor;
             auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
             std::shared_ptr<ICellStateStore> store = m_cellStore;
@@ -642,11 +713,7 @@ void WorldStreamer::Update(World& world, const Vec3& viewerPos) {
                 } else if (!prefabPath.empty()) {
                     payload.prefabPath = prefabPath;
                     payload.hasPrefab = true;
-                    std::string txt;
-                    if (FileSystem::ReadTextFile(prefabPath, txt)) {
-                        payload.estimatedBytes = txt.size();
-                    }
-                    payload.estimatedEntities = 1u;
+                    (void)SceneSerializer::PrewarmPrefabCache(prefabPath, &payload.estimatedBytes, &payload.estimatedEntities);
                 }
                 return payload;
             });
@@ -712,14 +779,23 @@ void WorldStreamer::Update(World& world, const Vec3& viewerPos) {
         lc.cx = payload.cx;
         lc.cz = payload.cz;
         const Vec3 cellOrigin = ComputeCellOrigin(payload.cx, payload.cz, m_cellSize, m_originOffset);
+        bool restored = false;
         if (payload.hasSavedState) {
             if (DeserializeCellEntities(world, payload.savedBytes, cellOrigin, lc.entities)) {
                 spawnedPrefab = true;
+                restored = true;
             }
-        } else {
-            if (payload.hasPrefab) {
+        }
+        if (!restored) {
+            std::string prefab = payload.hasPrefab ? payload.prefabPath : std::string{};
+            if (prefab.empty()) {
+                if (auto pfIt = m_cellPrefabs.find(key); pfIt != m_cellPrefabs.end()) {
+                    prefab = pfIt->second;
+                }
+            }
+            if (!prefab.empty()) {
                 Entity inst = SceneSerializer::InstantiatePrefab(
-                    world, payload.prefabPath, cellOrigin, std::nullopt, std::string{}, false
+                    world, prefab, cellOrigin, std::nullopt, std::string{}, false
                 );
                 if (!inst.IsNull()) {
                     lc.entities.push_back(inst);
@@ -731,40 +807,63 @@ void WorldStreamer::Update(World& world, const Vec3& viewerPos) {
             }
         }
         bytesThisFrame += payload.estimatedBytes;
-        entitiesThisFrame += static_cast<std::uint32_t>(std::max<std::size_t>(1u, lc.entities.size()));
+        const std::uint32_t actualCount = static_cast<std::uint32_t>(std::max<std::size_t>(1u, lc.entities.size()));
+        entitiesThisFrame += std::max(payload.estimatedEntities, actualCount);
         m_loadedCells.emplace(key, std::move(lc));
         ++loadedThisFrame;
     }
 
+    UpdateHlodProxies(world, center);
     if (spawnedPrefab) {
         TransformSystem::UpdateAll(world);
     }
-    UpdateHlodProxies(world, center);
     PrefetchNextQueuedCells();
 }
 
 void WorldStreamer::Clear(World* world) {
     for (auto& [key, asyncTask] : m_asyncLoads) {
         if (asyncTask.cancelled) asyncTask.cancelled->store(true, std::memory_order_release);
-        if (asyncTask.future.valid()) (void)asyncTask.future.get();
+    }
+    for (auto& [key, asyncTask] : m_asyncLoads) {
+        if (asyncTask.future.valid()) asyncTask.future.wait();
     }
     m_asyncLoads.clear();
+    for (auto& f : m_cancelledAsyncLoads) {
+        if (f.valid()) f.wait();
+    }
+    m_cancelledAsyncLoads.clear();
 
     if (world) {
         FlushPersistence(world);
         std::vector<std::string> unloadedMeshes;
         std::vector<std::string> unloadedTextures;
+        auto collectTree = [&](Entity root) {
+            std::function<void(Entity)> walk = [&](Entity cur) {
+                if (!world->IsAlive(cur)) return;
+                if (const auto* mr = world->GetComponent<MeshRendererComponent>(cur)) {
+                    if (!mr->meshPath.empty()) unloadedMeshes.push_back(mr->meshPath);
+                    if (!mr->material.baseColorTexture.empty()) unloadedTextures.push_back(mr->material.baseColorTexture);
+                    if (!mr->material.normalTexture.empty()) unloadedTextures.push_back(mr->material.normalTexture);
+                    if (!mr->material.metallicRoughnessTexture.empty()) unloadedTextures.push_back(mr->material.metallicRoughnessTexture);
+                    if (!mr->material.occlusionTexture.empty()) unloadedTextures.push_back(mr->material.occlusionTexture);
+                    if (!mr->material.emissiveTexture.empty()) unloadedTextures.push_back(mr->material.emissiveTexture);
+                }
+                if (const auto* ic = world->GetComponent<InstancedMeshComponent>(cur)) {
+                    if (!ic->meshPath.empty()) unloadedMeshes.push_back(ic->meshPath);
+                }
+                for (Entity child : world->GetChildrenRaw(cur)) walk(child);
+            };
+            walk(root);
+        };
         for (auto& kv : m_loadedCells) {
             if (m_onUnload) m_onUnload(kv.second.cx, kv.second.cz);
             for (Entity e : kv.second.entities) {
-                if (const auto* mr = world->GetComponent<MeshRendererComponent>(e)) {
-                    if (!mr->meshPath.empty()) unloadedMeshes.push_back(mr->meshPath);
-                    if (!mr->material.baseColorTexture.empty()) unloadedTextures.push_back(mr->material.baseColorTexture);
-                }
+                collectTree(e);
                 if (world->IsAlive(e)) world->DestroyEntity(e, true);
             }
         }
         for (auto& kv : m_hlodProxies) {
+            collectTree(kv.second.entity);
             if (world->IsAlive(kv.second.entity)) world->DestroyEntity(kv.second.entity, true);
         }
         CleanupUnloadedCellResources(*world, unloadedMeshes, unloadedTextures);

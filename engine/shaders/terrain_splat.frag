@@ -33,6 +33,7 @@ layout(set = 0, binding = 0) uniform SceneUBO {
     vec4 voxelGrassTint; // w = csmCascadeCount
     vec4 voxelLeavesTint;
     LightGpu lights[16];
+    vec4 clusterParams;  // x = enableClustered (>0.5), y = nearPlane, z = farPlane, w = clusterLightCount
 } scene;
 
 layout(set = 0, binding = 1) uniform sampler uClampSampler;
@@ -44,6 +45,18 @@ layout(set = 0, binding = 6) uniform texture2D uBrdfLut;
 layout(set = 0, binding = 7) uniform texture2DArray uShadowMap;
 layout(set = 0, binding = 8) uniform texture2D uSsaoMap;
 layout(set = 0, binding = 9) uniform sampler uNearestSampler;
+
+layout(std430, set = 0, binding = 12) readonly buffer ClusterLightGrid {
+    uvec2 clusterGrid[];
+};
+
+layout(std430, set = 0, binding = 13) readonly buffer ClusterLightIndices {
+    uint clusterIndices[];
+};
+
+layout(std430, set = 0, binding = 14) readonly buffer ClusterLightData {
+    LightGpu clusterLights[];
+};
 
 layout(set = 1, binding = 0) uniform TerrainObjUBO {
     mat4 model;
@@ -66,6 +79,11 @@ const vec2 kPoissonDisk[8] = vec2[](
     vec2(-0.91588581,  0.45771432), vec2(-0.81544232, -0.87912464),
     vec2(-0.38277543,  0.27676845), vec2( 0.97484398,  0.75648379)
 );
+
+vec3 SafeNormalize(vec3 v, vec3 fallback) {
+    float len2 = dot(v, v);
+    return (len2 > 1e-20) ? (v * inversesqrt(len2)) : fallback;
+}
 
 vec3 RotateY(vec3 v, float rad) {
     float c = cos(rad); float s = sin(rad);
@@ -205,6 +223,50 @@ void main() {
         Lo += ((vec3(1.0) - F) * albedo / kPi + specular) * radiance * NdotL * shadow;
     }
 
+    if (scene.clusterParams.x > 0.5 && scene.clusterParams.w > 0.5) {
+        vec4 clipP = scene.viewProj * vec4(inWorldPos, 1.0);
+        vec2 ndc = clipP.xy / max(abs(clipP.w), 1e-5);
+        vec2 uvNdc = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        vec3 viewP = (scene.view * vec4(inWorldPos, 1.0)).xyz;
+        float viewDepth = max(-viewP.z, scene.clusterParams.y);
+        float nearP = max(scene.clusterParams.y, 0.01);
+        float farP = max(scene.clusterParams.z, nearP + 1.0);
+        uint cx = uint(clamp(floor(uvNdc.x * 16.0), 0.0, 15.0));
+        uint cy = uint(clamp(floor(uvNdc.y * 9.0), 0.0, 8.0));
+        float zNorm = log(viewDepth / nearP) / log(farP / nearP);
+        uint cz = uint(clamp(floor(zNorm * 24.0), 0.0, 23.0));
+        uint cIdx = cz * (16u * 9u) + cy * 16u + cx;
+        uvec2 cInfo = clusterGrid[cIdx];
+        uint cCount = min(cInfo.y, 64u);
+        for (uint k = 0u; k < cCount; ++k) {
+            LightGpu light = clusterLights[clusterIndices[cInfo.x + k]];
+            int type = int(light.positionType.w);
+            vec3 toLight = light.positionType.xyz - inWorldPos;
+            float range = max(light.directionRange.w, 0.1);
+            float distSq = dot(toLight, toLight);
+            if (distSq >= range * range) continue;
+            float dist = sqrt(distSq);
+            vec3 L = toLight / max(dist, 1e-4);
+            float ratio = dist / range;
+            float falloff = clamp(1.0 - ratio * ratio * ratio * ratio, 0.0, 1.0);
+            float attenuation = (falloff * falloff) / max(distSq, 1.0);
+            if (type == 2) {
+                float theta = dot(-L, SafeNormalize(light.directionRange.xyz, vec3(0.0, -1.0, 0.0)));
+                float eps = max(light.spotParams.x - light.spotParams.y, 1e-4);
+                attenuation *= clamp((theta - light.spotParams.y) / eps, 0.0, 1.0);
+            }
+            vec3 H = SafeNormalize(V + L, N);
+            float NdotL = max(dot(N, L), 0.0);
+            if (NdotL <= 0.0) continue;
+            vec3 radiance = light.colorIntensity.rgb * light.colorIntensity.w * attenuation;
+            float NDF = DistributionGGX(N, H, roughness);
+            float G = GeometrySmith(N, V, L, roughness);
+            vec3 F = FresnelSchlick(max(dot(H, V), 0.0), F0);
+            vec3 specular = (NDF * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
+            Lo += ((vec3(1.0) - F) * albedo / kPi + specular) * radiance * NdotL;
+        }
+    }
+
     float ssao = 1.0;
     if (scene.renderFlags.y > 0.5) {
         vec2 screenUV = gl_FragCoord.xy * scene.screenParams.xy;
@@ -220,7 +282,7 @@ void main() {
     vec3 specularIbl = prefiltered * (F_ibl * brdf.x + brdf.y);
 
     float iblIntensity = scene.cameraPos.w * max(scene.timeParams.y, 0.05);
-    vec3 ambient = ((vec3(1.0) - F_ibl) * diffuseIbl + specularIbl * mix(1.0, ssao, 0.35)) * iblIntensity * ssao;
+    vec3 ambient = ((vec3(1.0) - F_ibl) * diffuseIbl * ssao + specularIbl * mix(1.0, ssao, 0.35)) * iblIntensity;
     vec3 finalColor = ambient + Lo;
     if (scene.fogParams1.w > 0.5) {
         float viewDist = max(0.0, length(scene.cameraPos.xyz - inWorldPos) - scene.fogParams2.y);

@@ -11,15 +11,31 @@
 #include <glslang/Public/ShaderLang.h>
 #include <SPIRV/GlslangToSpv.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace vipterra {
 
 namespace {
 
 std::mutex s_glslangMutex;
+std::mutex s_cacheDirMutex;
 bool s_glslangInitialized = false;
 std::string& CacheDirStorage() {
     static std::string s_dir;
@@ -60,15 +76,48 @@ std::string InjectDefines(const std::string& source, const std::vector<std::stri
         defBlock += d;
         defBlock.push_back('\n');
     }
-    const std::size_t verPos = source.find("#version");
-    if (verPos == std::string::npos) {
-        return defBlock + source;
+
+    // 逐行查找实际 #version 指令（跳过空白和单行/多行注释），防止匹配注释内的 "#version"
+    std::size_t pos = 0;
+    bool inBlockComment = false;
+    while (pos < source.size()) {
+        std::size_t lineEnd = source.find('\n', pos);
+        if (lineEnd == std::string::npos) lineEnd = source.size();
+        else ++lineEnd;
+
+        std::size_t i = pos;
+        while (i < lineEnd) {
+            if (inBlockComment) {
+                const std::size_t close = source.find("*/", i);
+                if (close == std::string::npos || close >= lineEnd) {
+                    i = lineEnd;
+                    break;
+                }
+                i = close + 2;
+                inBlockComment = false;
+                continue;
+            }
+            while (i < lineEnd && (source[i] == ' ' || source[i] == '\t' || source[i] == '\r')) ++i;
+            if (i + 1 < lineEnd && source[i] == '/' && source[i + 1] == '/') {
+                i = lineEnd;
+                break;
+            }
+            if (i + 1 < lineEnd && source[i] == '/' && source[i + 1] == '*') {
+                inBlockComment = true;
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if (i < lineEnd && source.compare(i, 8, "#version") == 0) {
+            if (lineEnd > 0 && source[lineEnd - 1] == '\n') {
+                return source.substr(0, lineEnd) + defBlock + source.substr(lineEnd);
+            }
+            return source + "\n" + defBlock;
+        }
+        pos = lineEnd;
     }
-    const std::size_t eolPos = source.find('\n', verPos);
-    if (eolPos == std::string::npos) {
-        return source + "\n" + defBlock;
-    }
-    return source.substr(0, eolPos + 1) + defBlock + source.substr(eolPos + 1);
+    return defBlock + source;
 }
 
 std::string HashHex(std::uint64_t h) {
@@ -83,9 +132,46 @@ std::string HashHex(std::uint64_t h) {
 
 struct SpvCacheHeader {
     char magic[8];
-    std::int64_t sourceMtimeNs = 0;
+    std::uint64_t sourceHash = 0;
+    std::uint64_t definesHash = 0;
+    std::uint32_t optFlag = 0;
+    std::uint32_t stage = 0;
 };
-constexpr char kSpvMagic[8] = {'V', 'S', 'P', 'V', '_', 'V', '2', '\0'};
+constexpr char kSpvMagic[8] = {'V', 'S', 'P', 'V', '_', 'V', '4', '\0'};
+
+bool AtomicWriteCacheFile(const std::string& dstPath, const void* data, std::size_t byteSize) {
+    namespace fs = std::filesystem;
+    static std::atomic<std::uint64_t> s_seq{1};
+    const std::uint64_t seq = s_seq.fetch_add(1, std::memory_order_relaxed);
+#if defined(_WIN32)
+    const unsigned long pid = static_cast<unsigned long>(_getpid());
+#else
+    const unsigned long pid = static_cast<unsigned long>(getpid());
+#endif
+    const std::string tmpPath = dstPath + "." + std::to_string(pid) + "." + std::to_string(seq) + ".tmp";
+    if (!FileSystem::WriteBinaryFile(tmpPath, data, byteSize)) {
+        std::error_code ec;
+        fs::remove(fs::u8path(tmpPath), ec);
+        return false;
+    }
+#if defined(_WIN32)
+    if (!MoveFileExW(fs::u8path(tmpPath).wstring().c_str(), fs::u8path(dstPath).wstring().c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::error_code ec;
+        fs::remove(fs::u8path(tmpPath), ec);
+        return false;
+    }
+    return true;
+#else
+    std::error_code ec;
+    fs::rename(fs::u8path(tmpPath), fs::u8path(dstPath), ec);
+    if (ec) {
+        fs::remove(fs::u8path(tmpPath), ec);
+        return false;
+    }
+    return true;
+#endif
+}
 
 } // namespace
 
@@ -133,9 +219,24 @@ bool ShaderCompiler::CompileGlslToSpirv(
     outSpirv.clear();
     glslang::SpvOptions spvOptions;
     spvOptions.generateDebugInfo = false;
+#ifdef NDEBUG
+    spvOptions.disableOptimizer = false;
+#else
     spvOptions.disableOptimizer = true;
+#endif
     spvOptions.validate = true;
-    glslang::GlslangToSpv(*program.getIntermediate(lang), outSpirv, &spvOptions);
+    spv::SpvBuildLogger spvLogger;
+    glslang::GlslangToSpv(*program.getIntermediate(lang), outSpirv, &spvLogger, &spvOptions);
+    const std::string spvLog = spvLogger.getAllMessages();
+    if (!spvLog.empty()) {
+        if (spvLog.find("error:") != std::string::npos || spvLog.find("Error:") != std::string::npos ||
+            spvLog.find("Validation") != std::string::npos) {
+            if (outError) *outError = spvLog;
+            VIPTERRA_LOG_ERROR("ShaderCompiler", "SPIR-V generation/validation failed (", debugName, "): ", spvLog);
+            outSpirv.clear();
+            return false;
+        }
+    }
     return !outSpirv.empty();
 }
 
@@ -149,27 +250,44 @@ nvrhi::ShaderHandle ShaderCompiler::CreateShaderFromFile(
 ) {
     if (!device) return nullptr;
     const std::string resolved = FileSystem::ResolveAssetPath(path);
-    const std::int64_t mtimeNs = FileSystem::GetFileLastWriteTimeNs(resolved);
-
-    std::string cacheKeySrc = "VIPTERRA_SPV_V2|" + resolved + "|stage=" + std::to_string(static_cast<int>(stage));
-    for (const auto& d : defines) {
-        cacheKeySrc += "|D:";
-        cacheKeySrc += d;
+    std::string source;
+    if (!FileSystem::ReadTextFile(resolved, source)) {
+        VIPTERRA_LOG_ERROR("ShaderCompiler", "Failed to read shader file: ", resolved);
+        return nullptr;
     }
+    const std::uint64_t sourceHash = FileSystem::HashString64(source);
+#ifdef NDEBUG
+    constexpr std::uint32_t kOptFlag = 1u;
+#else
+    constexpr std::uint32_t kOptFlag = 0u;
+#endif
+
+    std::string definesCanonical;
+    for (const auto& d : defines) {
+        definesCanonical += std::to_string(d.size()) + ":" + d + "|";
+    }
+    definesCanonical += "entry=" + entryPoint;
+    const std::uint64_t definesHash = FileSystem::HashString64(definesCanonical);
+
+    std::string cacheKeySrc = "VIPTERRA_SPV_V4|" + resolved + "|stage=" + std::to_string(static_cast<int>(stage)) +
+                              "|opt=" + std::to_string(kOptFlag) + "|dh=" + HashHex(definesHash);
     const std::string cachePath = FileSystem::NormalizePath(
         GetCacheDirectory() + "/" + HashHex(FileSystem::HashString64(cacheKeySrc)) + ".spv"
     );
 
     std::vector<std::uint32_t> spirv;
     bool loadedFromCache = false;
-    if (useDiskCache && mtimeNs != 0 && FileSystem::Exists(cachePath)) {
+    if (useDiskCache && FileSystem::Exists(cachePath)) {
         std::vector<std::uint8_t> bytes;
         if (FileSystem::ReadBinaryFile(cachePath, bytes) && bytes.size() >= sizeof(SpvCacheHeader) + 4) {
             SpvCacheHeader hdr{};
             std::memcpy(&hdr, bytes.data(), sizeof(hdr));
             const std::size_t payloadSize = bytes.size() - sizeof(SpvCacheHeader);
             if (std::memcmp(hdr.magic, kSpvMagic, sizeof(kSpvMagic)) == 0 &&
-                hdr.sourceMtimeNs == mtimeNs &&
+                hdr.sourceHash == sourceHash &&
+                hdr.definesHash == definesHash &&
+                hdr.optFlag == kOptFlag &&
+                hdr.stage == static_cast<std::uint32_t>(stage) &&
                 (payloadSize % 4u) == 0u) {
                 spirv.resize(payloadSize / 4u);
                 std::memcpy(spirv.data(), bytes.data() + sizeof(SpvCacheHeader), payloadSize);
@@ -179,23 +297,21 @@ nvrhi::ShaderHandle ShaderCompiler::CreateShaderFromFile(
     }
 
     if (!loadedFromCache) {
-        std::string source;
-        if (!FileSystem::ReadTextFile(resolved, source)) {
-            VIPTERRA_LOG_ERROR("ShaderCompiler", "Failed to read shader file: ", resolved);
-            return nullptr;
-        }
         std::string err;
         if (!CompileGlslToSpirv(source, stage, resolved, spirv, &err, defines)) {
             return nullptr;
         }
-        if (useDiskCache && mtimeNs != 0) {
+        if (useDiskCache) {
             std::vector<std::uint8_t> blob(sizeof(SpvCacheHeader) + spirv.size() * sizeof(std::uint32_t));
             SpvCacheHeader hdr{};
             std::memcpy(hdr.magic, kSpvMagic, sizeof(kSpvMagic));
-            hdr.sourceMtimeNs = mtimeNs;
+            hdr.sourceHash = sourceHash;
+            hdr.definesHash = definesHash;
+            hdr.optFlag = kOptFlag;
+            hdr.stage = static_cast<std::uint32_t>(stage);
             std::memcpy(blob.data(), &hdr, sizeof(hdr));
             std::memcpy(blob.data() + sizeof(SpvCacheHeader), spirv.data(), spirv.size() * sizeof(std::uint32_t));
-            FileSystem::WriteBinaryFile(cachePath, blob.data(), blob.size());
+            (void)AtomicWriteCacheFile(cachePath, blob.data(), blob.size());
         }
     }
 
@@ -208,11 +324,15 @@ nvrhi::ShaderHandle ShaderCompiler::CreateShaderFromFile(
 }
 
 void ShaderCompiler::SetCacheDirectory(const std::string& dirPath) {
+    std::lock_guard<std::mutex> lock(s_cacheDirMutex);
     CacheDirStorage() = FileSystem::NormalizePath(dirPath);
 }
 
 std::string ShaderCompiler::GetCacheDirectory() {
-    if (!CacheDirStorage().empty()) return CacheDirStorage();
+    {
+        std::lock_guard<std::mutex> lock(s_cacheDirMutex);
+        if (!CacheDirStorage().empty()) return CacheDirStorage();
+    }
     const std::string exeDir = FileSystem::GetExecutableDirectory();
 #ifdef VIPTERRA_BINARY_DIR
     const std::string binDir = FileSystem::NormalizePath(VIPTERRA_BINARY_DIR);

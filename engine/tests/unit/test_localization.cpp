@@ -4,6 +4,7 @@
  */
 
 #include <doctest/doctest.h>
+#include "../TestSupport.h"
 
 #include "vipterra/asset/AssetManager.h"
 #include "vipterra/core/EventBus.h"
@@ -138,7 +139,7 @@ TEST_CASE("UiCanvas - 动态 TrueType 中文字体加载、排版度量与 NVRHI
     VulkanContextConfig vkCfg;
     vkCfg.headless = true;
     vkCfg.enableValidation = true;
-    REQUIRE(vk.Initialize(nullptr, vkCfg));
+    VIPTERRA_REQUIRE_VULKAN(vk.Initialize(nullptr, vkCfg));
 
     AssetManager assets;
     SceneRenderer renderer;

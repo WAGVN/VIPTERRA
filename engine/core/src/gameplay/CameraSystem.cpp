@@ -5,8 +5,11 @@
 
 #include "vipterra/gameplay/CameraSystem.h"
 #include "vipterra/ecs/Components.h"
+#include "vipterra/ecs/TransformSystem.h"
 #include "vipterra/physics/PhysicsWorld.h"
 #include "vipterra/voxel/VoxelWorld.h"
+
+#include <glm/gtc/constants.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -49,10 +52,15 @@ void CameraSystem::Update(World& world, PhysicsWorld* physics, VoxelWorld* voxel
             rig->targetEntity = target;
         }
 
-        Vec3 rawPivot = tf->position;
+        Vec3 rawPivot = tf->dirty
+            ? Vec3(TransformSystem::ComputeWorldMatrix(world, e)[3])
+            : tf->GetWorldPosition();
         if (world.IsAlive(target)) {
             if (const auto* tTf = world.GetComponent<TransformComponent>(target)) {
-                rawPivot = tTf->GetWorldPosition() + rig->pivotOffset;
+                const Vec3 targetWorldPos = tTf->dirty
+                    ? Vec3(TransformSystem::ComputeWorldMatrix(world, target)[3])
+                    : tTf->GetWorldPosition();
+                rawPivot = targetWorldPos + rig->pivotOffset;
             }
         }
 
@@ -64,21 +72,27 @@ void CameraSystem::Update(World& world, PhysicsWorld* physics, VoxelWorld* voxel
             rig->smoothedPivot = glm::mix(rig->smoothedPivot, rawPivot, alpha);
         }
 
+        const float minPitch = std::min(rig->minPitchDeg, rig->maxPitchDeg);
+        const float maxPitch = std::max(rig->minPitchDeg, rig->maxPitchDeg);
+
         // 锁敌辅助朝向
         if (world.IsAlive(rig->lockOnTarget)) {
             if (const auto* lTf = world.GetComponent<TransformComponent>(rig->lockOnTarget)) {
-                const Vec3 toLock = lTf->GetWorldPosition() + Vec3(0.0f, 1.0f, 0.0f) - rig->smoothedPivot;
+                const Vec3 lockWorldPos = lTf->dirty
+                    ? Vec3(TransformSystem::ComputeWorldMatrix(world, rig->lockOnTarget)[3])
+                    : lTf->GetWorldPosition();
+                const Vec3 toLock = lockWorldPos + Vec3(0.0f, 1.0f, 0.0f) - rig->smoothedPivot;
                 const float horizLen = glm::length(Vec2(toLock.x, toLock.z));
                 if (horizLen > 0.1f) {
                     const float desiredYaw = glm::degrees(std::atan2(-toLock.x, -toLock.z));
                     const float desiredPitch = glm::degrees(std::atan2(toLock.y, horizLen));
                     rig->yawDeg = desiredYaw;
-                    rig->pitchDeg = std::clamp(desiredPitch, rig->minPitchDeg, rig->maxPitchDeg);
+                    rig->pitchDeg = std::clamp(desiredPitch, minPitch, maxPitch);
                 }
             }
         }
 
-        rig->pitchDeg = std::clamp(rig->pitchDeg, rig->minPitchDeg, rig->maxPitchDeg);
+        rig->pitchDeg = std::clamp(rig->pitchDeg, minPitch, maxPitch);
         const float yawRad = glm::radians(rig->yawDeg);
         const float pitchRad = glm::radians(rig->pitchDeg);
         const Vec3 lookDir = glm::normalize(Vec3(
@@ -88,16 +102,21 @@ void CameraSystem::Update(World& world, PhysicsWorld* physics, VoxelWorld* voxel
         ));
 
         Vec3 camPos = rig->smoothedPivot;
-        Vec3 camForward = lookDir;
+        float camYawRad = yawRad;
+        float camPitchRad = pitchRad;
 
         if (rig->mode == CameraRigMode::FirstPerson) {
             rig->currentArmLength = 0.0f;
             camPos = rig->smoothedPivot;
-            camForward = lookDir;
         } else {
-            const float desiredArm = std::clamp(rig->armLength, rig->minArmLength, rig->maxArmLength);
+            const float minArm = std::max(0.0f, std::min(rig->minArmLength, rig->maxArmLength));
+            const float maxArm = std::max(minArm, rig->maxArmLength);
+            const float desiredArm = std::clamp(rig->armLength, minArm, maxArm);
             const Vec3 armDir = (rig->mode == CameraRigMode::ThirdPersonFront) ? lookDir : -lookDir;
-            camForward = (rig->mode == CameraRigMode::ThirdPersonFront) ? -lookDir : lookDir;
+            if (rig->mode == CameraRigMode::ThirdPersonFront) {
+                camYawRad = yawRad + glm::pi<float>();
+                camPitchRad = -pitchRad;
+            }
 
             const bool usePhysics = (physics != nullptr) &&
                 (rig->collisionMode != CameraCollisionMode::VoxelOnly);
@@ -107,25 +126,27 @@ void CameraSystem::Update(World& world, PhysicsWorld* physics, VoxelWorld* voxel
                  rig->collisionMode == CameraCollisionMode::Both ||
                  (rig->collisionMode == CameraCollisionMode::Auto && !voxels->HasPhysicsCollisionSynced()));
 
-            // 保持瞬间防穿墙拉近，严禁给墙体收缩增加平滑延迟
+            // 保持瞬间防穿墙拉近：SphereCast 的 pHit.distance 已为球心安全距离，不可重复扣减探球半径或强制 0.25m 下限
             float safeArm = desiredArm;
+            const float probeR = std::max(0.05f, rig->collisionProbeRadius);
             if (usePhysics) {
                 const RaycastHit pHit = physics->SphereCast(
                     rig->smoothedPivot,
-                    std::max(0.05f, rig->collisionProbeRadius),
+                    probeR,
                     armDir,
                     desiredArm,
                     rig->collisionMask,
                     target
                 );
                 if (pHit.hit) {
-                    safeArm = std::max(0.25f, pHit.distance - rig->collisionProbeRadius);
+                    safeArm = std::clamp(pHit.distance, 0.0f, desiredArm);
                 }
             }
             if (useVoxels) {
                 const VoxelRaycastHit vHit = voxels->Raycast(rig->smoothedPivot, armDir, safeArm, false);
                 if (vHit.hit) {
-                    safeArm = std::max(0.25f, std::min(safeArm, vHit.distance - rig->collisionProbeRadius));
+                    const float voxelSafe = std::max(0.0f, vHit.distance - probeR);
+                    safeArm = std::min(safeArm, voxelSafe);
                 }
             }
 
@@ -144,10 +165,24 @@ void CameraSystem::Update(World& world, PhysicsWorld* physics, VoxelWorld* voxel
             rig->shakeTrauma = std::max(0.0f, rig->shakeTrauma - rig->shakeDecay * std::max(0.0f, deltaTime));
         }
 
-        tf->position = camPos;
-        const Vec3 fwdNorm = glm::length2(camForward) > 1e-6f ? glm::normalize(camForward) : Vec3(0.0f, 0.0f, -1.0f);
-        const Vec3 upRef = (std::abs(fwdNorm.y) > 0.985f) ? Vec3(0.0f, 0.0f, 1.0f) : Vec3(0.0f, 1.0f, 0.0f);
-        tf->rotation = glm::quatLookAt(fwdNorm, upRef);
+        // 连续欧拉四元数构造视角朝向，避免俯仰角接近 ±90° 时 quatLookAt 发生滚转跳变
+        const Quat worldRot = glm::normalize(
+            glm::angleAxis(camYawRad, Vec3(0.0f, 1.0f, 0.0f)) *
+            glm::angleAxis(camPitchRad, Vec3(1.0f, 0.0f, 0.0f))
+        );
+        const Entity parent = world.GetParent(e);
+        if (parent.IsNull()) {
+            tf->position = camPos;
+            tf->rotation = worldRot;
+        } else {
+            const Mat4 parentWorld = TransformSystem::ComputeWorldMatrix(world, parent);
+            const Mat4 invParent = glm::inverse(parentWorld);
+            tf->position = Vec3(invParent * Vec4(camPos, 1.0f));
+            Vec3 pPos{0.0f}, pScale{1.0f};
+            Quat pRot{1.0f, 0.0f, 0.0f, 0.0f};
+            TransformSystem::DecomposeMatrix(parentWorld, pPos, pRot, pScale);
+            tf->rotation = glm::normalize(glm::inverse(pRot) * worldRot);
+        }
         tf->dirty = true;
 
         if (auto* cam = world.GetComponent<CameraComponent>(e)) {

@@ -247,6 +247,11 @@ float ComputeShadowFactor(vec3 worldPos, vec3 N, vec3 L, float receiveShadows) {
     return lit / float(tapCount);
 }
 
+vec3 SafeNormalize(vec3 v, vec3 fallback) {
+    float len2 = dot(v, v);
+    return (len2 > 1e-20) ? (v * inversesqrt(len2)) : fallback;
+}
+
 vec3 ApplyDistanceFog(vec3 color) {
     if (scene.fogParams1.w > 0.5) {
         float viewDist = max(0.0, length(scene.cameraPos.xyz - inWorldPos) - scene.fogParams2.y);
@@ -318,18 +323,24 @@ void main() {
     metallic = clamp(metallic, 0.0, 1.0);
 
     // 3. 法线计算
-    vec3 N = normalize(inWorldNormal);
+    vec3 N = SafeNormalize(inWorldNormal, vec3(0.0, 1.0, 0.0));
     if (!gl_FrontFacing) N = -N;
     if (obj.texFlags.y > 0.5) {
-        vec3 T = normalize(inWorldTangent.xyz - N * dot(N, inWorldTangent.xyz));
-        vec3 B = normalize(cross(N, T)) * inWorldTangent.w;
+        vec3 rawT = inWorldTangent.xyz - N * dot(N, inWorldTangent.xyz);
+        if (dot(rawT, rawT) <= 1e-12) {
+            vec3 upRef = (abs(N.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+            rawT = cross(upRef, N);
+        }
+        vec3 T = SafeNormalize(rawT, vec3(1.0, 0.0, 0.0));
+        float handedness = (inWorldTangent.w < 0.0) ? -1.0 : 1.0;
+        vec3 B = SafeNormalize(cross(N, T), vec3(0.0, 0.0, 1.0)) * handedness;
         mat3 TBN = mat3(T, B, N);
         vec3 nMap = texture(sampler2D(uNormalTex, uMaterialSampler), inUV).xyz * 2.0 - 1.0;
         nMap.xy *= obj.materialParams.z;
-        N = normalize(TBN * nMap);
+        N = SafeNormalize(TBN * nMap, N);
     }
 
-    vec3 V = normalize(scene.cameraPos.xyz - inWorldPos);
+    vec3 V = SafeNormalize(scene.cameraPos.xyz - inWorldPos, vec3(0.0, 0.0, 1.0));
     float NdotV = max(dot(N, V), 1e-4);
     float iblIntensity = scene.cameraPos.w * max(scene.timeParams.y, 0.05);
 
@@ -456,6 +467,50 @@ void main() {
         Lo += (albedo * litTint + vec3(specStep * 0.45)) * radiance * 0.28;
     }
 
+    if (scene.clusterParams.x > 0.5 && scene.clusterParams.w > 0.5) {
+        vec4 clipP = scene.viewProj * vec4(inWorldPos, 1.0);
+        vec2 ndc = clipP.xy / max(abs(clipP.w), 1e-5);
+        vec2 uvNdc = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        vec3 viewP = (scene.view * vec4(inWorldPos, 1.0)).xyz;
+        float viewDepth = max(-viewP.z, scene.clusterParams.y);
+        float nearP = max(scene.clusterParams.y, 0.01);
+        float farP = max(scene.clusterParams.z, nearP + 1.0);
+        uint cx = uint(clamp(floor(uvNdc.x * 16.0), 0.0, 15.0));
+        uint cy = uint(clamp(floor(uvNdc.y * 9.0), 0.0, 8.0));
+        float zNorm = log(viewDepth / nearP) / log(farP / nearP);
+        uint cz = uint(clamp(floor(zNorm * 24.0), 0.0, 23.0));
+        uint cIdx = cz * (16u * 9u) + cy * 16u + cx;
+        uvec2 cInfo = clusterGrid[cIdx];
+        uint cCount = min(cInfo.y, 64u);
+        for (uint k = 0u; k < cCount; ++k) {
+            LightGpu light = clusterLights[clusterIndices[cInfo.x + k]];
+            int type = int(light.positionType.w);
+            vec3 toLight = light.positionType.xyz - inWorldPos;
+            float range = max(light.directionRange.w, 0.1);
+            float distSq = dot(toLight, toLight);
+            if (distSq >= range * range) continue;
+            float dist = sqrt(distSq);
+            vec3 L = toLight / max(dist, 1e-4);
+            float ratio = dist / range;
+            float falloff = clamp(1.0 - ratio * ratio * ratio * ratio, 0.0, 1.0);
+            float attenuation = (falloff * falloff) / max(distSq, 1.0);
+            if (type == 2) {
+                float theta = dot(-L, SafeNormalize(light.directionRange.xyz, vec3(0.0, -1.0, 0.0)));
+                float eps = max(light.spotParams.x - light.spotParams.y, 1e-4);
+                attenuation *= clamp((theta - light.spotParams.y) / eps, 0.0, 1.0);
+            }
+            float halfLambert = dot(N, L) * 0.5 + 0.5;
+            float ramp = smoothstep(thresh - smoothW, thresh + smoothW, halfLambert);
+            vec3 litTint = mix(toonShadowTint, vec3(1.0), ramp);
+            vec3 radiance = light.colorIntensity.rgb * light.colorIntensity.w * attenuation;
+            vec3 H = SafeNormalize(V + L, N);
+            float specPow = mix(96.0, 16.0, roughness);
+            float specTerm = pow(max(dot(N, H), 0.0), specPow);
+            float specStep = smoothstep(0.45, 0.55, specTerm) * (1.0 - roughness * 0.7);
+            Lo += (albedo * litTint + vec3(specStep * 0.45)) * radiance * 0.28;
+        }
+    }
+
     vec3 rotN = RotateY(N, scene.shadowParams.w);
     vec3 irradiance = texture(samplerCube(uIrradianceMap, uClampSampler), rotN).rgb;
     vec3 ambient = irradiance * albedo * 0.22 * iblIntensity * totalAo;
@@ -520,7 +575,8 @@ void main() {
 
     if (scene.clusterParams.x > 0.5 && scene.clusterParams.w > 0.5) {
         vec4 clipP = scene.viewProj * vec4(inWorldPos, 1.0);
-        vec2 uvNdc = (clipP.xy / max(abs(clipP.w), 1e-5)) * 0.5 + 0.5;
+        vec2 ndc = clipP.xy / max(abs(clipP.w), 1e-5);
+        vec2 uvNdc = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
         vec3 viewP = (scene.view * vec4(inWorldPos, 1.0)).xyz;
         float viewDepth = max(-viewP.z, scene.clusterParams.y);
         float nearP = max(scene.clusterParams.y, 0.01);
@@ -545,11 +601,11 @@ void main() {
             float falloff = clamp(1.0 - ratio * ratio * ratio * ratio, 0.0, 1.0);
             float attenuation = (falloff * falloff) / max(distSq, 1.0);
             if (type == 2) {
-                float theta = dot(-L, normalize(light.directionRange.xyz));
+                float theta = dot(-L, SafeNormalize(light.directionRange.xyz, vec3(0.0, -1.0, 0.0)));
                 float epsilon = max(light.spotParams.x - light.spotParams.y, 1e-4);
                 attenuation *= clamp((theta - light.spotParams.y) / epsilon, 0.0, 1.0);
             }
-            vec3 H = normalize(V + L);
+            vec3 H = SafeNormalize(V + L, N);
             float NdotL = max(dot(N, L), 0.0);
             if (NdotL <= 0.0) continue;
             vec3 radiance = light.colorIntensity.rgb * light.colorIntensity.w * attenuation;
@@ -578,7 +634,7 @@ void main() {
     vec2 brdf = texture(sampler2D(uBrdfLut, uClampSampler), vec2(NdotV, roughness)).rg;
     vec3 specularIbl = prefiltered * (F_ibl * brdf.x + brdf.y);
 
-    vec3 ambient = (kD_ibl * diffuseIbl + specularIbl * mix(1.0, totalAo, 0.35)) * iblIntensity * totalAo;
+    vec3 ambient = (kD_ibl * diffuseIbl * totalAo + specularIbl * mix(1.0, totalAo, 0.35)) * iblIntensity;
     vec3 finalColor = ApplyDistanceFog(ambient + Lo + emissive);
     outColor = vec4(finalColor, baseColor.a);
 #endif

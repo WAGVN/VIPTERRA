@@ -25,10 +25,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <mutex>
 #include <random>
 
 namespace vipterra {
@@ -50,6 +52,12 @@ void ByteWriter::WriteF32(float v) {
     std::uint32_t raw = 0;
     std::memcpy(&raw, &v, 4);
     WriteU32(raw);
+}
+void ByteWriter::WriteF64(double v) {
+    std::uint64_t raw = 0;
+    std::memcpy(&raw, &v, 8);
+    WriteU32(static_cast<std::uint32_t>(raw & 0xFFFFFFFFULL));
+    WriteU32(static_cast<std::uint32_t>(raw >> 32));
 }
 void ByteWriter::WriteVec3(const Vec3& v) { WriteF32(v.x); WriteF32(v.y); WriteF32(v.z); }
 void ByteWriter::WriteQuat(const Quat& q) { WriteF32(q.w); WriteF32(q.x); WriteF32(q.y); WriteF32(q.z); }
@@ -94,6 +102,13 @@ bool ByteReader::ReadF32(float& v) {
     std::memcpy(&v, &u, 4);
     return true;
 }
+bool ByteReader::ReadF64(double& v) {
+    std::uint32_t lo = 0, hi = 0;
+    if (!ReadU32(lo) || !ReadU32(hi)) return false;
+    const std::uint64_t raw = static_cast<std::uint64_t>(lo) | (static_cast<std::uint64_t>(hi) << 32);
+    std::memcpy(&v, &raw, 8);
+    return true;
+}
 bool ByteReader::ReadVec3(Vec3& v) { return ReadF32(v.x) && ReadF32(v.y) && ReadF32(v.z); }
 bool ByteReader::ReadQuat(Quat& q) { return ReadF32(q.w) && ReadF32(q.x) && ReadF32(q.y) && ReadF32(q.z); }
 bool ByteReader::ReadString(std::string& s) {
@@ -126,7 +141,7 @@ constexpr std::size_t kReliableWindowSize = 64u;
 constexpr std::size_t kMaxPendingFragMsgsPerPeer = 16u;
 constexpr std::size_t kMaxQueuedEvents = 2048u;
 constexpr std::uint32_t kMaxRetransmitCount = 12u;
-constexpr std::size_t kAeadOverheadBytes = 24u; // 8B packetNonce + 16B Poly1305 tag
+constexpr std::size_t kAeadOverheadBytes = 28u; // 4B senderSalt + 8B packetNonce + 16B Poly1305 tag
 
 constexpr std::uint8_t kFlagFragmented = 1u << 0;
 constexpr std::uint8_t kFlagHasAck     = 1u << 1;
@@ -264,17 +279,12 @@ void ChaCha20Xor(const std::uint8_t key[32], std::uint32_t counter, const std::u
 
 void Poly1305Mac(const std::uint8_t otk[32], const std::uint8_t* aad, std::size_t aadLen,
                  const std::uint8_t* ct, std::size_t ctLen, std::uint8_t outTag[16]) noexcept {
-    std::uint32_t r0 = ReadLE32(otk + 0) & 0x0FFFFFFFu;
-    std::uint32_t r1 = (ReadLE32(otk + 3) >> 2) & 0x0FFFFFFCu;
-    std::uint32_t r2 = (ReadLE32(otk + 6) >> 4) & 0x0FFFFFFCu;
-    std::uint32_t r3 = (ReadLE32(otk + 9) >> 6) & 0x0FFFFFFCu;
-    std::uint32_t r4 = (ReadLE32(otk + 12) >> 8) & 0x0FFFFFFCu;
     // 采用经典 Donna 26-bit 5-limb 模 2^130-5 算术
-    r0 &= 0x03FFFFFFu;
-    r1 = (ReadLE32(otk + 3) >> 2) & 0x03FFFF03u;
-    r2 = (ReadLE32(otk + 6) >> 4) & 0x03FFC0FFu;
-    r3 = (ReadLE32(otk + 9) >> 6) & 0x03F03FFFu;
-    r4 = (ReadLE32(otk + 12) >> 8) & 0x000FFFFFu;
+    const std::uint32_t r0 =  ReadLE32(otk + 0)       & 0x03FFFFFFu;
+    const std::uint32_t r1 = (ReadLE32(otk + 3) >> 2) & 0x03FFFF03u;
+    const std::uint32_t r2 = (ReadLE32(otk + 6) >> 4) & 0x03FFC0FFu;
+    const std::uint32_t r3 = (ReadLE32(otk + 9) >> 6) & 0x03F03FFFu;
+    const std::uint32_t r4 = (ReadLE32(otk + 12) >> 8) & 0x000FFFFFu;
 
     const std::uint32_t s1 = r1 * 5u, s2 = r2 * 5u, s3 = r3 * 5u, s4 = r4 * 5u;
     std::uint32_t h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0;
@@ -380,10 +390,24 @@ bool ConstantTimeEqual16(const std::uint8_t a[16], const std::uint8_t b[16]) noe
 }
 
 std::uint64_t GenerateRandom64() noexcept {
-    static std::atomic<std::uint64_t> s_counter{0x9E3779B97F4A7C15ULL};
-    std::random_device rd;
-    std::uint64_t z = (static_cast<std::uint64_t>(rd()) << 32) ^ static_cast<std::uint64_t>(rd());
-    z ^= s_counter.fetch_add(0x9E3779B97F4A7C15ULL, std::memory_order_relaxed);
+    static std::mutex s_rngMutex;
+    static std::uint64_t s_state = 0;
+    static bool s_seeded = false;
+    std::lock_guard<std::mutex> lock(s_rngMutex);
+    if (!s_seeded) {
+        std::uint64_t seed = static_cast<std::uint64_t>(
+            std::chrono::high_resolution_clock::now().time_since_epoch().count()
+        ) ^ reinterpret_cast<std::uintptr_t>(&s_state);
+        try {
+            std::random_device rd;
+            seed ^= (static_cast<std::uint64_t>(rd()) << 32) ^ static_cast<std::uint64_t>(rd());
+        } catch (...) {
+        }
+        s_state = (seed != 0u) ? seed : 0x9E3779B97F4A7C15ULL;
+        s_seeded = true;
+    }
+    s_state += 0x9E3779B97F4A7C15ULL;
+    std::uint64_t z = s_state;
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
     return z ^ (z >> 31);
@@ -461,6 +485,8 @@ void CloseNativeSocket(NativeSocket s) { if (s != INVALID_SOCKET) closesocket(s)
 void SetNonBlocking(NativeSocket s) { u_long mode = 1; ioctlsocket(s, FIONBIO, &mode); }
 bool IsSocketWouldBlock(int err) noexcept { return err == WSAEWOULDBLOCK; }
 bool IsSocketConnReset(int err) noexcept { return err == WSAECONNRESET; }
+bool IsSocketMsgSize(int err) noexcept { return err == WSAEMSGSIZE; }
+bool IsSocketInterrupted(int) noexcept { return false; }
 int LastSocketError() noexcept { return WSAGetLastError(); }
 #else
 using NativeSocket = int;
@@ -472,6 +498,8 @@ void SetNonBlocking(NativeSocket s) {
 }
 bool IsSocketWouldBlock(int err) noexcept { return err == EWOULDBLOCK || err == EAGAIN; }
 bool IsSocketConnReset(int err) noexcept { return err == ECONNRESET; }
+bool IsSocketMsgSize(int err) noexcept { return err == EMSGSIZE; }
+bool IsSocketInterrupted(int err) noexcept { return err == EINTR; }
 int LastSocketError() noexcept { return errno; }
 #endif
 
@@ -550,6 +578,8 @@ struct FragAssembly {
     std::size_t totalBytes = 0;
     std::vector<std::vector<std::uint8_t>> chunks;
     double createdTime = 0.0;
+    double lastFragmentTime = 0.0;
+    NetChannel channel = NetChannel::ReliableOrdered;
 };
 
 struct OutOfOrderPacket {
@@ -565,6 +595,9 @@ struct PeerState {
     bool handshakeComplete = false;
     std::uint64_t sessionToken = 0;
     std::uint64_t challengeCookie = 0;
+    std::uint32_t remoteSenderSalt = 0;
+    std::uint32_t txSenderSalt = 0;
+    std::uint64_t txNonceCounter = 1;
     std::uint64_t maxRxNonce = 0;
     std::uint64_t replayBitmap = 0;
 
@@ -622,15 +655,14 @@ struct NetworkManager::Impl {
     NetLimitsConfig limits{};
     bool hasPsk = false;
     std::array<std::uint8_t, 32> psk{};
+    std::array<std::uint8_t, 32> challengeSecret{};
+    std::uint32_t txSenderSalt = 0;
     std::uint64_t txNonceCounter = 1;
+    std::uint32_t nextPeerSaltSeq = 1;
     NetFaultConfig faultCfg{};
     std::uint32_t faultRng = 1337u;
     NetStats stats{};
 
-    struct PendingChallenge {
-        std::uint64_t cookie = 0;
-        double createdTime = 0.0;
-    };
     struct IpRateEntry {
         double windowStart = 0.0;
         std::uint32_t count = 0;
@@ -641,9 +673,34 @@ struct NetworkManager::Impl {
         int addrLen = 0;
         std::vector<std::uint8_t> bytes;
     };
-    std::unordered_map<EndpointKey, PendingChallenge, EndpointKeyHash> pendingChallenges;
     std::unordered_map<EndpointKey, IpRateEntry, EndpointKeyHash> ipRateMap;
     std::vector<DelayedDatagram> delayedTxQueue;
+
+    // 无状态时间分桶 Poly1305 Cookie：防御 SYN/ConnectReq 泛洪占满挑战表内存
+    std::uint64_t ComputeStatelessCookie(const EndpointKey& k, std::uint64_t timeBucket) const noexcept {
+        std::uint8_t nonce12[12]{};
+        WriteLE32(nonce12 + 0, static_cast<std::uint32_t>(timeBucket & 0xFFFFFFFFULL));
+        WriteLE64(nonce12 + 4, (timeBucket >> 32) ^ 0x56544E54434F4F4BULL);
+        std::uint8_t otk[64]{};
+        ChaCha20Block(challengeSecret.data(), 0u, nonce12, otk);
+
+        std::uint8_t msg[27]{};
+        msg[0] = k.family;
+        WriteLE16(msg + 1, k.port);
+        std::memcpy(msg + 3, k.addr, 16);
+        WriteLE64(msg + 19, timeBucket);
+
+        std::uint8_t tag[16]{};
+        Poly1305Mac(otk, nullptr, 0, msg, sizeof(msg), tag);
+        const std::uint64_t cookie = ReadLE64(tag) ^ ReadLE64(tag + 8);
+        return (cookie != 0u) ? cookie : 1u;
+    }
+
+    std::uint32_t AllocatePeerServerSalt() noexcept {
+        const std::uint32_t rnd = static_cast<std::uint32_t>(GenerateRandom64() & 0x0000FFFFULL);
+        const std::uint32_t seq = (nextPeerSaltSeq++ & 0x00007FFFu) | 0x00000001u;
+        return 0x80000000u | (rnd << 15) | seq;
+    }
 
     float NextFaultFloat01() noexcept {
         faultRng ^= (faultRng << 13);
@@ -653,8 +710,20 @@ struct NetworkManager::Impl {
     }
 
     bool CheckIpRateLimit(const sockaddr_storage& sa) noexcept {
+        if (limits.maxConnectsPerIpPerSec == 0u) {
+            ++stats.droppedRateLimit;
+            return false;
+        }
         EndpointKey ipOnly = EndpointKey::FromSockAddr(sa);
         ipOnly.port = 0;
+        auto existing = ipRateMap.find(ipOnly);
+        if (existing == ipRateMap.end() && ipRateMap.size() >= 4096u) {
+            auto oldest = ipRateMap.begin();
+            for (auto it = ipRateMap.begin(); it != ipRateMap.end(); ++it) {
+                if (it->second.windowStart < oldest->second.windowStart) oldest = it;
+            }
+            ipRateMap.erase(oldest);
+        }
         auto& entry = ipRateMap[ipOnly];
         if (clockSec - entry.windowStart >= 1.0) {
             entry.windowStart = clockSec;
@@ -784,7 +853,8 @@ struct NetworkManager::Impl {
     }
 
     void EncodeAndSendPacket(const sockaddr_storage& addr, int addrLen, WireHeader hdr,
-                             const std::uint8_t* body, std::size_t bodySize) {
+                             const std::uint8_t* body, std::size_t bodySize,
+                             std::uint32_t senderSalt, std::uint64_t& nonceCounter) {
         if (hasPsk) {
             hdr.flags = static_cast<std::uint8_t>(hdr.flags | kFlagEncrypted);
             EncodeWireHeaderAndCrc(txScratch.data(), hdr, nullptr, 0);
@@ -793,17 +863,18 @@ struct NetworkManager::Impl {
             const std::uint32_t hdrCrc = ComputeCrc32(txScratch.data(), kWireHeaderSize);
             WriteLE32(txScratch.data() + 36, hdrCrc);
 
-            const std::uint64_t pktNonce = txNonceCounter++;
+            const std::uint64_t pktNonce = nonceCounter++;
             std::uint8_t nonce12[12]{};
-            WriteLE32(nonce12 + 0, static_cast<std::uint32_t>(role));
+            WriteLE32(nonce12 + 0, senderSalt);
             WriteLE64(nonce12 + 4, pktNonce);
 
             std::uint8_t otkBlock[64]{};
             ChaCha20Block(psk.data(), 0u, nonce12, otkBlock);
 
-            std::uint8_t* outNoncePtr = txScratch.data() + kWireHeaderSize;
-            WriteLE64(outNoncePtr, pktNonce);
-            std::uint8_t* ctPtr = outNoncePtr + 8u;
+            std::uint8_t* outSaltPtr = txScratch.data() + kWireHeaderSize;
+            WriteLE32(outSaltPtr + 0, senderSalt);
+            WriteLE64(outSaltPtr + 4, pktNonce);
+            std::uint8_t* ctPtr = outSaltPtr + 12u;
             if (body && bodySize > 0) {
                 ChaCha20Xor(psk.data(), 1u, nonce12, body, ctPtr, bodySize);
             }
@@ -816,7 +887,14 @@ struct NetworkManager::Impl {
         }
     }
 
-    bool TryDecryptAndVerifyPacket(std::uint8_t* rxBuf, const WireHeader& hdr, std::uint64_t& outPktNonce) noexcept {
+    bool TryDecryptAndVerifyPacket(
+        std::uint8_t* rxBuf,
+        const WireHeader& hdr,
+        std::uint32_t& outSenderSalt,
+        std::uint64_t& outPktNonce
+    ) noexcept {
+        outSenderSalt = 0u;
+        outPktNonce = 0u;
         if (!hasPsk) {
             return (hdr.flags & kFlagEncrypted) == 0u;
         }
@@ -824,23 +902,23 @@ struct NetworkManager::Impl {
             ++stats.droppedAuthPackets;
             return false;
         }
-        const std::uint8_t* noncePtr = rxBuf + kWireHeaderSize;
-        const std::uint64_t pktNonce = ReadLE64(noncePtr);
-        if (pktNonce == 0u) {
+        const std::uint8_t* hdrExtPtr = rxBuf + kWireHeaderSize;
+        const std::uint32_t senderSalt = ReadLE32(hdrExtPtr + 0);
+        const std::uint64_t pktNonce = ReadLE64(hdrExtPtr + 4);
+        const bool expectServerMsb = (role != NetRole::Server);
+        const bool actualServerMsb = (senderSalt & 0x80000000u) != 0u;
+        if (pktNonce == 0u || (senderSalt & 0x7FFFFFFFu) == 0u || actualServerMsb != expectServerMsb) {
             ++stats.droppedAuthPackets;
             return false;
         }
         std::uint8_t nonce12[12]{};
-        const std::uint32_t remoteRole = (role == NetRole::Server)
-            ? static_cast<std::uint32_t>(NetRole::Client)
-            : static_cast<std::uint32_t>(NetRole::Server);
-        WriteLE32(nonce12 + 0, remoteRole);
+        WriteLE32(nonce12 + 0, senderSalt);
         WriteLE64(nonce12 + 4, pktNonce);
 
         std::uint8_t otkBlock[64]{};
         ChaCha20Block(psk.data(), 0u, nonce12, otkBlock);
 
-        std::uint8_t* ctPtr = rxBuf + kWireHeaderSize + 8u;
+        std::uint8_t* ctPtr = rxBuf + kWireHeaderSize + 12u;
         const std::size_t bodySz = static_cast<std::size_t>(hdr.payloadLen);
         const std::uint8_t* rxTag = ctPtr + bodySz;
         std::uint8_t expectedTag[16]{};
@@ -853,6 +931,7 @@ struct NetworkManager::Impl {
             ChaCha20Xor(psk.data(), 1u, nonce12, ctPtr, ctPtr, bodySz);
             std::memmove(rxBuf + kWireHeaderSize, ctPtr, bodySz);
         }
+        outSenderSalt = senderSalt;
         outPktNonce = pktNonce;
         return true;
     }
@@ -903,7 +982,7 @@ struct NetworkManager::Impl {
         hdr.sackBits = ComputePeerSackBits(peer);
         hdr.fragMsgId = fragMsgId;
         hdr.sessionToken = (overrideToken != 0u) ? overrideToken : peer.sessionToken;
-        EncodeAndSendPacket(peer.addr, peer.addrLen, hdr, nullptr, 0);
+        EncodeAndSendPacket(peer.addr, peer.addrLen, hdr, nullptr, 0, peer.txSenderSalt, peer.txNonceCounter);
         if (peer.handshakeComplete) {
             peer.ackDirty = false;
             peer.rxReliableSinceAck = 0;
@@ -926,7 +1005,7 @@ struct NetworkManager::Impl {
         const std::uint8_t* bodyPtr = (slot.sharedPayload && slot.payloadSize > 0)
             ? (slot.sharedPayload->data() + slot.payloadOffset)
             : nullptr;
-        EncodeAndSendPacket(peer.addr, peer.addrLen, hdr, bodyPtr, slot.payloadSize);
+        EncodeAndSendPacket(peer.addr, peer.addrLen, hdr, bodyPtr, slot.payloadSize, peer.txSenderSalt, peer.txNonceCounter);
         peer.ackDirty = false;
         peer.rxReliableSinceAck = 0;
     }
@@ -976,12 +1055,23 @@ struct NetworkManager::Impl {
     void ProcessRemoteAcks(PeerState& peer, std::uint16_t cumAck, std::uint64_t sackBits) {
         if (peer.inFlightCount == 0) return;
 
+        // 校验 cumAck 是否落在合法回绕窗口内（防畸形或乱序旧 cumAck 误确认未来/Wrap 槽位）
+        const std::uint16_t oldestPlus1 = static_cast<std::uint16_t>(peer.oldestUnackedSeq + 1u);
+        const std::uint16_t cumAdvance = static_cast<std::uint16_t>(static_cast<std::uint16_t>(cumAck + 1u) - peer.oldestUnackedSeq);
+        const bool cumInFlight = (cumAdvance >= 1u && cumAdvance <= kReliableWindowSize &&
+                                  !SeqNewer(static_cast<std::uint16_t>(cumAck + 1u), peer.nextReliableTx));
+        const bool cumAtExpectedBase = (cumAck == static_cast<std::uint16_t>(peer.oldestUnackedSeq - 1u));
+        if (!cumInFlight && !cumAtExpectedBase && SeqNewer(static_cast<std::uint16_t>(oldestPlus1 - 1u), cumAck)) {
+            const std::uint16_t behind = static_cast<std::uint16_t>(peer.oldestUnackedSeq - (cumAck + 1u));
+            if (behind > kReliableWindowSize) return;
+        }
+
         for (std::size_t i = 0; i < kReliableWindowSize; ++i) {
             PendingReliableSlot& slot = peer.window[i];
             if (!slot.active) continue;
 
             bool acked = false;
-            if (slot.seq == cumAck || SeqNewer(cumAck, slot.seq)) {
+            if (cumInFlight && !SeqNewer(slot.seq, cumAck)) {
                 acked = true;
             } else {
                 const std::uint16_t diff = static_cast<std::uint16_t>(slot.seq - cumAck);
@@ -1038,7 +1128,7 @@ struct NetworkManager::Impl {
             hdr.sackBits = ComputePeerSackBits(peer);
             hdr.sessionToken = peer.sessionToken;
             const std::uint8_t* bodyPtr = (size > 0) ? sharedPayload->data() : nullptr;
-            EncodeAndSendPacket(peer.addr, peer.addrLen, hdr, bodyPtr, size);
+            EncodeAndSendPacket(peer.addr, peer.addrLen, hdr, bodyPtr, size, peer.txSenderSalt, peer.txNonceCounter);
             return true;
         }
 
@@ -1091,16 +1181,20 @@ struct NetworkManager::Impl {
             it->second.expectedCount = hdr.fragCount;
             it->second.chunks.resize(hdr.fragCount);
             it->second.createdTime = clockSec;
+            it->second.lastFragmentTime = clockSec;
+            it->second.channel = ch;
         }
 
         FragAssembly& asmState = it->second;
         if (asmState.expectedCount != hdr.fragCount) {
             return;
         }
+        asmState.lastFragmentTime = clockSec;
 
+        const std::size_t maxAsmBytes = std::min(kMaxReassembledBytes, limits.maxReassembledBytes);
         const std::uint64_t bit = 1ULL << hdr.fragIdx;
         if ((asmState.receivedMask & bit) == 0ULL) {
-            if (asmState.totalBytes + bodySz > kMaxReassembledBytes) {
+            if (asmState.totalBytes + bodySz > maxAsmBytes) {
                 peer.fragBuffer.erase(it);
                 return;
             }
@@ -1171,6 +1265,14 @@ bool NetworkManager::StartServer(std::uint16_t port, std::uint32_t maxClients) {
     }
     m_impl->role = NetRole::Server;
     m_impl->nextClientId = 1;
+    std::uint32_t salt = static_cast<std::uint32_t>(GenerateRandom64() & 0x7FFFFFFFULL);
+    if (salt == 0u) salt = 1u;
+    m_impl->txSenderSalt = salt | 0x80000000u; // 最高位 1 标识 Server 发送方
+    m_impl->txNonceCounter = 1u;
+    m_impl->nextPeerSaltSeq = 1u;
+    for (int i = 0; i < 4; ++i) {
+        WriteLE64(m_impl->challengeSecret.data() + i * 8, GenerateRandom64());
+    }
     VIPTERRA_LOG_INFO("Net", "UDP server started (Port=", m_impl->boundPort, ", MaxClients=", m_impl->maxClients, ")");
     return true;
 }
@@ -1209,6 +1311,12 @@ bool NetworkManager::Connect(const std::string& host, std::uint16_t port) {
 
     m_impl->role = NetRole::Client;
     m_impl->localClientId = 0;
+    std::uint32_t salt = static_cast<std::uint32_t>(GenerateRandom64() & 0x7FFFFFFFULL);
+    if (salt == 0u) salt = 1u;
+    serverPeer.txSenderSalt = salt; // 最高位 0 标识 Client 发送方（每会话随机独立）
+    serverPeer.txNonceCounter = 1u;
+    m_impl->txSenderSalt = salt;
+    m_impl->txNonceCounter = 1u;
     m_impl->addrToPeer[serverPeer.addrKey] = 0;
     m_impl->peers.emplace(0, std::move(serverPeer));
 
@@ -1226,7 +1334,6 @@ void NetworkManager::Disconnect() {
     }
     m_impl->peers.clear();
     m_impl->addrToPeer.clear();
-    m_impl->pendingChallenges.clear();
     m_impl->ipRateMap.clear();
     m_impl->delayedTxQueue.clear();
     m_impl->events.clear();
@@ -1258,7 +1365,11 @@ void NetworkManager::Poll(float deltaTime) {
                                reinterpret_cast<sockaddr*>(&from), &fromLen);
         if (n < 0) {
             const int err = LastSocketError();
-            if (IsSocketConnReset(err)) continue; // Windows UDP 对端不可达 ICMP 错误，继续读取后续包
+            if (IsSocketConnReset(err) || IsSocketInterrupted(err)) continue; // Windows UDP 对端不可达 ICMP 或 POSIX EINTR
+            if (IsSocketMsgSize(err)) {
+                ++m_impl->stats.droppedMalformed;
+                continue;
+            }
             break;
         }
         if (n < static_cast<int>(kWireHeaderSize)) {
@@ -1271,8 +1382,9 @@ void NetworkManager::Poll(float deltaTime) {
             ++m_impl->stats.droppedMalformed;
             continue;
         }
+        std::uint32_t pktSenderSalt = 0;
         std::uint64_t pktNonce = 0;
-        if (!m_impl->TryDecryptAndVerifyPacket(rxBuf, hdr, pktNonce)) {
+        if (!m_impl->TryDecryptAndVerifyPacket(rxBuf, hdr, pktSenderSalt, pktNonce)) {
             continue;
         }
         ++m_impl->stats.rxPackets;
@@ -1282,41 +1394,59 @@ void NetworkManager::Poll(float deltaTime) {
         const std::uint8_t* body = rxBuf + kWireHeaderSize;
         const std::size_t bodySz = static_cast<std::size_t>(hdr.payloadLen);
 
+        if (msgType == WireMsgType::Unreliable && (hdr.flags & kFlagFragmented) != 0u) {
+            ++m_impl->stats.droppedMalformed;
+            continue;
+        }
+
         if (m_impl->role == NetRole::Server && msgType == WireMsgType::ConnectReq) {
             if (!m_impl->CheckIpRateLimit(from)) continue;
             auto keyIt = m_impl->addrToPeer.find(key);
             if (keyIt != m_impl->addrToPeer.end()) {
                 auto& p = m_impl->peers[keyIt->second];
+                if (m_impl->hasPsk && p.remoteSenderSalt != 0u && pktSenderSalt != p.remoteSenderSalt) {
+                    ++m_impl->stats.droppedAuthPackets;
+                    continue;
+                }
+                if (!m_impl->CheckAndAdvanceReplayWindow(p, pktNonce)) {
+                    continue;
+                }
                 p.lastRxTime = m_impl->clockSec;
                 m_impl->SendControlPacket(p, WireMsgType::ConnectAccept, p.peerId);
             } else {
-                auto& ch = m_impl->pendingChallenges[key];
-                if (ch.cookie == 0u || (m_impl->clockSec - ch.createdTime) > 4.0) {
-                    ch.cookie = GenerateRandom64();
-                    if (ch.cookie == 0u) ch.cookie = 1u;
-                    ch.createdTime = m_impl->clockSec;
-                }
+                const std::uint64_t bucket = static_cast<std::uint64_t>(std::max(0.0, m_impl->clockSec) / 5.0);
                 WireHeader chHdr{};
                 chHdr.magic = kProtoMagic;
                 chHdr.version = kProtoVersion;
                 chHdr.type = static_cast<std::uint8_t>(WireMsgType::ConnectChallenge);
-                chHdr.sessionToken = ch.cookie;
-                m_impl->EncodeAndSendPacket(from, fromLen, chHdr, nullptr, 0);
+                chHdr.sessionToken = m_impl->ComputeStatelessCookie(key, bucket);
+                m_impl->EncodeAndSendPacket(from, fromLen, chHdr, nullptr, 0,
+                                            m_impl->txSenderSalt, m_impl->txNonceCounter);
             }
             continue;
         }
 
         if (m_impl->role == NetRole::Server && msgType == WireMsgType::ConnectChallengeResp) {
             if (!m_impl->CheckIpRateLimit(from)) continue;
-            auto chIt = m_impl->pendingChallenges.find(key);
-            if (chIt == m_impl->pendingChallenges.end() ||
-                chIt->second.cookie != hdr.sessionToken ||
-                (m_impl->clockSec - chIt->second.createdTime) > 5.0) {
+            const std::uint64_t bucket = static_cast<std::uint64_t>(std::max(0.0, m_impl->clockSec) / 5.0);
+            const std::uint64_t cNow = m_impl->ComputeStatelessCookie(key, bucket);
+            const std::uint64_t cPrev = (bucket > 0u) ? m_impl->ComputeStatelessCookie(key, bucket - 1u) : cNow;
+            if (hdr.sessionToken == 0u || (hdr.sessionToken != cNow && hdr.sessionToken != cPrev)) {
                 ++m_impl->stats.droppedAuthPackets;
                 continue;
             }
-            m_impl->pendingChallenges.erase(chIt);
-            if (m_impl->addrToPeer.find(key) == m_impl->addrToPeer.end()) {
+            if (auto exIt = m_impl->addrToPeer.find(key); exIt != m_impl->addrToPeer.end()) {
+                auto& ep = m_impl->peers[exIt->second];
+                if (m_impl->hasPsk && ep.remoteSenderSalt != 0u && pktSenderSalt != ep.remoteSenderSalt) {
+                    ++m_impl->stats.droppedAuthPackets;
+                    continue;
+                }
+                if (!m_impl->CheckAndAdvanceReplayWindow(ep, pktNonce)) {
+                    continue;
+                }
+                ep.lastRxTime = m_impl->clockSec;
+                m_impl->SendControlPacket(ep, WireMsgType::ConnectAccept, ep.peerId);
+            } else {
                 if (m_impl->peers.size() >= m_impl->maxClients) continue;
                 const std::uint32_t cid = m_impl->nextClientId++;
                 PeerState np;
@@ -1327,6 +1457,13 @@ void NetworkManager::Poll(float deltaTime) {
                 np.handshakeComplete = true;
                 np.sessionToken = GenerateRandom64();
                 if (np.sessionToken == 0u) np.sessionToken = 0x123456789ABCDEF0ULL;
+                np.remoteSenderSalt = m_impl->hasPsk ? pktSenderSalt : 0u;
+                if (m_impl->hasPsk) {
+                    np.maxRxNonce = pktNonce;
+                    np.replayBitmap = 1ULL;
+                }
+                np.txSenderSalt = m_impl->AllocatePeerServerSalt();
+                np.txNonceCounter = 1u;
                 np.lastRxTime = m_impl->clockSec;
                 m_impl->addrToPeer[key] = cid;
                 m_impl->peers.emplace(cid, std::move(np));
@@ -1356,18 +1493,31 @@ void NetworkManager::Poll(float deltaTime) {
                 ++m_impl->stats.droppedAuthPackets;
                 continue;
             }
-            peer.lastRxTime = m_impl->clockSec;
             if (!peer.handshakeComplete) {
                 peer.handshakeComplete = true;
                 peer.sessionToken = hdr.sessionToken;
+                peer.remoteSenderSalt = m_impl->hasPsk ? pktSenderSalt : 0u;
+                if (m_impl->hasPsk) {
+                    peer.maxRxNonce = pktNonce;
+                    peer.replayBitmap = 1ULL;
+                }
+                peer.lastRxTime = m_impl->clockSec;
                 m_impl->localClientId = hdr.fragMsgId;
                 m_impl->PushEvent({NetEventType::Connected, 0, NetChannel::ReliableOrdered, {}});
                 m_impl->PumpOverflowQueue(peer);
+            } else {
+                if (m_impl->hasPsk && peer.remoteSenderSalt != 0u && pktSenderSalt != peer.remoteSenderSalt) {
+                    ++m_impl->stats.droppedAuthPackets;
+                    continue;
+                }
+                if (!m_impl->CheckAndAdvanceReplayWindow(peer, pktNonce)) continue;
+                peer.lastRxTime = m_impl->clockSec;
             }
             continue;
         }
 
-        if (!peer.handshakeComplete || hdr.sessionToken != peer.sessionToken) {
+        if (!peer.handshakeComplete || hdr.sessionToken != peer.sessionToken ||
+            (m_impl->hasPsk && peer.remoteSenderSalt != 0u && pktSenderSalt != peer.remoteSenderSalt)) {
             ++m_impl->stats.droppedAuthPackets;
             continue;
         }
@@ -1400,9 +1550,10 @@ void NetworkManager::Poll(float deltaTime) {
     for (auto& kv : m_impl->peers) {
         PeerState& peer = kv.second;
 
-        // 清理过期的未完成分片重组槽
+        // 可靠有序分片在 Peer 存活期间不因单包慢传或队头重传超时误弃；仅过期不可靠分片按 lastFragmentTime 清理
         for (auto fit = peer.fragBuffer.begin(); fit != peer.fragBuffer.end();) {
-            if (m_impl->clockSec - fit->second.createdTime > static_cast<double>(m_impl->limits.fragmentTimeoutSec)) {
+            if (fit->second.channel != NetChannel::ReliableOrdered &&
+                m_impl->clockSec - fit->second.lastFragmentTime > static_cast<double>(m_impl->limits.fragmentTimeoutSec)) {
                 fit = peer.fragBuffer.erase(fit);
             } else {
                 ++fit;
@@ -1467,12 +1618,18 @@ void NetworkManager::Poll(float deltaTime) {
         m_impl->addrToPeer.erase(pit->second.addrKey);
         m_impl->peers.erase(pit);
     }
+
+    // 定期清理过期 IP 速率表，防止长时间运行内存膨胀
+    for (auto rit = m_impl->ipRateMap.begin(); rit != m_impl->ipRateMap.end(); ) {
+        if (m_impl->clockSec - rit->second.windowStart > 10.0) rit = m_impl->ipRateMap.erase(rit);
+        else ++rit;
+    }
 }
 
 bool NetworkManager::SendToClient(std::uint32_t clientId, NetChannel channel, const std::uint8_t* data, std::size_t size) {
     if (m_impl->role != NetRole::Server) return false;
     if (!data && size > 0) return false;
-    if (size > kMaxReassembledBytes) return false;
+    if (size > kMaxReassembledBytes || size > m_impl->limits.maxReassembledBytes) return false;
     auto it = m_impl->peers.find(clientId);
     if (it == m_impl->peers.end()) return false;
     auto sharedPayload = (size > 0) ? std::make_shared<const std::vector<std::uint8_t>>(data, data + size) : nullptr;
@@ -1482,8 +1639,11 @@ bool NetworkManager::SendToClient(std::uint32_t clientId, NetChannel channel, co
 bool NetworkManager::Broadcast(NetChannel channel, const std::uint8_t* data, std::size_t size, std::uint32_t excludeClientId) {
     if (m_impl->role != NetRole::Server) return false;
     if (!data && size > 0) return false;
-    if (size > kMaxReassembledBytes) return false;
-    if (channel == NetChannel::UnreliableSequenced && size > kMaxMtuFragmentPayload) return false;
+    if (size > kMaxReassembledBytes || size > m_impl->limits.maxReassembledBytes) return false;
+    if (channel == NetChannel::UnreliableSequenced &&
+        size > std::min(kMaxMtuFragmentPayload, m_impl->limits.maxPacketBytes)) {
+        return false;
+    }
 
     // 所有接收者共享同一份载荷，避免 N 客户端重复复制 64KB 载荷
     auto sharedPayload = (size > 0) ? std::make_shared<const std::vector<std::uint8_t>>(data, data + size) : nullptr;
@@ -1587,17 +1747,21 @@ void SnapshotInterpolator::PushSnapshot(std::uint64_t networkId, const PoseSnaps
 bool SnapshotInterpolator::Sample(std::uint64_t networkId, double renderTime, Vec3& outPos, Quat& outRot) const {
     auto it = m_history.find(networkId);
     if (it == m_history.end() || it->second.empty()) return false;
+    auto safeNormQuat = [](const Quat& q) noexcept -> Quat {
+        const float l2 = glm::length2(q);
+        return (std::isfinite(l2) && l2 > 1e-8f) ? glm::normalize(q) : Quat(1.0f, 0.0f, 0.0f, 0.0f);
+    };
     const auto& dq = it->second;
     if (dq.size() == 1 || renderTime <= dq.front().timestamp) {
         outPos = dq.front().position;
-        outRot = dq.front().rotation;
+        outRot = safeNormQuat(dq.front().rotation);
         return true;
     }
     if (renderTime >= dq.back().timestamp) {
         const auto& last = dq.back();
         const float dtExtra = static_cast<float>(std::min(renderTime - last.timestamp, 0.1));
         outPos = last.position + last.velocity * dtExtra;
-        outRot = last.rotation;
+        outRot = safeNormQuat(last.rotation);
         return true;
     }
     auto hi = std::upper_bound(
@@ -1606,12 +1770,12 @@ bool SnapshotInterpolator::Sample(std::uint64_t networkId, double renderTime, Ve
     );
     if (hi == dq.begin()) {
         outPos = dq.front().position;
-        outRot = dq.front().rotation;
+        outRot = safeNormQuat(dq.front().rotation);
         return true;
     }
     if (hi == dq.end()) {
         outPos = dq.back().position;
-        outRot = dq.back().rotation;
+        outRot = safeNormQuat(dq.back().rotation);
         return true;
     }
     const auto& b = *hi;
@@ -1619,9 +1783,11 @@ bool SnapshotInterpolator::Sample(std::uint64_t networkId, double renderTime, Ve
     const double span = std::max(1e-6, b.timestamp - a.timestamp);
     const float alpha = static_cast<float>((renderTime - a.timestamp) / span);
     outPos = glm::mix(a.position, b.position, alpha);
-    outRot = glm::slerp(glm::normalize(a.rotation), glm::normalize(b.rotation), alpha);
+    outRot = glm::slerp(safeNormQuat(a.rotation), safeNormQuat(b.rotation), alpha);
     return true;
 }
+
+void SnapshotInterpolator::RemoveEntity(std::uint64_t networkId) { m_history.erase(networkId); }
 
 void SnapshotInterpolator::Clear() { m_history.clear(); }
 
@@ -1653,6 +1819,10 @@ bool RayIntersectsSphere(const Vec3& orig, const Vec3& dir, const Vec3& center, 
     const Vec3 oc = orig - center;
     const float b = glm::dot(oc, dir);
     const float c = glm::dot(oc, oc) - radius * radius;
+    if (c <= 0.0f) {
+        outT = 0.0f;
+        return true;
+    }
     const float disc = b * b - c;
     if (disc < 0.0f) return false;
     const float t = -b - std::sqrt(disc);

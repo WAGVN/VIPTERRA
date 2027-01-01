@@ -10,6 +10,14 @@ layout(location = 0) out vec4 outColor;
 layout(set = 0, binding = 0) uniform sampler uLinearSampler;
 layout(set = 0, binding = 1) uniform texture2D uLdrTex;
 
+layout(push_constant) uniform BlitPC {
+    vec4 params; // x = targetIsHardwareSrgb (>0.5 需解码 sRGB -> 线性), y = gamma
+} pc;
+
 void main() {
-    outColor = texture(sampler2D(uLdrTex, uLinearSampler), inUV);
+    vec4 col = texture(sampler2D(uLdrTex, uLinearSampler), inUV);
+    if (pc.params.x > 0.5) {
+        col.rgb = pow(max(col.rgb, vec3(0.0)), vec3(max(pc.params.y, 0.1)));
+    }
+    outColor = col;
 }

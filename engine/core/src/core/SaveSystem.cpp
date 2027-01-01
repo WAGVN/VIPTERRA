@@ -9,10 +9,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 
 #if defined(_WIN32)
@@ -70,7 +73,9 @@ Result AtomicWritePacket(const std::string& path, const std::uint8_t header16[16
     if (!dst.parent_path().empty()) {
         fs::create_directories(dst.parent_path(), ec);
     }
-    const fs::path tmp = fs::u8path(dst.u8string() + ".tmp");
+    static std::atomic<std::uint64_t> s_tmpSeq{1};
+    const std::uint64_t seq = s_tmpSeq.fetch_add(1, std::memory_order_relaxed);
+    const fs::path tmp = fs::u8path(dst.u8string() + "." + std::to_string(seq) + ".tmp");
     {
         std::ofstream ofs(tmp, std::ios::out | std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) {
@@ -88,11 +93,27 @@ Result AtomicWritePacket(const std::string& path, const std::uint8_t header16[16
         }
     }
 
+    static std::array<std::mutex, 16> s_replaceMutexes;
+    const std::size_t stripe = std::hash<std::string>{}(dst.u8string()) % s_replaceMutexes.size();
+    std::lock_guard<std::mutex> replaceLock(s_replaceMutexes[stripe]);
+
 #if defined(_WIN32)
     const std::wstring tmpW = tmp.wstring();
     const std::wstring dstW = dst.wstring();
-    if (!MoveFileExW(tmpW.c_str(), dstW.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        const DWORD errCode = GetLastError();
+    DWORD errCode = 0;
+    bool moved = false;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (MoveFileExW(tmpW.c_str(), dstW.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            moved = true;
+            break;
+        }
+        errCode = GetLastError();
+        if (errCode != ERROR_ACCESS_DENIED && errCode != ERROR_SHARING_VIOLATION) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!moved) {
         fs::remove(tmp, ec);
         return Result::Fail("MoveFileExW 原子替换存档失败，错误码=" + std::to_string(errCode));
     }
@@ -135,6 +156,9 @@ std::uint32_t SaveSystem::ComputeCrc32(const std::uint8_t* data, std::size_t siz
 }
 
 Result SaveSystem::SaveBinaryRaw(const std::string& path, std::uint32_t formatVersion, const void* payloadData, std::size_t payloadSize) {
+    if (!payloadData && payloadSize > 0) {
+        return Result::Fail("存档负载指针为空但长度非零");
+    }
     if (payloadSize > kMaxBinaryPayloadBytes) {
         return Result::Fail("存档负载超出 64MB 上限");
     }
@@ -156,7 +180,32 @@ Result SaveSystem::SaveBinary(const std::string& path, std::uint32_t formatVersi
 }
 
 std::future<Result> SaveSystem::SaveBinaryAsync(std::string path, std::uint32_t formatVersion, std::vector<std::uint8_t> payload) {
-    return JobSystem::Instance().Submit([p = std::move(path), formatVersion, buf = std::move(payload)]() {
+    struct AsyncPathQueueState {
+        std::mutex mapMutex;
+        struct PathSlot {
+            std::uint64_t latestSeq = 0;
+            std::mutex writeMutex;
+        };
+        std::unordered_map<std::string, std::shared_ptr<PathSlot>> slots;
+    };
+    static AsyncPathQueueState s_asyncState;
+
+    const std::string resolvedKey = FileSystem::NormalizePath(ResolveSaveWritePath(path));
+    std::shared_ptr<AsyncPathQueueState::PathSlot> slot;
+    std::uint64_t seq = 0;
+    {
+        std::lock_guard<std::mutex> lock(s_asyncState.mapMutex);
+        auto& ptr = s_asyncState.slots[resolvedKey];
+        if (!ptr) ptr = std::make_shared<AsyncPathQueueState::PathSlot>();
+        slot = ptr;
+        seq = ++slot->latestSeq;
+    }
+
+    return JobSystem::Instance().Submit([p = std::move(path), formatVersion, buf = std::move(payload), slot, seq]() {
+        std::lock_guard<std::mutex> wLock(slot->writeMutex);
+        if (seq < slot->latestSeq) {
+            return Result::Ok(); // 已被更新的存盘请求取代，跳过旧快照避免乱序覆盖
+        }
         return SaveBinaryRaw(p, formatVersion, buf.data(), buf.size());
     });
 }
@@ -198,7 +247,7 @@ Result SaveSystem::LoadBinary(const std::string& path, std::uint32_t& outVersion
     while (readTotal < payloadSize) {
         const std::size_t step = std::min<std::size_t>(kChunkBytes, payloadSize - readTotal);
         ifs.read(reinterpret_cast<char*>(outPayload.data() + readTotal), static_cast<std::streamsize>(step));
-        if (!ifs.good() && !ifs.eof()) {
+        if (ifs.gcount() != static_cast<std::streamsize>(step) || ifs.bad()) {
             outPayload.clear();
             return Result::Fail("流式读取存档负载失败");
         }
@@ -266,24 +315,36 @@ Result SaveSystem::LoadJsonMigrated(
     if (ver == targetVersion) return Result::Ok();
     if (ver > targetVersion) return Result::Fail("存档版本高于当前支持目标版本");
 
-    std::lock_guard<std::mutex> lock(MigrationMutex());
-    const auto& reg = MigrationRegistry();
-    auto it = reg.find(schemaName);
-    if (it == reg.end()) return Result::Fail("未注册 Schema 迁移规则: " + schemaName);
+    std::vector<JsonMigrationFn> chain;
+    {
+        std::lock_guard<std::mutex> lock(MigrationMutex());
+        const auto& reg = MigrationRegistry();
+        auto it = reg.find(schemaName);
+        if (it == reg.end()) return Result::Fail("未注册 Schema 迁移规则: " + schemaName);
 
-    std::uint32_t curVer = ver;
-    while (curVer < targetVersion) {
-        const MigrationEntry* best = nullptr;
-        for (const auto& m : it->second) {
-            if (m.fromVersion == curVer && m.toVersion <= targetVersion) {
-                if (!best || m.toVersion > best->toVersion) best = &m;
+        std::uint32_t curVer = ver;
+        while (curVer < targetVersion) {
+            const MigrationEntry* best = nullptr;
+            for (const auto& m : it->second) {
+                if (m.fromVersion == curVer && m.toVersion <= targetVersion) {
+                    if (!best || m.toVersion > best->toVersion) best = &m;
+                }
             }
+            if (!best || !best->fn) {
+                return Result::Fail("Schema 迁移路径缺失: " + schemaName);
+            }
+            chain.push_back(best->fn);
+            curVer = best->toVersion;
         }
-        if (!best || !best->fn || !best->fn(outData)) {
+    }
+
+    nlohmann::json working = outData;
+    for (const auto& fn : chain) {
+        if (!fn(working)) {
             return Result::Fail("Schema 迁移失败: " + schemaName);
         }
-        curVer = best->toVersion;
     }
+    outData = std::move(working);
     return Result::Ok();
 }
 
@@ -330,13 +391,18 @@ Result SaveSystem::LoadVoxelRegion(VoxelWorld& voxels, const std::string& path, 
     if (!readU32(magic) || !readU32(count) || magic != kRegionMagic) {
         return Result::Fail("无效体素区域魔数");
     }
+    if (static_cast<std::size_t>(count) > (payload.size() - off) / 4u) {
+        return Result::Fail("体素区域区块计数越界");
+    }
 
     int loaded = 0;
     std::vector<IVec2> loadedCoords;
     loadedCoords.reserve(count);
     for (std::uint32_t i = 0; i < count; ++i) {
         std::uint32_t len = 0;
-        if (!readU32(len) || off + len > payload.size()) return Result::Fail("体素区块负载越界");
+        if (!readU32(len) || static_cast<std::size_t>(len) > payload.size() - off) {
+            return Result::Fail("体素区块负载越界");
+        }
         int cx = 0, cz = 0;
         if (voxels.DeserializeChunkRle(payload.data() + off, len, &cx, &cz, true)) {
             loadedCoords.emplace_back(cx, cz);

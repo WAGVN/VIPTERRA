@@ -39,4 +39,5 @@ games/
    ```bash
    ./build/bin/Release/vipterra_runtime --project games/MyGame/project.vipproj
    ```
-4. **一键导出独立发行包**：在编辑器顶部工具栏点击 **“导出发布游戏”**，或调用 AI RPC `project.export_game`，将 `vipterra_runtime`、`engine/shaders/` 与当前游戏 `assets/` 打包为独立可执行目录。
+4. **一键导出独立发行文件夹**：在编辑器顶部工具栏点击 **“导出发布游戏”**，或调用 AI RPC `project.export_game`，将 `vipterra_runtime`、`engine/shaders/` 与当前游戏 `assets/` 打包为独立可执行目录。
+5. **单文件 exe 整合包（双击即玩）**：用 `vipterra_pack` 把纯发布态 GUI 宿主、项目资源与 `engine/shaders/` 追加封装为一个可执行文件。`games/MiniCraft/package-release.ps1` 是完整示例，产物为 `dist/MiniCraft.exe`，说明见 `docs/MiniCraft单文件发布说明.md`。

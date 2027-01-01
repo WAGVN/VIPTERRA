@@ -38,6 +38,7 @@ layout(set = 0, binding = 0) uniform DepthNormalSceneUBO {
     mat4 view;
     mat4 proj;
     mat4 viewProj;
+    vec4 timeParams;
 } scene;
 
 layout(std430, set = 0, binding = 1) readonly buffer ObjectSSBO {
@@ -69,6 +70,12 @@ void main() {
     mat4 instMat = mat4(inInstCol0, inInstCol1, inInstCol2, inInstCol3);
     mat4 fullModel = obj.model * instMat;
     vec4 worldPos = fullModel * vec4(inPos, 1.0);
+    if (obj.styleParams.w > 0.001) {
+        float hFactor = clamp(inPos.y, 0.0, 4.0);
+        float phase = scene.timeParams.x * obj.toonShadowParams.w + worldPos.x * 0.73 + worldPos.z * 0.51;
+        float sway = sin(phase) * obj.styleParams.w * hFactor;
+        worldPos.xz += scene.timeParams.zw * sway;
+    }
     outViewNormal = SafeNormalize(Adjugate3(mat3(scene.view * fullModel)) * inNormal);
     gl_Position = scene.viewProj * worldPos;
 }

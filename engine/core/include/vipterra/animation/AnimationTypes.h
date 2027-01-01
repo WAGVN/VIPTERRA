@@ -74,19 +74,26 @@ struct Skeleton {
             bindPose[i] = PoseTrs{bones[i].bindPosition, bones[i].bindRotation, bones[i].bindScale};
         }
 
-        // 计算保证所有父节点严格排在子节点之前的平坦拓扑序
-        std::vector<std::uint8_t> visited(n, 0);
-        auto visit = [&](auto& self, std::size_t idx, int depthGuard) -> void {
-            if (visited[idx] || depthGuard > static_cast<int>(n) + 4) return;
+        // 3 色 DFS 计算拓扑序：先保证无环，遇到回边时打断自环/环边，避免子骨骼先于父骨骼评估
+        std::vector<std::uint8_t> state(n, 0); // 0=未访问, 1=访问中, 2=已完成
+        auto visit = [&](auto& self, std::size_t idx) -> void {
+            if (state[idx] == 2) return;
+            state[idx] = 1;
             const int p = bones[idx].parentIndex;
             if (p >= 0 && p < static_cast<int>(n) && p != static_cast<int>(idx)) {
-                self(self, static_cast<std::size_t>(p), depthGuard + 1);
+                if (state[static_cast<std::size_t>(p)] == 1) {
+                    bones[idx].parentIndex = -1;
+                } else if (state[static_cast<std::size_t>(p)] == 0) {
+                    self(self, static_cast<std::size_t>(p));
+                }
+            } else if (p == static_cast<int>(idx)) {
+                bones[idx].parentIndex = -1;
             }
-            visited[idx] = 1;
+            state[idx] = 2;
             topoOrder.push_back(static_cast<int>(idx));
         };
         for (std::size_t i = 0; i < n; ++i) {
-            visit(visit, i, 0);
+            visit(visit, i);
         }
 
         // 预计算每个骨骼最多 128 根骨骼的子树到达掩码（bitset[b] 含后代节点置位）
@@ -94,8 +101,8 @@ struct Skeleton {
         subtreeMasks.assign(n, std::array<std::uint64_t, 2>{0ULL, 0ULL});
         for (std::size_t i = 0; i < mCount; ++i) {
             int cur = static_cast<int>(i);
-            int guard = 0;
-            while (cur >= 0 && cur < static_cast<int>(n) && guard++ <= static_cast<int>(n)) {
+            std::size_t guard = 0;
+            while (cur >= 0 && cur < static_cast<int>(n) && guard++ < n) {
                 subtreeMasks[static_cast<std::size_t>(cur)][i >> 6] |= (std::uint64_t(1) << (i & 63u));
                 const int p = bones[static_cast<std::size_t>(cur)].parentIndex;
                 if (p == cur) break;
@@ -209,7 +216,12 @@ struct CompressedQuat48 {
     std::uint8_t data[6]{};
 
     static CompressedQuat48 Pack(Quat q) noexcept {
-        q = glm::normalize(q);
+        const float l2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+        if (!(l2 > 1e-12f)) {
+            q = Quat(1.0f, 0.0f, 0.0f, 0.0f);
+        } else {
+            q *= (1.0f / std::sqrt(l2));
+        }
         const float comp[4] = {q.x, q.y, q.z, q.w};
         int maxIdx = 0;
         float maxAbs = std::abs(comp[0]);
@@ -221,13 +233,14 @@ struct CompressedQuat48 {
         }
         const float sign = (comp[maxIdx] < 0.0f) ? -1.0f : 1.0f;
         constexpr float kInvMax = 1.41421356237f; // sqrt(2)
+        // 使用偶数满量程 32766 使 0.0f 精确映射至整数 16383，单位四元数解包零漂移
         std::uint16_t q15[3]{};
         int outI = 0;
         for (int i = 0; i < 4; ++i) {
             if (i == maxIdx) continue;
             const float norm = std::clamp(comp[i] * sign * kInvMax, -1.0f, 1.0f);
-            const int iv = static_cast<int>(std::lround((norm * 0.5f + 0.5f) * 32767.0f));
-            q15[outI++] = static_cast<std::uint16_t>(std::clamp(iv, 0, 32767));
+            const int iv = static_cast<int>(std::lround((norm * 0.5f + 0.5f) * 32766.0f));
+            q15[outI++] = static_cast<std::uint16_t>(std::clamp(iv, 0, 32766));
         }
         const std::uint64_t packed =
             (static_cast<std::uint64_t>(maxIdx) & 3ULL) |
@@ -258,13 +271,16 @@ struct CompressedQuat48 {
         int inI = 0;
         for (int i = 0; i < 4; ++i) {
             if (i == maxIdx) continue;
-            const float u01 = static_cast<float>(q15[inI++]) / 32767.0f;
-            const float v = (u01 * 2.0f - 1.0f) * kMaxVal;
+            const std::uint16_t clamped = std::min<std::uint16_t>(q15[inI++], 32766u);
+            const float v = ((static_cast<float>(clamped) / 32766.0f) * 2.0f - 1.0f) * kMaxVal;
             comp[i] = v;
             sumSq += v * v;
         }
         comp[maxIdx] = std::sqrt(std::max(0.0f, 1.0f - sumSq));
-        return glm::normalize(Quat(comp[3], comp[0], comp[1], comp[2]));
+        const float l2 = comp[0] * comp[0] + comp[1] * comp[1] + comp[2] * comp[2] + comp[3] * comp[3];
+        if (!(l2 > 1e-12f)) return Quat(1.0f, 0.0f, 0.0f, 0.0f);
+        const float invL = 1.0f / std::sqrt(l2);
+        return Quat(comp[3] * invL, comp[0] * invL, comp[1] * invL, comp[2] * invL);
     }
 };
 

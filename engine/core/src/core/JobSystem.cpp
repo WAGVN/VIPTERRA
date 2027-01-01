@@ -4,11 +4,28 @@
  */
 
 #include "vipterra/core/JobSystem.h"
+#include "vipterra/core/Log.h"
 
 #include <algorithm>
+#include <exception>
 #include <memory>
 
 namespace vipterra {
+
+namespace {
+inline thread_local bool t_isJobWorkerThread = false;
+
+void SafeInvokeJobTask(const std::function<void()>& fn) {
+    if (!fn) return;
+    try {
+        fn();
+    } catch (const std::exception& ex) {
+        VIPTERRA_LOG_ERROR("JobSystem", "Worker task threw exception: ", ex.what());
+    } catch (...) {
+        VIPTERRA_LOG_ERROR("JobSystem", "Worker task threw unknown exception");
+    }
+}
+} // namespace
 
 JobSystem& JobSystem::Instance() {
     static JobSystem s_instance;
@@ -20,6 +37,7 @@ JobSystem::~JobSystem() {
 }
 
 void JobSystem::Initialize(std::uint32_t workerCount) {
+    std::lock_guard<std::mutex> lifeLock(m_lifecycleMutex);
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_initialized.load(std::memory_order_relaxed)) return;
 
@@ -45,6 +63,7 @@ void JobSystem::EnsureStarted() {
 }
 
 void JobSystem::Shutdown() {
+    std::lock_guard<std::mutex> lifeLock(m_lifecycleMutex);
     std::vector<std::thread> workersToJoin;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -52,9 +71,6 @@ void JobSystem::Shutdown() {
         m_stopping.store(true, std::memory_order_release);
         m_initialized.store(false, std::memory_order_release);
         m_workerCount.store(0, std::memory_order_release);
-        for (auto& q : m_priorityQueues) {
-            q.clear();
-        }
         workersToJoin.swap(m_workers);
     }
     m_cv.notify_all();
@@ -64,57 +80,89 @@ void JobSystem::Shutdown() {
             w.join();
         }
     }
+    // 兜底排空（若存在在关闭临界窗口加入或仅剩单线程未完成项），确保 zero future/counter 悬挂
+    std::function<void()> leftover;
+    while (true) {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (!PopNextTaskLocked(leftover, JobPriority::Low)) break;
+        }
+        SafeInvokeJobTask(leftover);
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_stopping.store(false, std::memory_order_release);
+    }
 }
 
-void JobSystem::Enqueue(JobPriority priority, std::function<void()> task) {
+bool JobSystem::Enqueue(JobPriority priority, std::function<void()> task) {
     const std::size_t qIdx = std::min<std::size_t>(2u, static_cast<std::size_t>(priority));
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_stopping.load(std::memory_order_relaxed)) return;
+        if (m_stopping.load(std::memory_order_relaxed)) return false;
         m_priorityQueues[qIdx].push_back(std::move(task));
     }
     m_cv.notify_one();
+    return true;
 }
 
-void JobSystem::Dispatch(JobPriority priority, std::function<void()> fn, std::atomic<int>* counter) {
-    if (!fn) return;
+bool JobSystem::Dispatch(JobPriority priority, std::function<void()> fn, std::atomic<int>* counter) {
+    if (!fn) return false;
     EnsureStarted();
     if (counter) {
         counter->fetch_add(1, std::memory_order_acq_rel);
-        Enqueue(priority, [this, fn = std::move(fn), counter]() {
-            fn();
+        const bool queued = Enqueue(priority, [this, fn = std::move(fn), counter]() {
+            SafeInvokeJobTask(fn);
             if (counter->fetch_sub(1, std::memory_order_acq_rel) == 1) {
                 std::lock_guard<std::mutex> lock(m_waitMutex);
                 m_waitCv.notify_all();
             }
         });
-    } else {
-        Enqueue(priority, std::move(fn));
+        if (!queued) {
+            if (counter->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> lock(m_waitMutex);
+                m_waitCv.notify_all();
+            }
+            return false;
+        }
+        return true;
     }
+    return Enqueue(priority, std::move(fn));
 }
 
-void JobSystem::DispatchBatch(JobPriority priority, std::vector<std::function<void()>>& tasks, std::atomic<int>* counter) {
-    if (tasks.empty()) return;
+bool JobSystem::DispatchBatch(JobPriority priority, std::vector<std::function<void()>>& tasks, std::atomic<int>* counter) {
+    if (tasks.empty()) return true;
     EnsureStarted();
     const std::size_t qIdx = std::min<std::size_t>(2u, static_cast<std::size_t>(priority));
     if (counter) {
         counter->fetch_add(static_cast<int>(tasks.size()), std::memory_order_acq_rel);
     }
+    bool notifyZero = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_stopping.load(std::memory_order_relaxed)) {
-            if (counter) counter->fetch_sub(static_cast<int>(tasks.size()), std::memory_order_acq_rel);
-            return;
+            if (counter) {
+                if (counter->fetch_sub(static_cast<int>(tasks.size()), std::memory_order_acq_rel) == static_cast<int>(tasks.size())) {
+                    notifyZero = true;
+                }
+            }
+            if (notifyZero) {
+                std::lock_guard<std::mutex> wlock(m_waitMutex);
+                m_waitCv.notify_all();
+            }
+            return false;
         }
         auto& q = m_priorityQueues[qIdx];
         for (auto& t : tasks) {
             if (!t) {
-                if (counter) counter->fetch_sub(1, std::memory_order_acq_rel);
+                if (counter && counter->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    notifyZero = true;
+                }
                 continue;
             }
             if (counter) {
                 q.push_back([this, fn = std::move(t), counter]() {
-                    fn();
+                    SafeInvokeJobTask(fn);
                     if (counter->fetch_sub(1, std::memory_order_acq_rel) == 1) {
                         std::lock_guard<std::mutex> lk(m_waitMutex);
                         m_waitCv.notify_all();
@@ -125,12 +173,21 @@ void JobSystem::DispatchBatch(JobPriority priority, std::vector<std::function<vo
             }
         }
     }
+    if (notifyZero) {
+        std::lock_guard<std::mutex> wlock(m_waitMutex);
+        m_waitCv.notify_all();
+    }
     m_cv.notify_all();
+    return true;
 }
 
 void JobSystem::WaitCounter(std::atomic<int>& counter) {
+    // 主线程仅协助 High/Normal，避免窃取后台 Low 优先级长任务造成帧毛刺；工作线程与单核兜底协助全优先级防嵌套死锁
+    const JobPriority maxHelpPrio = (t_isJobWorkerThread || m_workerCount.load(std::memory_order_acquire) <= 1u)
+        ? JobPriority::Low
+        : JobPriority::Normal;
     while (counter.load(std::memory_order_acquire) > 0) {
-        if (!HelpExecuteOne()) {
+        if (!HelpExecuteOne(maxHelpPrio)) {
             std::unique_lock<std::mutex> lock(m_waitMutex);
             m_waitCv.wait_for(lock, std::chrono::microseconds(50), [&]() {
                 return counter.load(std::memory_order_acquire) <= 0;
@@ -139,8 +196,10 @@ void JobSystem::WaitCounter(std::atomic<int>& counter) {
     }
 }
 
-bool JobSystem::PopNextTaskLocked(std::function<void()>& outTask) {
-    for (auto& q : m_priorityQueues) {
+bool JobSystem::PopNextTaskLocked(std::function<void()>& outTask, JobPriority maxPriority) {
+    const std::size_t maxIdx = std::min<std::size_t>(2u, static_cast<std::size_t>(maxPriority));
+    for (std::size_t i = 0; i <= maxIdx; ++i) {
+        auto& q = m_priorityQueues[i];
         if (!q.empty()) {
             outTask = std::move(q.front());
             q.pop_front();
@@ -151,6 +210,7 @@ bool JobSystem::PopNextTaskLocked(std::function<void()>& outTask) {
 }
 
 void JobSystem::WorkerLoop() {
+    t_isJobWorkerThread = true;
     for (;;) {
         std::function<void()> task;
         {
@@ -162,26 +222,25 @@ void JobSystem::WorkerLoop() {
                 }
                 return false;
             });
-            if (!PopNextTaskLocked(task)) {
-                if (m_stopping.load(std::memory_order_acquire)) return;
+            if (!PopNextTaskLocked(task, JobPriority::Low)) {
+                if (m_stopping.load(std::memory_order_acquire)) {
+                    t_isJobWorkerThread = false;
+                    return;
+                }
                 continue;
             }
         }
-        if (task) {
-            task();
-        }
+        SafeInvokeJobTask(task);
     }
 }
 
-bool JobSystem::HelpExecuteOne() {
+bool JobSystem::HelpExecuteOne(JobPriority maxPriority) {
     std::function<void()> task;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (!PopNextTaskLocked(task)) return false;
+        if (!PopNextTaskLocked(task, maxPriority)) return false;
     }
-    if (task) {
-        task();
-    }
+    SafeInvokeJobTask(task);
     return true;
 }
 
@@ -257,9 +316,9 @@ void JobSystem::ParallelFor(
     runChunks();
 
     while (state->doneChunks.load(std::memory_order_acquire) < chunkCount) {
-        if (!HelpExecuteOne()) {
+        if (!HelpExecuteOne(JobPriority::Normal)) {
             std::unique_lock<std::mutex> lock(state->doneMutex);
-            state->doneCv.wait(lock, [&]() {
+            state->doneCv.wait_for(lock, std::chrono::microseconds(50), [&]() {
                 return state->doneChunks.load(std::memory_order_acquire) >= chunkCount;
             });
         }
@@ -319,6 +378,8 @@ bool JobGraph::Execute(JobSystem& js) {
     struct GraphState {
         std::vector<std::atomic<std::uint32_t>> remainingDeps;
         std::atomic<int> remainingNodes{0};
+        std::mutex excMutex;
+        std::exception_ptr firstException;
         std::mutex doneMutex;
         std::condition_variable doneCv;
         std::function<void(NodeId)> scheduleNode;
@@ -334,28 +395,48 @@ bool JobGraph::Execute(JobSystem& js) {
         }
     }
 
-    state->scheduleNode = [this, &js, state](NodeId id) {
-        js.Dispatch(m_nodes[id].priority, [this, state, id]() {
-            if (m_nodes[id].task) {
+    auto runNode = [this, state](NodeId id) {
+        if (m_nodes[id].task) {
+            try {
                 m_nodes[id].task();
+            } catch (const std::exception& ex) {
+                VIPTERRA_LOG_ERROR("JobGraph", "Node '", m_nodes[id].name, "' threw exception: ", ex.what());
+                std::lock_guard<std::mutex> elock(state->excMutex);
+                if (!state->firstException) state->firstException = std::current_exception();
+            } catch (...) {
+                VIPTERRA_LOG_ERROR("JobGraph", "Node '", m_nodes[id].name, "' threw unknown exception");
+                std::lock_guard<std::mutex> elock(state->excMutex);
+                if (!state->firstException) state->firstException = std::current_exception();
             }
-            for (NodeId dep : m_nodes[id].dependents) {
-                if (state->remainingDeps[dep].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        }
+        for (NodeId dep : m_nodes[id].dependents) {
+            if (state->remainingDeps[dep].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                if (state->scheduleNode) {
                     state->scheduleNode(dep);
                 }
             }
-            if (state->remainingNodes.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                std::lock_guard<std::mutex> lk(state->doneMutex);
-                state->doneCv.notify_all();
-            }
-        }, nullptr);
+        }
+        if (state->remainingNodes.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            std::lock_guard<std::mutex> lk(state->doneMutex);
+            state->doneCv.notify_all();
+        }
+    };
+
+    state->scheduleNode = [this, &js, runNode](NodeId id) {
+        if (!js.Dispatch(m_nodes[id].priority, [runNode, id]() { runNode(id); }, nullptr)) {
+            // 派发被拒绝时直接在当前线程内联执行，防止 remainingNodes 永久悬挂
+            runNode(id);
+        }
     };
 
     for (NodeId r : roots) {
         state->scheduleNode(r);
     }
     while (state->remainingNodes.load(std::memory_order_acquire) > 0) {
-        if (!js.HelpExecuteOne()) {
+        const JobPriority maxHelp = (t_isJobWorkerThread || js.GetWorkerCount() <= 1u)
+            ? JobPriority::Low
+            : JobPriority::Normal;
+        if (!js.HelpExecuteOne(maxHelp)) {
             std::unique_lock<std::mutex> lk(state->doneMutex);
             state->doneCv.wait_for(lk, std::chrono::microseconds(50), [&]() {
                 return state->remainingNodes.load(std::memory_order_acquire) <= 0;
@@ -363,6 +444,9 @@ bool JobGraph::Execute(JobSystem& js) {
         }
     }
     state->scheduleNode = nullptr;
+    if (state->firstException) {
+        std::rethrow_exception(state->firstException);
+    }
     return true;
 }
 

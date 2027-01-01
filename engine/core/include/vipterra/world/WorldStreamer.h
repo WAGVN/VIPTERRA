@@ -124,6 +124,8 @@ public:
     /// 按观察者世界位置执行滞回区块流式加载/卸载（受 StreamBudget 预算控制）
     void Update(World& world, const Vec3& viewerPos);
 
+    virtual ~WorldStreamer() { Clear(nullptr); }
+
     bool IsCellLoaded(int cx, int cz) const;
     bool HasPendingAsyncLoads() const noexcept { return !m_asyncLoads.empty(); }
     void FlushAsyncLoads(World& world);
@@ -211,6 +213,7 @@ private:
     std::unordered_map<std::uint64_t, std::string> m_cellPrefabs;
     std::unordered_map<std::uint64_t, CellPrefetchEntry> m_cellPrefetch;
     std::unordered_map<std::uint64_t, AsyncCellLoad> m_asyncLoads;
+    std::vector<std::future<PreparedCellPayload>> m_cancelledAsyncLoads;
     std::unordered_map<std::uint64_t, CellHlodBinding> m_hlodBindings;
     std::unordered_map<std::uint64_t, HlodProxyState> m_hlodProxies;
     std::unordered_map<std::uint64_t, std::string> m_cellDataLayers;

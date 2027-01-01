@@ -37,17 +37,18 @@ int FindKeyframeInterval(const std::vector<float>& times, float t) {
 
 Vec3 SampleVec3Channel(const AnimChannel& ch, float t) {
     const int n = static_cast<int>(ch.times.size());
-    if (n == 0 || ch.values.empty()) return Vec3(0.0f);
-    if (n == 1 || t <= ch.times.front()) {
-        const std::size_t off = (ch.interpolation == AnimInterpolation::CubicSpline) ? 3 : 0;
-        if (off + 2 < ch.values.size()) return Vec3(ch.values[off], ch.values[off + 1], ch.values[off + 2]);
-        return Vec3(ch.values[0], ch.values[1], ch.values[2]);
-    }
-    if (t >= ch.times.back()) {
-        const std::size_t stride = (ch.interpolation == AnimInterpolation::CubicSpline) ? 9 : 3;
-        const std::size_t off = static_cast<std::size_t>(n - 1) * stride + ((ch.interpolation == AnimInterpolation::CubicSpline) ? 3 : 0);
-        if (off + 2 < ch.values.size()) return Vec3(ch.values[off], ch.values[off + 1], ch.values[off + 2]);
-    }
+    if (n == 0 || ch.values.size() < 3) return Vec3(0.0f);
+    const bool isCubic = (ch.interpolation == AnimInterpolation::CubicSpline) &&
+                         (ch.values.size() >= static_cast<std::size_t>(n) * 9u);
+    const std::size_t stride = isCubic ? 9u : 3u;
+    const std::size_t valOff = isCubic ? 3u : 0u;
+    auto readV = [&](int idx) noexcept -> Vec3 {
+        const std::size_t o = static_cast<std::size_t>(idx) * stride + valOff;
+        if (o + 2 < ch.values.size()) return Vec3(ch.values[o], ch.values[o + 1], ch.values[o + 2]);
+        return Vec3(0.0f);
+    };
+    if (n == 1 || t <= ch.times.front()) return readV(0);
+    if (t >= ch.times.back()) return readV(n - 1);
 
     const int i0 = FindKeyframeInterval(ch.times, t);
     const int i1 = std::min(i0 + 1, n - 1);
@@ -55,10 +56,9 @@ Vec3 SampleVec3Channel(const AnimChannel& ch, float t) {
     const float alpha = (dt > 1e-6f) ? std::clamp((t - ch.times[i0]) / dt, 0.0f, 1.0f) : 0.0f;
 
     if (ch.interpolation == AnimInterpolation::Step) {
-        const std::size_t o = static_cast<std::size_t>(i0) * 3;
-        return Vec3(ch.values[o], ch.values[o + 1], ch.values[o + 2]);
+        return readV(i0);
     }
-    if (ch.interpolation == AnimInterpolation::CubicSpline && ch.values.size() >= static_cast<std::size_t>(n) * 9) {
+    if (isCubic) {
         const float t2 = alpha * alpha;
         const float t3 = t2 * alpha;
         const float h00 = 2.0f * t3 - 3.0f * t2 + 1.0f;
@@ -75,28 +75,25 @@ Vec3 SampleVec3Channel(const AnimChannel& ch, float t) {
         return h00 * v0 + h10 * dt * b0 + h01 * v1 + h11 * dt * a1;
     }
 
-    const std::size_t o0 = static_cast<std::size_t>(i0) * 3;
-    const std::size_t o1 = static_cast<std::size_t>(i1) * 3;
-    const Vec3 a(ch.values[o0], ch.values[o0 + 1], ch.values[o0 + 2]);
-    const Vec3 b(ch.values[o1], ch.values[o1 + 1], ch.values[o1 + 2]);
-    return glm::mix(a, b, alpha);
+    return glm::mix(readV(i0), readV(i1), alpha);
 }
 
 Quat SampleQuatChannel(const AnimChannel& ch, float t) {
     const int n = static_cast<int>(ch.times.size());
     if (n == 0 || ch.values.size() < 4) return Quat(1.0f, 0.0f, 0.0f, 0.0f);
-    auto readQuat = [&](std::size_t off) {
-        return glm::normalize(Quat(ch.values[off + 3], ch.values[off + 0], ch.values[off + 1], ch.values[off + 2]));
+    const bool isCubic = (ch.interpolation == AnimInterpolation::CubicSpline) &&
+                         (ch.values.size() >= static_cast<std::size_t>(n) * 12u);
+    const std::size_t stride = isCubic ? 12u : 4u;
+    const std::size_t valOff = isCubic ? 4u : 0u;
+    auto readQuat = [&](std::size_t off) noexcept -> Quat {
+        if (off + 3 >= ch.values.size()) return Quat(1.0f, 0.0f, 0.0f, 0.0f);
+        Quat q(ch.values[off + 3], ch.values[off + 0], ch.values[off + 1], ch.values[off + 2]);
+        const float l2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+        return (l2 > 1e-12f) ? (q * (1.0f / std::sqrt(l2))) : Quat(1.0f, 0.0f, 0.0f, 0.0f);
     };
 
-    if (n == 1 || t <= ch.times.front()) {
-        return readQuat((ch.interpolation == AnimInterpolation::CubicSpline) ? 4 : 0);
-    }
-    if (t >= ch.times.back()) {
-        const std::size_t stride = (ch.interpolation == AnimInterpolation::CubicSpline) ? 12 : 4;
-        const std::size_t off = static_cast<std::size_t>(n - 1) * stride + ((ch.interpolation == AnimInterpolation::CubicSpline) ? 4 : 0);
-        if (off + 3 < ch.values.size()) return readQuat(off);
-    }
+    if (n == 1 || t <= ch.times.front()) return readQuat(valOff);
+    if (t >= ch.times.back()) return readQuat(static_cast<std::size_t>(n - 1) * stride + valOff);
 
     const int i0 = FindKeyframeInterval(ch.times, t);
     const int i1 = std::min(i0 + 1, n - 1);
@@ -104,9 +101,9 @@ Quat SampleQuatChannel(const AnimChannel& ch, float t) {
     const float alpha = (dt > 1e-6f) ? std::clamp((t - ch.times[i0]) / dt, 0.0f, 1.0f) : 0.0f;
 
     if (ch.interpolation == AnimInterpolation::Step) {
-        return readQuat(static_cast<std::size_t>(i0) * 4);
+        return readQuat(static_cast<std::size_t>(i0) * stride + valOff);
     }
-    if (ch.interpolation == AnimInterpolation::CubicSpline && ch.values.size() >= static_cast<std::size_t>(n) * 12) {
+    if (isCubic) {
         const float t2 = alpha * alpha;
         const float t3 = t2 * alpha;
         const float h00 = 2.0f * t3 - 3.0f * t2 + 1.0f;
@@ -122,14 +119,14 @@ Quat SampleQuatChannel(const AnimChannel& ch, float t) {
         const Vec4 v1(p1[4], p1[5], p1[6], p1[7]);
         const Vec4 r = h00 * v0 + h10 * dt * b0 + h01 * v1 + h11 * dt * a1;
         const float l2 = glm::dot(r, r);
-        if (l2 > 1e-8f) {
+        if (l2 > 1e-12f) {
             const Vec4 rn = r / std::sqrt(l2);
-            return glm::normalize(Quat(rn.w, rn.x, rn.y, rn.z));
+            return Quat(rn.w, rn.x, rn.y, rn.z);
         }
     }
 
-    const Quat q0 = readQuat(static_cast<std::size_t>(i0) * 4);
-    const Quat q1 = readQuat(static_cast<std::size_t>(i1) * 4);
+    const Quat q0 = readQuat(static_cast<std::size_t>(i0) * stride + valOff);
+    const Quat q1 = readQuat(static_cast<std::size_t>(i1) * stride + valOff);
     return glm::slerp(q0, q1, alpha);
 }
 
@@ -282,14 +279,16 @@ void EvaluateStateMachineAndBlendSpace(
         }
         const int idx0 = gltf.FindClipIndex(sorted[i0].clipName);
         if (idx0 >= 0) {
-            EvaluateClipPose(skel, gltf.animations[static_cast<std::size_t>(idx0)], time, outPose, nullptr);
+            const auto& c0 = gltf.animations[static_cast<std::size_t>(idx0)];
+            EvaluateClipPose(skel, c0, WrapOrClampTime(time, c0.duration, activeNode->loop), outPose, nullptr);
         }
         if (i1 != i0 && alpha > 1e-4f) {
             const int idx1 = gltf.FindClipIndex(sorted[i1].clipName);
             if (idx1 >= 0) {
+                const auto& c1 = gltf.animations[static_cast<std::size_t>(idx1)];
                 std::vector<PoseTrs> p1;
                 CopyBindPose(skel, p1);
-                EvaluateClipPose(skel, gltf.animations[static_cast<std::size_t>(idx1)], time, p1, nullptr);
+                EvaluateClipPose(skel, c1, WrapOrClampTime(time, c1.duration, activeNode->loop), p1, nullptr);
                 const std::size_t bc = std::min(outPose.size(), p1.size());
                 for (std::size_t b = 0; b < bc; ++b) {
                     outPose[b].position = glm::mix(outPose[b].position, p1[b].position, alpha);
@@ -316,43 +315,57 @@ void EvaluateStateMachineAndBlendSpace(
         }
         if (exactIdx >= 0) {
             const int ci = gltf.FindClipIndex(activeNode->blend2D.samples[static_cast<std::size_t>(exactIdx)].clipName);
-            if (ci >= 0) EvaluateClipPose(skel, gltf.animations[static_cast<std::size_t>(ci)], time, outPose, nullptr);
+            if (ci >= 0) {
+                const auto& c = gltf.animations[static_cast<std::size_t>(ci)];
+                EvaluateClipPose(skel, c, WrapOrClampTime(time, c.duration, activeNode->loop), outPose, nullptr);
+            }
         } else if (totalW > 1e-6f) {
             std::vector<PoseTrs> accum(skel.bones.size(), PoseTrs{Vec3(0.0f), Quat(0.0f, 0.0f, 0.0f, 0.0f), Vec3(0.0f)});
             std::vector<PoseTrs> samplePose;
-            Quat refRot(1.0f, 0.0f, 0.0f, 0.0f);
-            bool hasRef = false;
+            std::vector<Quat> refRot(skel.bones.size(), Quat(1.0f, 0.0f, 0.0f, 0.0f));
+            std::vector<std::uint8_t> hasRef(skel.bones.size(), 0u);
+            float appliedWeight = 0.0f;
             for (std::size_t i = 0; i < activeNode->blend2D.samples.size(); ++i) {
                 const float w = weights[i] / totalW;
                 if (w < 1e-4f) continue;
                 const int ci = gltf.FindClipIndex(activeNode->blend2D.samples[i].clipName);
                 if (ci < 0) continue;
+                appliedWeight += w;
+                const auto& c = gltf.animations[static_cast<std::size_t>(ci)];
                 CopyBindPose(skel, samplePose);
-                EvaluateClipPose(skel, gltf.animations[static_cast<std::size_t>(ci)], time, samplePose, nullptr);
+                EvaluateClipPose(skel, c, WrapOrClampTime(time, c.duration, activeNode->loop), samplePose, nullptr);
                 for (std::size_t b = 0; b < skel.bones.size(); ++b) {
                     accum[b].position += samplePose[b].position * w;
                     accum[b].scale += samplePose[b].scale * w;
                     Quat q = samplePose[b].rotation;
-                    if (!hasRef && b == 0) { refRot = q; hasRef = true; }
-                    if (glm::dot(q, outPose[b].rotation) < 0.0f) q = -q;
+                    if (!hasRef[b]) {
+                        refRot[b] = q;
+                        hasRef[b] = 1u;
+                    } else if (glm::dot(q, refRot[b]) < 0.0f) {
+                        q = -q;
+                    }
                     accum[b].rotation.w += q.w * w;
                     accum[b].rotation.x += q.x * w;
                     accum[b].rotation.y += q.y * w;
                     accum[b].rotation.z += q.z * w;
                 }
             }
-            for (std::size_t b = 0; b < skel.bones.size(); ++b) {
-                outPose[b].position = accum[b].position;
-                outPose[b].scale = accum[b].scale;
-                const float len = glm::length(accum[b].rotation);
-                outPose[b].rotation = (len > 1e-5f) ? (accum[b].rotation / len) : Quat(1.0f, 0.0f, 0.0f, 0.0f);
+            if (appliedWeight > 1e-5f) {
+                const float invW = 1.0f / appliedWeight;
+                for (std::size_t b = 0; b < skel.bones.size(); ++b) {
+                    outPose[b].position = accum[b].position * invW;
+                    outPose[b].scale = accum[b].scale * invW;
+                    const float len = glm::length(accum[b].rotation);
+                    outPose[b].rotation = (len > 1e-5f) ? (accum[b].rotation / len) : Quat(1.0f, 0.0f, 0.0f, 0.0f);
+                }
             }
         }
     } else if (!activeNode->clipName.empty() && anim.nextClip.empty()) {
         const int ci = gltf.FindClipIndex(activeNode->clipName);
         if (ci >= 0) {
             anim.currentClip = activeNode->clipName;
-            EvaluateClipPose(skel, gltf.animations[static_cast<std::size_t>(ci)], time, outPose, nullptr);
+            const auto& c = gltf.animations[static_cast<std::size_t>(ci)];
+            EvaluateClipPose(skel, c, WrapOrClampTime(time, c.duration, activeNode->loop), outPose, nullptr);
         }
     }
 }
@@ -439,26 +452,34 @@ void SampleCompressedClip(const CompressedAnimClip& clip, float timeSec, std::ve
         float alpha = 0.0f;
         const std::size_t n = ch.timesU16.size();
         if (n > 1) {
-            if (tTarget >= static_cast<float>(ch.timesU16.back())) {
+            if (tTarget <= static_cast<float>(ch.timesU16.front())) {
+                i0 = i1 = 0u;
+            } else if (tTarget >= static_cast<float>(ch.timesU16.back())) {
                 i0 = i1 = n - 1u;
             } else {
-                for (std::size_t i = 0; i + 1 < n; ++i) {
-                    if (tTarget <= static_cast<float>(ch.timesU16[i + 1])) {
-                        i0 = i;
-                        i1 = i + 1;
-                        const float span = static_cast<float>(ch.timesU16[i1] - ch.timesU16[i0]);
-                        alpha = (span > 1e-4f) ? std::clamp((tTarget - ch.timesU16[i0]) / span, 0.0f, 1.0f) : 0.0f;
-                        break;
-                    }
+                const std::uint16_t keyTarget = static_cast<std::uint16_t>(std::clamp(tTarget, 0.0f, 65535.0f));
+                auto it = std::upper_bound(ch.timesU16.begin(), ch.timesU16.end(), keyTarget);
+                const std::size_t hi = static_cast<std::size_t>(it - ch.timesU16.begin());
+                if (hi == 0) {
+                    i0 = i1 = 0u;
+                } else if (hi >= n) {
+                    i0 = i1 = n - 1u;
+                } else {
+                    i0 = hi - 1u;
+                    i1 = hi;
+                    const float span = static_cast<float>(ch.timesU16[i1] - ch.timesU16[i0]);
+                    alpha = (span > 1e-4f) ? std::clamp((tTarget - static_cast<float>(ch.timesU16[i0])) / span, 0.0f, 1.0f) : 0.0f;
                 }
             }
         }
         PoseTrs& p = outPose[static_cast<std::size_t>(ch.boneIndex)];
         if (ch.property == AnimTargetProperty::Rotation) {
+            if (i1 >= ch.rots48.size()) continue;
             const Quat q0 = ch.rots48[i0].Unpack();
             const Quat q1 = ch.rots48[i1].Unpack();
             p.rotation = (i0 == i1) ? q0 : glm::slerp(q0, q1, alpha);
         } else {
+            if (i1 * 3u + 2u >= ch.vec3U16.size()) continue;
             auto readV = [&](std::size_t idx) {
                 return ch.boundsMin + Vec3(
                     static_cast<float>(ch.vec3U16[idx * 3 + 0]) / 65535.0f,
@@ -489,7 +510,7 @@ void AnimationSystem::SolveTwoBoneIK(
     if (static_cast<std::size_t>(rootIdx) >= n ||
         static_cast<std::size_t>(midIdx) >= n ||
         static_cast<std::size_t>(endIdx) >= n) return;
-    if (weight <= 0.001f || std::fabs(glm::determinant(entityWorld)) < 1e-6f) return;
+    if (weight <= 0.001f || std::fabs(glm::determinant(Mat3(entityWorld))) < 1e-12f) return;
 
     const Mat4 invEntity = glm::inverse(entityWorld);
     const Vec3 targetModel = Vec3(invEntity * Vec4(targetWorldPos, 1.0f));
@@ -507,7 +528,7 @@ void AnimationSystem::SolveTwoBoneIK(
     const float rawDist = glm::length(toTarget);
     if (rawDist < 1e-4f) return;
     const float maxReach = std::max(1e-4f, (lenAB + lenBC) * 0.999f);
-    const float minReach = std::max(1e-4f, std::abs(lenAB - lenBC) + 1e-3f);
+    const float minReach = std::min(maxReach, std::max(1e-4f, std::abs(lenAB - lenBC) + 1e-3f));
     const float d = std::clamp(rawDist, minReach, maxReach);
     const Vec3 dir = toTarget / rawDist;
 
@@ -648,6 +669,8 @@ void AnimationSystem::Update(
                 }
 
                 anim->firedEvents.clear();
+                anim->rootMotionDeltaPos = Vec3(0.0f);
+                anim->rootMotionDeltaRot = Quat(1.0f, 0.0f, 0.0f, 0.0f);
                 float effectiveDt = deltaTime;
                 if (anim->hitstopTimer > 0.0f) {
                     anim->hitstopTimer = std::max(0.0f, anim->hitstopTimer - deltaTime);
@@ -658,22 +681,43 @@ void AnimationSystem::Update(
                     *gltf, anim->currentClip, rc.cachedCurrentClip, rc.cachedCurrentClipIdx
                 );
                 const float prevTime = anim->currentTime;
+                const bool firstEval = !rc.evaluatedOnce;
+                const bool playingForward = (anim->playbackSpeed >= 0.0f);
+                bool wrappedLoop = false;
                 if (baseClip && anim->playing && effectiveDt > 0.0f) {
                     anim->currentTime = WrapOrClampTime(
                         anim->currentTime + effectiveDt * anim->playbackSpeed,
                         baseClip->duration,
                         anim->loop
                     );
+                    if (anim->loop) {
+                        wrappedLoop = playingForward ? (anim->currentTime < prevTime) : (anim->currentTime > prevTime);
+                    }
                 } else if (anim->useStateMachine && anim->playing && effectiveDt > 0.0f) {
                     anim->currentTime += effectiveDt * anim->playbackSpeed;
                 }
                 if (baseClip && effectiveDt > 0.0f && anim->playing) {
                     auto checkEvents = [&](const std::vector<AnimNotifyEvent>& evList) {
                         for (const auto& ev : evList) {
-                            const bool crossedForward = (anim->currentTime >= prevTime)
-                                ? (ev.timeSec > prevTime && ev.timeSec <= anim->currentTime)
-                                : (ev.timeSec > prevTime || ev.timeSec <= anim->currentTime);
-                            if (crossedForward) {
+                            bool fired = false;
+                            if (playingForward) {
+                                if (wrappedLoop) {
+                                    fired = (ev.timeSec > prevTime) || (ev.timeSec >= 0.0f && ev.timeSec <= anim->currentTime);
+                                } else if (firstEval) {
+                                    fired = (ev.timeSec >= prevTime && ev.timeSec <= anim->currentTime);
+                                } else {
+                                    fired = (ev.timeSec > prevTime && ev.timeSec <= anim->currentTime);
+                                }
+                            } else {
+                                if (wrappedLoop) {
+                                    fired = (ev.timeSec < prevTime) || (ev.timeSec >= anim->currentTime);
+                                } else if (firstEval) {
+                                    fired = (ev.timeSec <= prevTime && ev.timeSec >= anim->currentTime);
+                                } else {
+                                    fired = (ev.timeSec < prevTime && ev.timeSec >= anim->currentTime);
+                                }
+                            }
+                            if (fired) {
                                 anim->firedEvents.push_back(ev.name);
                             }
                         }
@@ -820,17 +864,31 @@ void AnimationSystem::Update(
                     }
                 }
 
-                // 根运动（Root Motion）位移/旋转增量提取
-                anim->rootMotionDeltaPos = Vec3(0.0f);
-                anim->rootMotionDeltaRot = Quat(1.0f, 0.0f, 0.0f, 0.0f);
+                // 根运动（Root Motion）位移/旋转增量提取（循环回绕跨接首尾，避免归零突变回弹）
                 if (anim->extractRootMotion) {
                     const int rmIdx = anim->rootMotionBoneName.empty() ? 0 : skel.FindBoneIndex(anim->rootMotionBoneName);
                     if (rmIdx >= 0 && static_cast<std::size_t>(rmIdx) < boneCount) {
                         const Vec3 curP = tlPose[static_cast<std::size_t>(rmIdx)].position;
                         const Quat curR = tlPose[static_cast<std::size_t>(rmIdx)].rotation;
                         if (anim->hasPrevRootPose) {
-                            anim->rootMotionDeltaPos = curP - anim->prevRootBonePos;
-                            anim->rootMotionDeltaRot = curR * glm::inverse(anim->prevRootBoneRot);
+                            if (wrappedLoop && baseClip) {
+                                std::vector<PoseTrs> endPose, startPose;
+                                CopyBindPose(skel, endPose);
+                                CopyBindPose(skel, startPose);
+                                const float tWrapA = playingForward ? baseClip->duration : 0.0f;
+                                const float tWrapB = playingForward ? 0.0f : baseClip->duration;
+                                EvaluateClipPose(skel, *baseClip, tWrapA, endPose, nullptr);
+                                EvaluateClipPose(skel, *baseClip, tWrapB, startPose, nullptr);
+                                const Vec3 wrapEndP = endPose[static_cast<std::size_t>(rmIdx)].position;
+                                const Quat wrapEndR = endPose[static_cast<std::size_t>(rmIdx)].rotation;
+                                const Vec3 wrapStartP = startPose[static_cast<std::size_t>(rmIdx)].position;
+                                const Quat wrapStartR = startPose[static_cast<std::size_t>(rmIdx)].rotation;
+                                anim->rootMotionDeltaPos = (wrapEndP - anim->prevRootBonePos) + (curP - wrapStartP);
+                                anim->rootMotionDeltaRot = (curR * glm::inverse(wrapStartR)) * (wrapEndR * glm::inverse(anim->prevRootBoneRot));
+                            } else {
+                                anim->rootMotionDeltaPos = curP - anim->prevRootBonePos;
+                                anim->rootMotionDeltaRot = curR * glm::inverse(anim->prevRootBoneRot);
+                            }
                         }
                         anim->prevRootBonePos = curP;
                         anim->prevRootBoneRot = curR;
@@ -884,7 +942,7 @@ void AnimationSystem::Update(
                         const Mat4 boneWorld = entityWorld * anim->boneModelMatrices[static_cast<std::size_t>(lookIdx)];
                         const Vec3 bonePos(boneWorld[3]);
                         const Vec3 toTarget = anim->lookAtWorldTarget - bonePos;
-                        if (glm::length2(toTarget) > 1e-6f && std::fabs(glm::determinant(Mat3(entityWorld))) > 1e-6f) {
+                        if (glm::length2(toTarget) > 1e-6f && std::fabs(glm::determinant(Mat3(entityWorld))) > 1e-12f) {
                             const Vec3 rawFwd = Mat3(boneWorld) * Vec3(0.0f, 0.0f, 1.0f);
                             if (glm::length2(rawFwd) > 1e-6f) {
                                 const Vec3 curFwd = glm::normalize(rawFwd);
@@ -894,7 +952,13 @@ void AnimationSystem::Update(
                                 const float maxRad = glm::radians(std::clamp(anim->lookAtMaxAngleDeg, 1.0f, 175.0f));
                                 if (angle > 1e-4f) {
                                     const float clampedAngle = std::min(angle, maxRad) * std::clamp(anim->lookAtWeight, 0.0f, 1.0f);
-                                    const Vec3 worldAxis = glm::cross(curFwd, desFwd);
+                                    Vec3 worldAxis = glm::cross(curFwd, desFwd);
+                                    if (glm::length2(worldAxis) <= 1e-8f) {
+                                        Vec3 upRef = Mat3(entityWorld) * Vec3(0.0f, 1.0f, 0.0f);
+                                        if (glm::length2(upRef) <= 1e-8f) upRef = Vec3(0.0f, 1.0f, 0.0f);
+                                        worldAxis = glm::cross(curFwd, glm::normalize(upRef));
+                                        if (glm::length2(worldAxis) <= 1e-8f) worldAxis = Vec3(0.0f, 1.0f, 0.0f);
+                                    }
                                     if (glm::length2(worldAxis) > 1e-8f) {
                                         const Mat3 invEntity = glm::inverse(Mat3(entityWorld));
                                         const Vec3 rawModelAxis = invEntity * worldAxis;
@@ -948,7 +1012,10 @@ void AnimationSystem::Update(
                             true, 0xFFFF, e
                         );
                         if (hit.hit) {
-                            const Vec3 poleWorld = Vec3(entityWorlds[ai] * anim->boneModelMatrices[static_cast<std::size_t>(midIdx)][3]) + Vec3(0.0f, 0.0f, 0.5f);
+                            Vec3 charFwd(entityWorlds[ai][2]);
+                            charFwd.y = 0.0f;
+                            charFwd = (glm::length2(charFwd) > 1e-6f) ? glm::normalize(charFwd) : Vec3(0.0f, 0.0f, 1.0f);
+                            const Vec3 poleWorld = Vec3(entityWorlds[ai] * anim->boneModelMatrices[static_cast<std::size_t>(midIdx)][3]) + charFwd * 0.5f;
                             SolveTwoBoneIK(
                                 anim->boneModelMatrices, skel, entityWorlds[ai],
                                 rootIdx, midIdx, endIdx, hit.point, poleWorld, 1.0f

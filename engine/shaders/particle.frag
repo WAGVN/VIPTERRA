@@ -10,7 +10,7 @@ layout(location = 0) out vec4 outColor;
 
 layout(set = 0, binding = 0) uniform ParticleUBO {
     mat4 viewProj;
-    vec4 params; // x = hasTexture
+    vec4 params; // x = 0: 无贴图粒子, 1: 贴图粒子/拖尾, 2: 无贴图刀光丝带拖尾
 } ubo;
 
 layout(set = 0, binding = 1) uniform sampler uLinearSampler;
@@ -18,7 +18,12 @@ layout(set = 0, binding = 2) uniform texture2D uParticleTex;
 
 void main() {
     vec4 texCol = vec4(1.0);
-    if (ubo.params.x > 0.5) {
+    if (ubo.params.x > 1.5) {
+        // 无贴图丝带拖尾：横向软边、纵向保持平滑衰减
+        float edgeDist = abs(inUV.y - 0.5) * 2.0;
+        float ribbonAlpha = pow(clamp(1.0 - edgeDist, 0.0, 1.0), 1.4);
+        texCol = vec4(1.0, 1.0, 1.0, ribbonAlpha);
+    } else if (ubo.params.x > 0.5) {
         texCol = texture(sampler2D(uParticleTex, uLinearSampler), inUV);
     } else {
         // 无贴图时生成柔和径向发光渐变

@@ -41,9 +41,15 @@ bool ImGuiNvrhiBackend::Initialize(nvrhi::IDevice* device, nvrhi::Format renderT
             .setDebugName("ImGuiUBO")
     );
 
-    if (!CreatePipeline(renderTargetFormat)) return false;
-    if (!CreateFontTexture()) return false;
+    if (!CreatePipeline(renderTargetFormat) || !CreateFontTexture()) {
+        Shutdown();
+        return false;
+    }
     m_cmdList = m_device->createCommandList();
+    if (!m_cmdList) {
+        Shutdown();
+        return false;
+    }
 
     ImGuiIO& io = ImGui::GetIO();
     io.BackendRendererName = "VIPTERRA_ImGuiNvrhi";
@@ -118,14 +124,17 @@ bool ImGuiNvrhiBackend::CreateFontTexture() {
     td.keepInitialState = true;
     td.debugName = "ImGuiFontAtlas";
     m_fontTexture = m_device->createTexture(td);
+    if (!m_fontTexture) return false;
 
     auto cmd = m_device->createCommandList();
+    if (!cmd) return false;
     cmd->open();
     cmd->writeTexture(m_fontTexture, 0, 0, pixels, static_cast<std::size_t>(width) * 4);
     cmd->close();
     m_device->executeCommandList(cmd);
 
     io.Fonts->SetTexID(RegisterTexture(m_fontTexture));
+    io.Fonts->ClearTexData(); // 已上传至 GPU，释放 CPU 侧 RGBA 图集副本
     return true;
 }
 
@@ -172,36 +181,59 @@ void ImGuiNvrhiBackend::RenderDrawData(ImDrawData* drawData, nvrhi::ITexture* ta
         return;
     }
     ++m_frameCounter;
+    m_retiredBuffers.erase(
+        std::remove_if(m_retiredBuffers.begin(), m_retiredBuffers.end(),
+            [&](const RetiredBuffer& rb) { return m_frameCounter >= rb.retireFrame; }),
+        m_retiredBuffers.end()
+    );
+    const std::size_t ringSlot = static_cast<std::size_t>(m_frameCounter % kFrameRingCount);
 
     // 交换链格式变动时重建管线（清空全部绑定缓存以匹配新布局）
-    const auto targetFormat = targetTexture->getDesc().format;
+    const auto targetDesc = targetTexture->getDesc();
+    const auto targetFormat = targetDesc.format;
     if (targetFormat != m_targetFormat) {
         m_targetFormat = targetFormat;
         m_targetFbs.clear();
         m_textureBindingCache.clear();
-        CreatePipeline(targetFormat);
+        if (!CreatePipeline(targetFormat)) {
+            return;
+        }
     }
+    if (!m_pipeline) return;
 
-    // 按需扩容动态顶点与索引缓冲
+    const int clipW = std::min(fbWidth, static_cast<int>(targetDesc.width));
+    const int clipH = std::min(fbHeight, static_cast<int>(targetDesc.height));
+    if (clipW <= 0 || clipH <= 0) return;
+
+    // 按需扩容当前帧环槽位的动态顶点与索引缓冲，杜绝 3 帧并发 flight 写入竞争
+    const std::size_t idxCount = static_cast<std::size_t>(drawData->TotalIdxCount);
     const std::size_t reqVbSize = static_cast<std::size_t>(drawData->TotalVtxCount) * sizeof(ImDrawVert);
-    const std::size_t reqIbSize = static_cast<std::size_t>(drawData->TotalIdxCount) * sizeof(ImDrawIdx);
-    if (!m_vertexBuffer || reqVbSize > m_vbSize) {
-        m_vbSize = reqVbSize + 1024 * sizeof(ImDrawVert);
-        m_vertexBuffer = m_device->createBuffer(
-            nvrhi::BufferDesc().setByteSize(m_vbSize).setIsVertexBuffer(true)
+    const std::size_t reqIbSize = idxCount * sizeof(ImDrawIdx);
+    const std::size_t alignedIbSize = (reqIbSize + 3u) & ~std::size_t(3u); // NVRHI writeBuffer 要求 4 字节对齐
+    const std::size_t paddedIdxCount = (alignedIbSize + sizeof(ImDrawIdx) - 1u) / sizeof(ImDrawIdx);
+    nvrhi::BufferHandle& vb = m_vertexBuffers[ringSlot];
+    nvrhi::BufferHandle& ib = m_indexBuffers[ringSlot];
+    std::size_t& vbCap = m_vbSizes[ringSlot];
+    std::size_t& ibCap = m_ibSizes[ringSlot];
+    if (!vb || reqVbSize > vbCap) {
+        if (vb) m_retiredBuffers.push_back({m_frameCounter + kFrameRingCount + 1u, std::move(vb)});
+        vbCap = reqVbSize + 1024 * sizeof(ImDrawVert);
+        vb = m_device->createBuffer(
+            nvrhi::BufferDesc().setByteSize(vbCap).setIsVertexBuffer(true)
                 .setInitialState(nvrhi::ResourceStates::VertexBuffer).setKeepInitialState(true).setDebugName("ImGuiVB")
         );
     }
-    if (!m_indexBuffer || reqIbSize > m_ibSize) {
-        m_ibSize = reqIbSize + 2048 * sizeof(ImDrawIdx);
-        m_indexBuffer = m_device->createBuffer(
-            nvrhi::BufferDesc().setByteSize(m_ibSize).setIsIndexBuffer(true)
+    if (!ib || alignedIbSize > ibCap) {
+        if (ib) m_retiredBuffers.push_back({m_frameCounter + kFrameRingCount + 1u, std::move(ib)});
+        ibCap = alignedIbSize + 2048 * sizeof(ImDrawIdx);
+        ib = m_device->createBuffer(
+            nvrhi::BufferDesc().setByteSize(ibCap).setIsIndexBuffer(true)
                 .setInitialState(nvrhi::ResourceStates::IndexBuffer).setKeepInitialState(true).setDebugName("ImGuiIB")
         );
     }
 
     m_vtxUpload.resize(static_cast<std::size_t>(drawData->TotalVtxCount));
-    m_idxUpload.resize(static_cast<std::size_t>(drawData->TotalIdxCount));
+    m_idxUpload.resize(paddedIdxCount);
     ImDrawVert* vtxDst = m_vtxUpload.data();
     ImDrawIdx* idxDst = m_idxUpload.data();
     for (int n = 0; n < drawData->CmdListsCount; ++n) {
@@ -211,12 +243,16 @@ void ImGuiNvrhiBackend::RenderDrawData(ImDrawData* drawData, nvrhi::ITexture* ta
         vtxDst += cl->VtxBuffer.Size;
         idxDst += cl->IdxBuffer.Size;
     }
+    for (std::size_t p = idxCount; p < paddedIdxCount; ++p) {
+        m_idxUpload[p] = 0;
+    }
 
     if (!m_cmdList) m_cmdList = m_device->createCommandList();
+    if (!vb || !ib || !m_cmdList) return;
     m_cmdList->open();
     nvrhi::CommandListHandle cmd = m_cmdList;
-    cmd->writeBuffer(m_vertexBuffer, m_vtxUpload.data(), reqVbSize);
-    cmd->writeBuffer(m_indexBuffer, m_idxUpload.data(), reqIbSize);
+    cmd->writeBuffer(vb, m_vtxUpload.data(), reqVbSize);
+    cmd->writeBuffer(ib, m_idxUpload.data(), alignedIbSize);
 
     // 正交投影映射到 NVRHI NDC（NVRHI 对齐 D3D 约定：y=+1 为屏幕顶部，y=-1 为屏幕底部）
     // 将 ImGui 屏幕坐标 (0,0)=左上、(W,H)=右下 正确映射至 (-1,+1) .. (+1,-1)
@@ -233,6 +269,10 @@ void ImGuiNvrhiBackend::RenderDrawData(ImDrawData* drawData, nvrhi::ITexture* ta
     }
     fbEntry.lastUsedFrame = m_frameCounter;
     nvrhi::FramebufferHandle fb = fbEntry.fb;
+    if (!fb) {
+        cmd->close();
+        return;
+    }
     const ImVec2 clipOff = drawData->DisplayPos;
     const ImVec2 clipScale = drawData->FramebufferScale;
 
@@ -243,30 +283,33 @@ void ImGuiNvrhiBackend::RenderDrawData(ImDrawData* drawData, nvrhi::ITexture* ta
         for (int ci = 0; ci < cl->CmdBuffer.Size; ++ci) {
             const ImDrawCmd& pcmd = cl->CmdBuffer[ci];
             if (pcmd.UserCallback) {
+                if (pcmd.UserCallback == ImDrawCallback_ResetRenderState) {
+                    continue; // 本后端每条绘制均显式设置全量 GraphicsState
+                }
                 pcmd.UserCallback(cl, &pcmd);
                 continue;
             }
-            const float x0 = std::max(0.0f, (pcmd.ClipRect.x - clipOff.x) * clipScale.x);
-            const float y0 = std::max(0.0f, (pcmd.ClipRect.y - clipOff.y) * clipScale.y);
-            const float x1 = std::min(static_cast<float>(fbWidth), (pcmd.ClipRect.z - clipOff.x) * clipScale.x);
-            const float y1 = std::min(static_cast<float>(fbHeight), (pcmd.ClipRect.w - clipOff.y) * clipScale.y);
-            if (x1 <= x0 || y1 <= y0) continue;
+            const int ix0 = std::clamp(static_cast<int>((pcmd.ClipRect.x - clipOff.x) * clipScale.x), 0, clipW);
+            const int iy0 = std::clamp(static_cast<int>((pcmd.ClipRect.y - clipOff.y) * clipScale.y), 0, clipH);
+            const int ix1 = std::clamp(static_cast<int>((pcmd.ClipRect.z - clipOff.x) * clipScale.x), 0, clipW);
+            const int iy1 = std::clamp(static_cast<int>((pcmd.ClipRect.w - clipOff.y) * clipScale.y), 0, clipH);
+            if (ix1 <= ix0 || iy1 <= iy0) continue;
 
             auto* tex = reinterpret_cast<nvrhi::ITexture*>(pcmd.GetTexID());
             if (!tex) tex = m_fontTexture.Get();
             RegisterTexture(tex);
-            auto bs = m_textureBindingCache[tex].bindingSet;
+            auto bsIt = m_textureBindingCache.find(tex);
+            if (bsIt == m_textureBindingCache.end() || !bsIt->second.bindingSet) continue;
+            auto bs = bsIt->second.bindingSet;
 
             nvrhi::GraphicsState state;
             state.pipeline = m_pipeline;
             state.framebuffer = fb;
             state.bindings = { bs };
-            state.vertexBuffers = { { m_vertexBuffer, 0, 0 } };
-            state.indexBuffer = { m_indexBuffer, sizeof(ImDrawIdx) == 2 ? nvrhi::Format::R16_UINT : nvrhi::Format::R32_UINT, 0 };
-            state.viewport.viewports.push_back(nvrhi::Viewport(static_cast<float>(fbWidth), static_cast<float>(fbHeight)));
-            state.viewport.scissorRects.push_back(nvrhi::Rect(
-                static_cast<int>(x0), static_cast<int>(x1), static_cast<int>(y0), static_cast<int>(y1)
-            ));
+            state.vertexBuffers = { { vb, 0, 0 } };
+            state.indexBuffer = { ib, sizeof(ImDrawIdx) == 2 ? nvrhi::Format::R16_UINT : nvrhi::Format::R32_UINT, 0 };
+            state.viewport.viewports.push_back(nvrhi::Viewport(static_cast<float>(clipW), static_cast<float>(clipH)));
+            state.viewport.scissorRects.push_back(nvrhi::Rect(ix0, ix1, iy0, iy1));
             cmd->setGraphicsState(state);
 
             nvrhi::DrawArguments args;
@@ -304,13 +347,23 @@ void ImGuiNvrhiBackend::ClearFramebufferCache() {
 }
 
 void ImGuiNvrhiBackend::Shutdown() {
-    if (!m_initialized) return;
     if (m_device) m_device->waitForIdle();
+    if (ImGui::GetCurrentContext() != nullptr) {
+        ImGuiIO& io = ImGui::GetIO();
+        if (io.Fonts) {
+            io.Fonts->SetTexID(0);
+        }
+    }
     m_targetFbs.clear();
     m_textureBindingCache.clear();
+    m_retiredBuffers.clear();
+    m_vtxUpload.clear();
+    m_idxUpload.clear();
     m_cmdList = nullptr;
-    m_indexBuffer = nullptr;
-    m_vertexBuffer = nullptr;
+    m_indexBuffers.fill(nullptr);
+    m_vertexBuffers.fill(nullptr);
+    m_vbSizes.fill(0);
+    m_ibSizes.fill(0);
     m_constantBuffer = nullptr;
     m_fontTexture = nullptr;
     m_sampler = nullptr;

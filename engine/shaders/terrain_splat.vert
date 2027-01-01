@@ -35,6 +35,7 @@ layout(set = 0, binding = 0) uniform SceneUBO {
     vec4 voxelGrassTint;
     vec4 voxelLeavesTint;
     LightGpu lights[16];
+    vec4 clusterParams;
 } scene;
 
 layout(set = 1, binding = 0) uniform TerrainObjUBO {
@@ -52,7 +53,9 @@ layout(location = 2) out vec2 outUV;
 void main() {
     vec4 worldPos = terrain.model * vec4(inPos, 1.0);
     outWorldPos = worldPos.xyz;
-    outWorldNormal = normalize(mat3(terrain.normalMat) * inNormal);
+    vec3 n = mat3(terrain.normalMat) * inNormal;
+    float len2 = dot(n, n);
+    outWorldNormal = (len2 > 1e-20) ? (n * inversesqrt(len2)) : vec3(0.0, 1.0, 0.0);
     outUV = inUV;
     gl_Position = scene.viewProj * worldPos;
 }

@@ -77,9 +77,11 @@ void ParticleSystem::Update(World& world, float deltaTime) {
         if (pe->playing && pe->spawnRate > 0.0f) {
             pool.spawnAccumulator += pe->spawnRate * deltaTime;
             const std::uint32_t rateCount = static_cast<std::uint32_t>(pool.spawnAccumulator);
-            pool.spawnAccumulator -= static_cast<float>(rateCount);
-            toSpawn += rateCount;
-            if (!pe->loop) pe->playing = false;
+            if (rateCount > 0) {
+                pool.spawnAccumulator -= static_cast<float>(rateCount);
+                toSpawn += rateCount;
+                if (!pe->loop) pe->playing = false;
+            }
         }
 
         const Vec3 emitterOrigin = tf->GetWorldPosition();
@@ -181,7 +183,7 @@ void ParticleSystem::BuildFlatRenderData(
             outVertices.push_back({pTR, {uv1.x, uv0.y}, color});
             outVertices.push_back({pTL, {uv0.x, uv0.y}, color});
         }
-        outRanges.push_back({pe->texturePath, pe->additive, firstVertex,
+        outRanges.push_back({pe->texturePath, pe->additive, false, firstVertex,
                              static_cast<std::uint32_t>(outVertices.size()) - firstVertex});
     });
 
@@ -231,7 +233,7 @@ void ParticleSystem::BuildFlatRenderData(
             outVertices.push_back({b1, {t1, 1.0f}, col1});
             outVertices.push_back({a1, {t1, 0.0f}, col1});
         }
-        outRanges.push_back({tr->texturePath, tr->additive, firstVertex,
+        outRanges.push_back({tr->texturePath, tr->additive, true, firstVertex,
                              static_cast<std::uint32_t>(outVertices.size()) - firstVertex});
     });
 }

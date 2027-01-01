@@ -48,6 +48,7 @@ using RegionMigrationFn = std::function<bool(std::vector<std::uint8_t>& ioPayloa
 class RegionArchive {
 public:
     static constexpr int kRegionCellsPerAxis = 8;
+    ~RegionArchive();
 
     /// 打开目录并执行崩溃恢复（有效 .tmp 自动提升覆盖，截断/损坏 .tmp 安全剔除）
     bool OpenAndRecoverDirectory(const std::string& dirPath);
@@ -65,7 +66,7 @@ public:
     std::string GetRegionFilePath(int rx, int rz) const;
 
     void RegisterMigration(RegionRecordKind kind, std::uint32_t fromVer, std::uint32_t toVer, RegionMigrationFn fn);
-    bool MigrateRegionFile(const std::string& filePath, std::uint32_t targetVersion) const;
+    bool MigrateRegionFile(const std::string& filePath, std::uint32_t targetVersion);
 
     static bool InspectRegionFile(const std::string& filePath, RegionInspectSummary& outSummary);
     static bool LoadRegionFileRaw(
@@ -91,14 +92,24 @@ private:
         int rz = 0;
         bool loadedFromDisk = false;
         bool dirty = false;
+        std::uint64_t dirtySeq = 0;
+        std::uint64_t flushedSeq = 0;
         std::unordered_map<std::uint64_t, RegionRecord> records;
     };
 
+    struct RegionWriteGate {
+        std::mutex writeMutex;
+        std::uint64_t latestScheduledSeq = 0;
+        std::uint64_t persistedSeq = 0;
+    };
+
     RegionBucket& GetOrLoadBucketLocked(int rx, int rz);
+    std::shared_ptr<RegionWriteGate> GetWriteGateLocked(std::uint64_t rKey);
 
     std::string m_dirPath;
     mutable std::mutex m_mutex;
     std::unordered_map<std::uint64_t, RegionBucket> m_regions;
+    std::unordered_map<std::uint64_t, std::shared_ptr<RegionWriteGate>> m_writeGates;
     std::unordered_map<std::uint64_t, RegionMigrationFn> m_migrations;
     std::vector<std::future<void>> m_asyncFlushes;
     std::size_t m_recoveredTmpCount = 0;

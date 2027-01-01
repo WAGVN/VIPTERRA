@@ -23,27 +23,37 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libasound2-dev libwayland-dev libxkbcommon-dev
+          sudo apt-get install -y libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libasound2-dev libwayland-dev libxkbcommon-dev libgl1-mesa-dev libglu1-mesa-dev pkg-config fonts-noto-cjk
 
       - name: 配置 CMake
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          # 注意：-D 参数必须加引号，否则 PowerShell 会把 3.5 拆成 "3" 和 ".5" 两个参数
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
 
-      - name: 构建全量目标
+      - name: 构建全量目标（Windows）
+        if: runner.os == 'Windows'
         run: |
           cmake --build build --config Release --parallel
+
+      # Linux 托管机内存有限（约 16GB），4 路并行编译 Jolt/ImGui 大文件会被 OOM 杀掉，限制为 2 路
+      - name: 构建全量目标（macOS / Linux）
+        if: runner.os != 'Windows'
+        run: |
+          cmake --build build --config Release --parallel 2
 
       - name: 运行自动化测试
         run: |
           ctest --test-dir build -C Release --output-on-failure
 
-      - name: 运行 CPU 性能基准门禁（5 次重复）
+      - name: 运行 CPU 性能基准门禁（Windows，5 次重复）
+        if: runner.os == 'Windows'
         run: |
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            ./build/bin/Release/vipterra_benchmarks.exe --cpu-only --repeats 5 --json-out bench_ci.json --check-thresholds engine/tests/bench/ci_cpu_thresholds.json
-          else
-            ./build/bin/vipterra_benchmarks --cpu-only --repeats 5 --json-out bench_ci.json --check-thresholds engine/tests/bench/ci_cpu_thresholds.json
-          fi
+          ./build/bin/Release/vipterra_benchmarks.exe --cpu-only --repeats 5 --json-out bench_ci.json --check-thresholds engine/tests/bench/ci_cpu_thresholds.json
+
+      - name: 运行 CPU 性能基准门禁（macOS / Linux，5 次重复）
+        if: runner.os != 'Windows'
+        run: |
+          ./build/bin/vipterra_benchmarks --cpu-only --repeats 5 --json-out bench_ci.json --check-thresholds engine/tests/bench/ci_cpu_thresholds.json
 
   linux-asan:
     name: Linux ASan/UBSan
@@ -54,14 +64,14 @@ jobs:
       - name: 安装 Linux 平台依赖
         run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libasound2-dev libwayland-dev libxkbcommon-dev
+          sudo apt-get install -y libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libasound2-dev libwayland-dev libxkbcommon-dev libgl1-mesa-dev libglu1-mesa-dev pkg-config fonts-noto-cjk
       - name: 配置与构建（ASan + UBSan）
         run: |
-          cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DVIPTERRA_ENABLE_ASAN=ON
-          cmake --build build-asan --target vipterra_unit_tests -j 4
+          cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" -DVIPTERRA_ENABLE_ASAN=ON
+          cmake --build build-asan --target vipterra_unit_tests -j 2
       - name: 运行 CPU 单元测试（ASan）
         run: |
-          ./build-asan/bin/vipterra_unit_tests -tce="*Renderer*,*Vulkan*,*RHI*,*T3-03*,*T3-04*" --no-color
+          ./build-asan/bin/vipterra_unit_tests -tce="*Renderer*,*Vulkan*,*RHI*,*T3-03*,*T3-04*,*CSM*,*UiCanvas 2D HUD*" --no-color
 
   linux-tsan:
     name: Linux TSan
@@ -72,11 +82,11 @@ jobs:
       - name: 安装 Linux 平台依赖
         run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libasound2-dev libwayland-dev libxkbcommon-dev
+          sudo apt-get install -y libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libasound2-dev libwayland-dev libxkbcommon-dev libgl1-mesa-dev libglu1-mesa-dev pkg-config fonts-noto-cjk
       - name: 配置与构建（TSan）
         run: |
-          cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DVIPTERRA_ENABLE_TSAN=ON
-          cmake --build build-tsan --target vipterra_unit_tests -j 4
+          cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" -DVIPTERRA_ENABLE_TSAN=ON
+          cmake --build build-tsan --target vipterra_unit_tests -j 2
       - name: 运行多线程单元测试（TSan）
         run: |
           ./build-tsan/bin/vipterra_unit_tests -tc="*Job*,*T3-05*,*WorldStreamer*,*T3-01*,*T3-08*,*NET-01*" --no-color

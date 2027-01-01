@@ -4,6 +4,7 @@
  */
 
 #include <doctest/doctest.h>
+#include "../TestSupport.h"
 
 #include "vipterra/asset/AssetManager.h"
 #include "vipterra/asset/AssetPipeline.h"
@@ -243,7 +244,7 @@ TEST_CASE("T3-04: 离线资产烘焙 (.vtex BC1/BC5/BC7, QEM LOD .vmesh, AssetDe
         VulkanContextConfig cfg;
         cfg.headless = true;
         cfg.enableValidation = true;
-        if (ctx.Initialize(nullptr, cfg)) {
+        if (vipterra::test::HasVulkanDevice() && ctx.Initialize(nullptr, cfg)) {
             AssetManager assets;
             SceneRenderer renderer;
             REQUIRE(renderer.Initialize(&ctx, &assets, 128, 128));

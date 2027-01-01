@@ -22,7 +22,12 @@ bool UndoRedoStack::Undo() {
     if (m_undoStack.empty()) return false;
     UndoCommand cmd = std::move(m_undoStack.back());
     m_undoStack.pop_back();
-    if (cmd.undo) cmd.undo();
+    try {
+        if (cmd.undo) cmd.undo();
+    } catch (...) {
+        m_undoStack.push_back(std::move(cmd));
+        throw;
+    }
     m_redoStack.push_back(std::move(cmd));
     return true;
 }
@@ -31,7 +36,12 @@ bool UndoRedoStack::Redo() {
     if (m_redoStack.empty()) return false;
     UndoCommand cmd = std::move(m_redoStack.back());
     m_redoStack.pop_back();
-    if (cmd.redo) cmd.redo();
+    try {
+        if (cmd.redo) cmd.redo();
+    } catch (...) {
+        m_redoStack.push_back(std::move(cmd));
+        throw;
+    }
     m_undoStack.push_back(std::move(cmd));
     return true;
 }

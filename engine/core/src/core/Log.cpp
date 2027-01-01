@@ -125,8 +125,21 @@ void Logger::Log(LogLevel level, const std::string& category, const std::string&
     }
 
     if (printConsole) {
+        static std::mutex s_consoleMutex;
+        std::string line;
+        line.reserve(timestamp.size() + category.size() + message.size() + 24);
+        line.push_back('[');
+        line.append(timestamp);
+        line.append("] [");
+        line.append(LevelToString(level));
+        line.append("] [");
+        line.append(category);
+        line.append("] ");
+        line.append(message);
+        line.push_back('\n');
+        std::lock_guard<std::mutex> cLock(s_consoleMutex);
         std::ostream& os = (level == LogLevel::Error) ? std::cerr : std::cout;
-        os << "[" << entry.timestamp << "] [" << LevelToString(level) << "] [" << category << "] " << message << "\n";
+        os.write(line.data(), static_cast<std::streamsize>(line.size()));
     }
 
     for (const auto& sink : sinkSnapshot) {

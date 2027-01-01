@@ -51,6 +51,7 @@ layout(set = 0, binding = 0) uniform SceneUBO {
     vec4 voxelGrassTint; // w = csmCascadeCount
     vec4 voxelLeavesTint;
     LightGpu lights[16];
+    vec4 clusterParams;
 } scene;
 
 layout(std430, set = 0, binding = 10) readonly buffer ObjectSSBO {
@@ -89,10 +90,12 @@ void main() {
     float wSum = inWeights.x + inWeights.y + inWeights.z + inWeights.w;
     if (pc.y != 0xFFFFFFFFu && wSum > 0.001) {
         uint base = pc.y;
-        mat4 skinMat = inWeights.x * bones[base + min(inJoints.x, 127u)]
-                     + inWeights.y * bones[base + min(inJoints.y, 127u)]
-                     + inWeights.z * bones[base + min(inJoints.z, 127u)]
-                     + inWeights.w * bones[base + min(inJoints.w, 127u)];
+        uint maxBone = (pc.w > 0u) ? (pc.w - 1u) : 127u;
+        mat4 skinMat = mat4(0.0);
+        if (inWeights.x > 0.0) skinMat += inWeights.x * bones[base + min(inJoints.x, maxBone)];
+        if (inWeights.y > 0.0) skinMat += inWeights.y * bones[base + min(inJoints.y, maxBone)];
+        if (inWeights.z > 0.0) skinMat += inWeights.z * bones[base + min(inJoints.z, maxBone)];
+        if (inWeights.w > 0.0) skinMat += inWeights.w * bones[base + min(inJoints.w, maxBone)];
         localPos = skinMat * localPos;
         worldMat = obj.model * skinMat;
     }

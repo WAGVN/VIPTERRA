@@ -5,6 +5,7 @@
 
 #include <doctest/doctest.h>
 
+#include "vipterra/ai/AiSystem.h"
 #include "vipterra/asset/SceneSerializer.h"
 #include "vipterra/audio/AudioEngine.h"
 #include "vipterra/core/FileSystem.h"
@@ -30,8 +31,17 @@ TEST_CASE("Script - 生命周期回调、实体组件读写、物理控制与预
     REQUIRE(SceneSerializer::SavePrefab(world, proto, prefabPath).ok);
     world.DestroyEntity(proto);
 
+    AiSystem ai;
+    ScriptContext ctx;
+    ctx.world = &world;
+    ctx.physics = &physics;
+    ctx.audio = &audio;
+    ctx.input = &input;
+    ctx.clock = &clock;
+    ctx.ai = &ai;
+
     ScriptEngine scripts;
-    REQUIRE(scripts.Initialize({ &world, &physics, &audio, &input, &clock, nullptr, nullptr }));
+    REQUIRE(scripts.Initialize(ctx));
 
     Entity host = world.CreateEntity("ScriptHost");
     auto& sc = world.AddComponent<ScriptComponent>(host);
@@ -94,8 +104,17 @@ TEST_CASE("Script - Vec2/Vec3/Vec4/Quat 算术元方法与安全除法") {
     REQUIRE(physics.Initialize());
     REQUIRE(audio.Initialize(true));
 
+    AiSystem ai;
+    ScriptContext ctx;
+    ctx.world = &world;
+    ctx.physics = &physics;
+    ctx.audio = &audio;
+    ctx.input = &input;
+    ctx.clock = &clock;
+    ctx.ai = &ai;
+
     ScriptEngine scripts;
-    REQUIRE(scripts.Initialize({ &world, &physics, &audio, &input, &clock, nullptr, nullptr }));
+    REQUIRE(scripts.Initialize(ctx));
 
     const Result res = scripts.ExecuteString(R"(
         -- 同时验证 Vec3.new 与 Math.vec2/3/4 构造方式
@@ -155,6 +174,132 @@ TEST_CASE("Script - Vec2/Vec3/Vec4/Quat 算术元方法与安全除法") {
     CHECK(scripts.GetGlobalBool("g_v4_ops_ok"));
     CHECK(scripts.GetGlobalNumber("g_quat_x") == doctest::Approx(-1.0).epsilon(0.001));
     CHECK(scripts.GetGlobalNumber("g_quat_z") == doctest::Approx(0.0).epsilon(0.001));
+
+    scripts.Shutdown();
+    audio.Shutdown();
+    physics.Shutdown();
+}
+
+TEST_CASE("Script Regression: re-entrant destroy during on_create and on_destroy") {
+    World world;
+    PhysicsWorld physics;
+    AudioEngine audio;
+    Input input;
+    Clock clock;
+    REQUIRE(physics.Initialize());
+    REQUIRE(audio.Initialize(true));
+
+    AiSystem ai;
+    ScriptContext ctx;
+    ctx.world = &world;
+    ctx.physics = &physics;
+    ctx.audio = &audio;
+    ctx.input = &input;
+    ctx.clock = &clock;
+    ctx.ai = &ai;
+
+    ScriptEngine scripts;
+    REQUIRE(scripts.Initialize(ctx));
+
+    Entity target = world.CreateEntity("TargetVictim");
+    world.AddComponent<ScriptComponent>(target).inlineSource = R"(
+        local M = {}
+        g_destroy_calls = g_destroy_calls or 0
+        function M:on_destroy()
+            g_destroy_calls = g_destroy_calls + 1
+            World.destroy_entity(self.entity)
+        end
+        return M
+    )";
+
+    scripts.OnUpdate(0.016f);
+
+    Entity killer = world.CreateEntity("KillerOnCreate");
+    world.AddComponent<ScriptComponent>(killer).inlineSource = R"(
+        local M = {}
+        function M:on_create()
+            local t = World.find_entity("TargetVictim")
+            if t then
+                World.destroy_entity(t)
+            end
+        end
+        return M
+    )";
+
+    scripts.OnUpdate(0.016f);
+    CHECK_FALSE(world.IsAlive(target));
+    CHECK(scripts.GetGlobalNumber("g_destroy_calls") == doctest::Approx(1.0));
+    CHECK(scripts.GetErrorCount() == 0);
+
+    scripts.Shutdown();
+    audio.Shutdown();
+    physics.Shutdown();
+}
+
+TEST_CASE("Script Regression: Lua sandbox security, destroyed entity safety & documented API aliases") {
+    World world;
+    PhysicsWorld physics;
+    AudioEngine audio;
+    Input input;
+    Clock clock;
+    REQUIRE(physics.Initialize());
+    REQUIRE(audio.Initialize(true));
+
+    AiSystem ai;
+    ScriptContext ctx;
+    ctx.world = &world;
+    ctx.physics = &physics;
+    ctx.audio = &audio;
+    ctx.input = &input;
+    ctx.clock = &clock;
+    ctx.ai = &ai;
+
+    ScriptEngine scripts;
+    REQUIRE(scripts.Initialize(ctx));
+
+    const auto res = scripts.ExecuteString(R"(
+        -- 1. 危险 OS / 文件 IO 与二进制字节码加载均被禁用，同时保留 os.getenv / os.clock / os.time
+        g_sandbox_ok = (os.execute == nil)
+            and (os.remove == nil)
+            and (os.rename == nil)
+            and (os.exit == nil)
+            and (dofile == nil)
+            and (loadfile == nil)
+            and (type(os.getenv) == "function")
+            and (type(os.clock()) == "number")
+            and (type(os.time()) == "number")
+
+        local dumped = string.dump(function() return 1 end)
+        local badChunk = load(dumped)
+        g_binary_load_blocked = (badChunk == nil)
+
+        -- 2. 已销毁实体的组件访问必须安全返回 nil / false
+        local dead = World.create_entity("TempDead")
+        World.destroy_entity(dead)
+        g_dead_safe = (not dead:is_valid())
+            and (dead:get_transform() == nil)
+            and (dead:has_rigidbody() == false)
+            and (dead:get_rigidbody() == nil)
+
+        -- 3. 文档公布的 Lua API 别名均可用
+        local ally = World.create_entity("LuaAliasNpc")
+        AI.set_bb_number(ally, "hp", 88.5)
+        g_bb_val = AI.get_bb_number(ally, "hp", 0.0)
+        g_aliases_ok = (type(Navigation.set_nav_target) == "function")
+            and (type(Navigation.stop_agent) == "function")
+            and (type(Save.save_json) == "function")
+            and (type(Save.load_json) == "function")
+            and (type(Streamer.loaded_count) == "function")
+            and (MovementMode ~= nil)
+            and (MovementMode.Walking ~= nil)
+    )");
+    CHECK(res.ok);
+    CHECK(scripts.GetErrorCount() == 0);
+    CHECK(scripts.GetGlobalBool("g_sandbox_ok"));
+    CHECK(scripts.GetGlobalBool("g_binary_load_blocked"));
+    CHECK(scripts.GetGlobalBool("g_dead_safe"));
+    CHECK(scripts.GetGlobalNumber("g_bb_val") == doctest::Approx(88.5));
+    CHECK(scripts.GetGlobalBool("g_aliases_ok"));
 
     scripts.Shutdown();
     audio.Shutdown();

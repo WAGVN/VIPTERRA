@@ -41,6 +41,7 @@ public:
     /// 订阅指定类型事件，返回订阅 ID 用于精准取消
     template <typename TEvent>
     EventSubscriptionId Subscribe(std::function<void(const TEvent&)> handler) {
+        if (!handler) return 0;
         std::lock_guard<std::mutex> lock(m_mutex);
         const std::size_t typeId = detail::EventTypeId<TEvent>();
         if (typeId >= m_slots.size()) {

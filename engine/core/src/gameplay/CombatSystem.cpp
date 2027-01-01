@@ -99,63 +99,81 @@ std::string CombatSystem::ApplyStatusEffectInternal(
     float* outMultiplier
 ) {
     if (!world.IsAlive(target)) return {};
-    auto& sec = world.GetOrAddComponent<StatusEffectComponent>(target);
+    auto* sec = &world.GetOrAddComponent<StatusEffectComponent>(target);
 
-    // 1. 检查新施加标签是否与现有附着构成元素/状态反应（单次 64 位哈希查找，零字符串拼装）
+    // 1. 检查新施加标签是否与现有附着构成元素/状态反应（先值拷贝定义，Publish 后重验实体与组件指针）
+    std::string triggeredName;
     if (!effect.tag.empty() && !m_reactions.empty()) {
-        for (auto it = sec.effects.begin(); it != sec.effects.end(); ++it) {
+        for (auto it = sec->effects.begin(); it != sec->effects.end(); ++it) {
             if (it->tag.empty() || it->tag == effect.tag) continue;
             const std::uint64_t key = MakeReactionKey(it->tag, effect.tag);
             auto rIt = m_reactions.find(key);
             if (rIt == m_reactions.end()) continue;
 
-            const TagReactionDef& rDef = rIt->second;
+            const TagReactionDef rDef = rIt->second;
             if (rDef.auraTag != it->tag || rDef.triggerTag != effect.tag) continue;
 
-            if (auto icdIt = sec.icdTimers.find(rDef.name); icdIt != sec.icdTimers.end() && icdIt->second > 0.0f) {
+            if (auto icdIt = sec->icdTimers.find(rDef.name); icdIt != sec->icdTimers.end() && icdIt->second > 0.0f) {
                 continue;
             }
 
-            sec.icdTimers[rDef.name] = rDef.icdSeconds;
+            sec->icdTimers[rDef.name] = rDef.icdSeconds;
             it->gaugeUnits -= rDef.auraGaugeCost;
             const std::string auraUsed = it->tag;
             if (it->gaugeUnits <= 0.0f) {
                 if (auto* attr = world.GetComponent<AttributeSetComponent>(target)) {
                     attr->RemoveModifiersBySource("status:" + it->id);
                 }
-                sec.effects.erase(it);
+                sec->effects.erase(it);
             }
 
             if (outBonusDamage) *outBonusDamage = rDef.bonusFlatDamage;
             if (outMultiplier) *outMultiplier = rDef.damageMultiplier;
+            triggeredName = rDef.name;
             if (eventBus) {
                 eventBus->Publish(TagReactionEvent{
                     target, effect.sourceEntity, rDef.name, auraUsed, effect.tag, rDef.bonusFlatDamage
                 });
+                if (!world.IsAlive(target)) return triggeredName;
+                sec = world.GetComponent<StatusEffectComponent>(target);
+                if (!sec) return triggeredName;
             }
             if (!rDef.applyResultTag.empty() && rDef.resultDuration > 0.0f) {
-                StatusEffectInstance resEff;
-                resEff.id = rDef.name + "_" + rDef.applyResultTag;
-                resEff.tag = rDef.applyResultTag;
-                resEff.duration = rDef.resultDuration;
-                resEff.remaining = rDef.resultDuration;
-                resEff.gaugeUnits = 1.0f;
-                sec.effects.push_back(std::move(resEff));
+                const std::string resId = rDef.name + "_" + rDef.applyResultTag;
+                bool refreshed = false;
+                for (auto& existing : sec->effects) {
+                    if (existing.id == resId) {
+                        existing.duration = std::max(existing.duration, rDef.resultDuration);
+                        existing.remaining = std::max(existing.remaining, rDef.resultDuration);
+                        existing.gaugeUnits = std::max(existing.gaugeUnits, 1.0f);
+                        refreshed = true;
+                        break;
+                    }
+                }
+                if (!refreshed) {
+                    StatusEffectInstance resEff;
+                    resEff.id = resId;
+                    resEff.tag = rDef.applyResultTag;
+                    resEff.duration = rDef.resultDuration;
+                    resEff.remaining = rDef.resultDuration;
+                    resEff.gaugeUnits = 1.0f;
+                    sec->effects.push_back(std::move(resEff));
+                }
             }
             if (rDef.consumeTrigger) {
-                return rDef.name;
+                return triggeredName;
             }
             break;
         }
     }
 
     // 2. 刷新或堆叠状态效果
-    for (auto& existing : sec.effects) {
+    for (auto& existing : sec->effects) {
         if (existing.id == effect.id) {
             existing.remaining = std::max(existing.remaining, effect.duration);
             existing.stacks = std::min(existing.maxStacks, existing.stacks + effect.stacks);
             existing.gaugeUnits = std::max(existing.gaugeUnits, effect.gaugeUnits);
-            return {};
+            return triggeredName;
         }
     }
 
@@ -167,8 +185,8 @@ std::string CombatSystem::ApplyStatusEffectInternal(
             attr->AddModifier(std::move(m));
         }
     }
-    sec.effects.push_back(std::move(copy));
-    return {};
+    sec->effects.push_back(std::move(copy));
+    return triggeredName;
 }
 
 DamageEvent CombatSystem::ApplyDamage(
@@ -180,7 +198,8 @@ DamageEvent CombatSystem::ApplyDamage(
     DamageEvent ev;
     ev.target = req.target;
     ev.attacker = req.attacker;
-    ev.rawDamage = req.rawDamage;
+    const float safeRawDamage = (std::isfinite(req.rawDamage) && req.rawDamage > 0.0f) ? req.rawDamage : 0.0f;
+    ev.rawDamage = safeRawDamage;
     ev.elementTag = req.elementTag;
     if (!world.IsAlive(req.target)) return ev;
 
@@ -203,6 +222,8 @@ DamageEvent CombatSystem::ApplyDamage(
         ev.reactionTriggered = ApplyStatusEffectInternal(
             world, req.target, probe, eventBus, &reactionBonus, &reactionMult
         );
+        if (!world.IsAlive(req.target)) return ev;
+        attr = world.GetComponent<AttributeSetComponent>(req.target);
     }
 
     // 2. 暴击与防御/护甲减免
@@ -218,16 +239,21 @@ DamageEvent CombatSystem::ApplyDamage(
         ev.isCrit = true;
     }
 
-    float dmg = req.rawDamage * reactionMult * (ev.isCrit ? std::max(1.0f, critDmg) : 1.0f) + reactionBonus;
+    const float safeMult = std::isfinite(reactionMult) ? std::max(0.0f, reactionMult) : 1.0f;
+    const float safeBonus = std::isfinite(reactionBonus) ? std::max(0.0f, reactionBonus) : 0.0f;
+    float dmg = safeRawDamage * safeMult * (ev.isCrit ? std::max(1.0f, critDmg) : 1.0f) + safeBonus;
     if (attr && !req.ignoreDefense) {
         const float def = std::max(0.0f, attr->GetValue("DEF", 0.0f));
         const float reduction = 100.0f / (100.0f + def);
         dmg *= reduction;
     }
-    dmg = std::max(0.0f, dmg);
+    dmg = std::isfinite(dmg) ? std::max(0.0f, dmg) : 0.0f;
 
     // 3. 护盾吸收与扣血
     if (attr) {
+        if (!std::isfinite(attr->shieldAmount) || attr->shieldAmount < 0.0f) {
+            attr->shieldAmount = 0.0f;
+        }
         if (attr->shieldAmount > 0.0f) {
             const float absorbed = std::min(attr->shieldAmount, dmg);
             attr->shieldAmount -= absorbed;
@@ -267,7 +293,7 @@ DamageEvent CombatSystem::ApplyDamage(
 }
 
 void CombatSystem::Update(World& world, float deltaTime, EventBus* eventBus) {
-    if (deltaTime <= 0.0f) return;
+    if (!std::isfinite(deltaTime) || deltaTime <= 0.0f) return;
 
     if (auto* attrPool = world.GetPool<AttributeSetComponent>()) {
         const auto& entities = attrPool->Entities();
@@ -293,6 +319,7 @@ void CombatSystem::Update(World& world, float deltaTime, EventBus* eventBus) {
 
     if (auto* secPool = world.GetPool<StatusEffectComponent>()) {
         const std::vector<Entity> entities = secPool->Entities();
+        std::vector<DamageRequest> pendingDots;
         for (Entity e : entities) {
             if (!world.IsAlive(e)) continue;
             auto* sec = world.GetComponent<StatusEffectComponent>(e);
@@ -305,19 +332,26 @@ void CombatSystem::Update(World& world, float deltaTime, EventBus* eventBus) {
                     ++it;
                 }
             }
+            pendingDots.clear();
             for (auto it = sec->effects.begin(); it != sec->effects.end(); ) {
                 it->remaining -= deltaTime;
                 if (it->tickInterval > 0.0f && it->tickDamage > 0.0f) {
+                    const float interval = std::max(0.01f, it->tickInterval);
                     it->tickTimer += deltaTime;
-                    while (it->tickTimer >= it->tickInterval) {
-                        it->tickTimer -= it->tickInterval;
+                    int ticks = 0;
+                    while (it->tickTimer >= interval && ticks < 8) {
+                        it->tickTimer -= interval;
+                        ++ticks;
                         DamageRequest dot;
                         dot.target = e;
                         dot.attacker = it->sourceEntity;
-                        dot.rawDamage = it->tickDamage * static_cast<float>(it->stacks);
+                        dot.rawDamage = it->tickDamage * static_cast<float>(std::max(1, it->stacks));
                         dot.ignoreDefense = true;
                         dot.ignoreInvulnerable = true;
-                        ApplyDamage(world, dot, nullptr, eventBus);
+                        pendingDots.push_back(dot);
+                    }
+                    if (it->tickTimer >= interval) {
+                        it->tickTimer = std::fmod(it->tickTimer, interval);
                     }
                 }
                 if (it->remaining <= 0.0f) {
@@ -328,6 +362,10 @@ void CombatSystem::Update(World& world, float deltaTime, EventBus* eventBus) {
                 } else {
                     ++it;
                 }
+            }
+            for (const DamageRequest& dot : pendingDots) {
+                if (!world.IsAlive(e)) break;
+                ApplyDamage(world, dot, nullptr, eventBus);
             }
         }
     }

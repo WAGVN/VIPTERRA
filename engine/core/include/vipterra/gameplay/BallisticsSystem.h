@@ -126,8 +126,17 @@ private:
         int bouncesRemaining = 0;
     };
 
-    void TriggerExplosion(const ActiveProjectile& proj, const Vec3& center, World& world, PhysicsWorld& physics, EventBus* eventBus);
-    void PushHitEvent(ProjectileHitEvent ev, EventBus* eventBus);
+    void TriggerExplosion(
+        const ActiveProjectile& proj,
+        const Vec3& center,
+        World& world,
+        PhysicsWorld& physics,
+        std::vector<ProjectileHitEvent>* deferredPublish
+    );
+    void PushHitEvent(
+        ProjectileHitEvent ev,
+        std::vector<ProjectileHitEvent>* deferredPublish
+    );
 
     static constexpr std::size_t kMaxPendingHits = 1024;
     std::uint32_t m_nextId = 1;

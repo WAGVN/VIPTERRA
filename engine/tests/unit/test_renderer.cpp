@@ -4,6 +4,7 @@
  */
 
 #include <doctest/doctest.h>
+#include "../TestSupport.h"
 
 #include "vipterra/asset/AssetManager.h"
 #include "vipterra/asset/ProceduralMesh.h"
@@ -63,7 +64,7 @@ TEST_CASE("Renderer - PBR + Poly Haven IBL + 软阴影 + SSAO + ToneMap 完整�
     VulkanContextConfig cfg;
     cfg.headless = true;
     cfg.enableValidation = true;
-    REQUIRE(ctx.Initialize(nullptr, cfg));
+    VIPTERRA_REQUIRE_VULKAN(ctx.Initialize(nullptr, cfg));
 
     AssetManager assets;
     SceneRenderer renderer;
@@ -220,7 +221,7 @@ TEST_CASE("SceneRenderer Wave6 SSBO Growth, AutoInstancing, ShadingModels & Rend
     cfg.headless = true;
     cfg.enableValidation = true;
     VulkanContext ctx;
-    REQUIRE(ctx.Initialize(nullptr, cfg));
+    VIPTERRA_REQUIRE_VULKAN(ctx.Initialize(nullptr, cfg));
 
     AssetManager assets;
     SceneRenderer renderer;
@@ -338,7 +339,8 @@ TEST_CASE("SceneRenderer Wave6 SSBO Growth, AutoInstancing, ShadingModels & Rend
         }
     }
 
-    for (int f = 0; f < 5; ++f) {
+    // 3 帧 SSBO/VB 环缓冲在第 1..3 帧逐槽扩容并用 4 帧淘汰窗口回收，需运行 8 帧清空全部待淘汰槽位
+    for (int f = 0; f < 8; ++f) {
         renderer.RenderScene(world);
     }
     CHECK(renderer.GetStats().pendingRetiredResources == 0);
@@ -369,7 +371,7 @@ TEST_CASE("REN-01 - CSM 远景级联在修改 FOV、分割距离或移动投射�
     cfg.headless = true;
     cfg.enableValidation = true;
     VulkanContext ctx;
-    REQUIRE(ctx.Initialize(nullptr, cfg));
+    VIPTERRA_REQUIRE_VULKAN(ctx.Initialize(nullptr, cfg));
 
     AssetManager assets;
     SceneRenderer renderer;
@@ -455,7 +457,7 @@ TEST_CASE("REN-03 - 蒙皮网格骨骼大幅位移超出绑定姿态包围盒时
     cfg.headless = true;
     cfg.enableValidation = true;
     VulkanContext ctx;
-    REQUIRE(ctx.Initialize(nullptr, cfg));
+    VIPTERRA_REQUIRE_VULKAN(ctx.Initialize(nullptr, cfg));
 
     AssetManager assets;
     SceneRenderer renderer;
@@ -515,7 +517,7 @@ TEST_CASE("MEM-01: GPU Morph/Instance 销毁清理、纹理预算 LRU 逐出与 
     cfg.headless = true;
     cfg.enableValidation = true;
     VulkanContext ctx;
-    REQUIRE(ctx.Initialize(nullptr, cfg));
+    VIPTERRA_REQUIRE_VULKAN(ctx.Initialize(nullptr, cfg));
     AssetManager assets;
     SceneRenderer renderer;
     REQUIRE(renderer.Initialize(&ctx, &assets, 256, 144));
@@ -646,7 +648,7 @@ TEST_CASE("REN-06: 实体渲染句柄缓存与持久静态合批稳态零 SSBO �
     cfg.headless = true;
     cfg.enableValidation = true;
     VulkanContext ctx;
-    REQUIRE(ctx.Initialize(nullptr, cfg));
+    VIPTERRA_REQUIRE_VULKAN(ctx.Initialize(nullptr, cfg));
     AssetManager assets;
     SceneRenderer renderer;
     REQUIRE(renderer.Initialize(&ctx, &assets, 320, 180));
@@ -683,10 +685,14 @@ TEST_CASE("REN-06: 实体渲染句柄缓存与持久静态合批稳态零 SSBO �
     }
     TransformSystem::UpdateAll(world);
 
-    // 首帧上传一次，第 2 帧后稳态 SSBO 上传字节必须归零
-    renderer.RenderScene(world);
-    CHECK(renderer.GetStats().ssboUploadBytesThisFrame > 0u);
-    CHECK(renderer.GetStats().autoInstancedInstances == 1000u);
+    // 3 帧环缓冲首轮分别填充全部 3 个 GPU 槽位，第 4 帧起稳态 SSBO 上传字节必须归零
+    for (std::uint32_t f = 0; f < VulkanContext::kMaxFramesInFlight; ++f) {
+        renderer.RenderScene(world);
+        if (f == 0) {
+            CHECK(renderer.GetStats().ssboUploadBytesThisFrame > 0u);
+        }
+        CHECK(renderer.GetStats().autoInstancedInstances == 1000u);
+    }
 
     renderer.RenderScene(world);
     CHECK(renderer.GetStats().ssboUploadBytesThisFrame == 0u);
@@ -712,7 +718,10 @@ TEST_CASE("REN-06: 实体渲染句柄缓存与持久静态合批稳态零 SSBO �
     meanDiff /= static_cast<double>(imgBefore.pixels.size() / 4);
     CHECK(meanDiff > 0.05);
 
-    // 下一稳态帧再次归零
+    // 同步剩余环槽位后，下一稳态帧再次归零
+    for (std::uint32_t f = 1; f < VulkanContext::kMaxFramesInFlight; ++f) {
+        renderer.RenderScene(world);
+    }
     renderer.RenderScene(world);
     CHECK(renderer.GetStats().ssboUploadBytesThisFrame == 0u);
     CHECK(ctx.GetValidationErrorCount() == 0);
@@ -726,7 +735,7 @@ TEST_CASE("REN-02: 自动合批按 castShadows 分组，非投影实例不得被
     cfg.headless = true;
     cfg.enableValidation = true;
     VulkanContext ctx;
-    REQUIRE(ctx.Initialize(nullptr, cfg));
+    VIPTERRA_REQUIRE_VULKAN(ctx.Initialize(nullptr, cfg));
     AssetManager assets;
     SceneRenderer renderer;
     REQUIRE(renderer.Initialize(&ctx, &assets, 320, 180));
@@ -807,7 +816,7 @@ TEST_CASE("REN-04: 精确 IEC sRGB LUT、零 Mip0 拷贝与 Worker 预生成 Mip
     cfg.headless = true;
     cfg.enableValidation = true;
     VulkanContext ctx;
-    REQUIRE(ctx.Initialize(nullptr, cfg));
+    VIPTERRA_REQUIRE_VULKAN(ctx.Initialize(nullptr, cfg));
     AssetManager assets;
     SceneRenderer renderer;
     REQUIRE(renderer.Initialize(&ctx, &assets, 256, 144));
@@ -852,7 +861,7 @@ TEST_CASE("REN-05: 完整帧耗时驱动动态分辨率滞回与最小驻留帧�
     cfg.headless = true;
     cfg.enableValidation = true;
     VulkanContext ctx;
-    REQUIRE(ctx.Initialize(nullptr, cfg));
+    VIPTERRA_REQUIRE_VULKAN(ctx.Initialize(nullptr, cfg));
     AssetManager assets;
     SceneRenderer renderer;
     REQUIRE(renderer.Initialize(&ctx, &assets, 640, 360));
@@ -916,7 +925,7 @@ TEST_CASE("T3-03: Clustered Forward+ 64 光源、CPU Hi-Z 遮挡剔除、Indirec
     VulkanContextConfig cfg;
     cfg.headless = true;
     cfg.enableValidation = true;
-    if (!ctx.Initialize(nullptr, cfg)) return;
+    VIPTERRA_REQUIRE_VULKAN(ctx.Initialize(nullptr, cfg));
 
     AssetManager assets;
     SceneRenderer renderer;

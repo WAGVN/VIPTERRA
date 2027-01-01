@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -645,6 +646,7 @@ std::uint64_t VoxelWorld::PackChunkKey(int cx, int cz) noexcept {
 namespace {
 struct ThreadChunkSlot {
     std::uint64_t epoch = 0;
+    int dimension = 0;
     int cx = 0;
     int cz = 0;
     VoxelChunk* ptr = nullptr;
@@ -692,6 +694,7 @@ void VoxelWorld::MarkChunkRingDirty(int cx, int cz) noexcept {
 void VoxelWorld::SetDimension(int dimensionId, World* ecsWorld) {
     if (m_currentDimension == dimensionId) return;
     CancelAndDrainAsyncChunks();
+    std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
     if (ecsWorld && m_activeDim) {
         for (auto& kv : m_activeDim->chunks) {
             DestroyChunkEntities(*kv.second, ecsWorld);
@@ -699,6 +702,10 @@ void VoxelWorld::SetDimension(int dimensionId, World* ecsWorld) {
     }
     m_currentDimension = dimensionId;
     m_activeDim = &m_dimensions[m_currentDimension];
+    {
+        std::lock_guard<std::mutex> alock(m_asyncMutex);
+        m_readyAsyncKeys.clear();
+    }
     m_cacheEpoch = NextGlobalCacheEpoch();
     m_hasSyncedPhysicsCollision = false;
     for (auto& kv : m_activeDim->chunks) {
@@ -706,26 +713,37 @@ void VoxelWorld::SetDimension(int dimensionId, World* ecsWorld) {
     }
 }
 
-void VoxelWorld::Clear(World* ecsWorld) {
-    CancelAndDrainAsyncChunks();
+void VoxelWorld::ClearCurrentDimUnlocked(World* ecsWorld) {
     auto& dim = CurrentDim();
     for (auto& kv : dim.chunks) {
         DestroyChunkEntities(*kv.second, ecsWorld);
     }
     dim.chunks.clear();
     dim.scheduledTicks.clear();
+    {
+        std::lock_guard<std::mutex> alock(m_asyncMutex);
+        m_readyAsyncKeys.clear();
+    }
     m_cacheEpoch = NextGlobalCacheEpoch();
     m_bulkTouchedChunks.clear();
     m_hasSyncedPhysicsCollision = false;
 }
 
+void VoxelWorld::Clear(World* ecsWorld) {
+    CancelAndDrainAsyncChunks();
+    std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
+    ClearCurrentDimUnlocked(ecsWorld);
+}
+
 void VoxelWorld::ClearAllDimensions(World* ecsWorld) {
     FlushPersistence();
+    CancelAndDrainAsyncChunks();
+    std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
     const int saved = m_currentDimension;
     for (auto& kv : m_dimensions) {
         m_currentDimension = kv.first;
         m_activeDim = &kv.second;
-        Clear(ecsWorld);
+        ClearCurrentDimUnlocked(ecsWorld);
     }
     m_dimensions.clear();
     m_currentDimension = saved;
@@ -739,13 +757,14 @@ void VoxelWorld::ClearAllDimensions(World* ecsWorld) {
 VoxelChunk* VoxelWorld::GetChunk(int cx, int cz) {
     auto& dim = CurrentDim();
     auto& slot = GetThreadChunkCache()[ThreadSlotIdx(cx, cz)];
-    if (slot.epoch == m_cacheEpoch && slot.cx == cx && slot.cz == cz) {
+    const std::uint64_t epoch = m_cacheEpoch.load(std::memory_order_acquire);
+    if (slot.epoch == epoch && slot.dimension == m_currentDimension && slot.cx == cx && slot.cz == cz) {
         return slot.ptr;
     }
     auto it = dim.chunks.find(PackChunkKey(cx, cz));
     VoxelChunk* res = (it != dim.chunks.end()) ? it->second.get() : nullptr;
     if (res) {
-        slot = {m_cacheEpoch, cx, cz, res};
+        slot = {epoch, m_currentDimension, cx, cz, res};
     }
     return res;
 }
@@ -753,18 +772,19 @@ VoxelChunk* VoxelWorld::GetChunk(int cx, int cz) {
 const VoxelChunk* VoxelWorld::GetChunk(int cx, int cz) const {
     const auto& dim = CurrentDim();
     auto& slot = GetThreadChunkCache()[ThreadSlotIdx(cx, cz)];
-    if (slot.epoch == m_cacheEpoch && slot.cx == cx && slot.cz == cz) {
+    const std::uint64_t epoch = m_cacheEpoch.load(std::memory_order_acquire);
+    if (slot.epoch == epoch && slot.dimension == m_currentDimension && slot.cx == cx && slot.cz == cz) {
         return slot.ptr;
     }
     auto it = dim.chunks.find(PackChunkKey(cx, cz));
     VoxelChunk* res = (it != dim.chunks.end()) ? it->second.get() : nullptr;
     if (res) {
-        slot = {m_cacheEpoch, cx, cz, res};
+        slot = {epoch, m_currentDimension, cx, cz, res};
     }
     return res;
 }
 
-VoxelChunk& VoxelWorld::GetOrCreateChunk(int cx, int cz) {
+VoxelChunk& VoxelWorld::GetOrCreateChunkUnlocked(int cx, int cz) {
     auto& dim = CurrentDim();
     const std::uint64_t key = PackChunkKey(cx, cz);
     auto& ptr = dim.chunks[key];
@@ -773,7 +793,9 @@ VoxelChunk& VoxelWorld::GetOrCreateChunk(int cx, int cz) {
         ptr->cx = cx;
         ptr->cz = cz;
         ptr->MarkAllSectionsDirty();
-        GetThreadChunkCache()[ThreadSlotIdx(cx, cz)] = {m_cacheEpoch, cx, cz, ptr.get()};
+        GetThreadChunkCache()[ThreadSlotIdx(cx, cz)] = {
+            m_cacheEpoch.load(std::memory_order_acquire), m_currentDimension, cx, cz, ptr.get()
+        };
         for (int dz = -1; dz <= 1; ++dz) {
             for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dz == 0) continue;
@@ -784,6 +806,11 @@ VoxelChunk& VoxelWorld::GetOrCreateChunk(int cx, int cz) {
         }
     }
     return *ptr;
+}
+
+VoxelChunk& VoxelWorld::GetOrCreateChunk(int cx, int cz) {
+    std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
+    return GetOrCreateChunkUnlocked(cx, cz);
 }
 
 BlockId VoxelWorld::GetBlock(int wx, int wy, int wz) const {
@@ -804,6 +831,7 @@ std::uint16_t VoxelWorld::GetBlockMeta(int wx, int wy, int wz) const {
 
 bool VoxelWorld::SetBlockMeta(int wx, int wy, int wz, std::uint16_t meta) {
     if (wy < 0 || wy >= VoxelChunk::kSizeY) return false;
+    std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
     const IVec2 cc = WorldToChunk(wx, wz);
     VoxelChunk* ch = GetChunk(cc.x, cc.y);
     if (!ch) return false;
@@ -818,11 +846,13 @@ bool VoxelWorld::SetBlockMeta(int wx, int wy, int wz, std::uint16_t meta) {
 }
 
 void VoxelWorld::SetBiome(int wx, int wz, std::uint8_t biomeId) {
+    std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
     const IVec2 cc = WorldToChunk(wx, wz);
-    VoxelChunk& ch = GetOrCreateChunk(cc.x, cc.y);
+    VoxelChunk& ch = GetOrCreateChunkUnlocked(cc.x, cc.y);
     const int lx = kFloorMod(wx, VoxelChunk::kSizeX);
     const int lz = kFloorMod(wz, VoxelChunk::kSizeZ);
     ch.biomes[VoxelChunk::ColumnIndex(lx, lz)] = biomeId;
+    ch.modifiedByUser = true;
     ch.meshDirty = true;
 }
 
@@ -835,8 +865,9 @@ std::uint8_t VoxelWorld::GetBiome(int wx, int wz) const {
 
 void VoxelWorld::SetBlockEntityData(int wx, int wy, int wz, const std::string& json) {
     if (wy < 0 || wy >= VoxelChunk::kSizeY) return;
+    std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
     const IVec2 cc = WorldToChunk(wx, wz);
-    VoxelChunk& ch = GetOrCreateChunk(cc.x, cc.y);
+    VoxelChunk& ch = GetOrCreateChunkUnlocked(cc.x, cc.y);
     const std::uint32_t idx = static_cast<std::uint32_t>(
         VoxelChunk::Index(kFloorMod(wx, VoxelChunk::kSizeX), wy, kFloorMod(wz, VoxelChunk::kSizeZ))
     );
@@ -848,6 +879,7 @@ void VoxelWorld::SetBlockEntityData(int wx, int wy, int wz, const std::string& j
         }
         (*ch.blockEntities)[idx] = json;
     }
+    ch.modifiedByUser = true;
 }
 
 std::string VoxelWorld::GetBlockEntityData(int wx, int wy, int wz) const {
@@ -863,13 +895,16 @@ std::string VoxelWorld::GetBlockEntityData(int wx, int wy, int wz) const {
 
 void VoxelWorld::RemoveBlockEntityData(int wx, int wy, int wz) {
     if (wy < 0 || wy >= VoxelChunk::kSizeY) return;
+    std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
     const IVec2 cc = WorldToChunk(wx, wz);
     if (VoxelChunk* ch = GetChunk(cc.x, cc.y)) {
         if (!ch->blockEntities) return;
         const std::uint32_t idx = static_cast<std::uint32_t>(
             VoxelChunk::Index(kFloorMod(wx, VoxelChunk::kSizeX), wy, kFloorMod(wz, VoxelChunk::kSizeZ))
         );
-        ch->blockEntities->erase(idx);
+        if (ch->blockEntities->erase(idx) > 0) {
+            ch->modifiedByUser = true;
+        }
     }
 }
 
@@ -937,21 +972,19 @@ void VoxelWorld::MarkChunkAndNeighborsDirty(int wx, int wz, bool markCollision) 
     const int lz = kFloorMod(wz, VoxelChunk::kSizeZ);
     auto mark = [&](int cx, int cz) {
         if (VoxelChunk* ch = GetChunk(cx, cz)) {
-            ch->meshDirty = true;
+            ch->MarkAllSectionsDirty();
             if (markCollision) ch->collisionDirty = true;
         }
     };
-    mark(cc.x, cc.y);
-    if (lx == 0) {
-        if (VoxelChunk* n = GetChunk(cc.x - 1, cc.y)) { n->MarkAllSectionsDirty(); if (markCollision) n->collisionDirty = true; }
-    } else if (lx == VoxelChunk::kSizeX - 1) {
-        if (VoxelChunk* n = GetChunk(cc.x + 1, cc.y)) { n->MarkAllSectionsDirty(); if (markCollision) n->collisionDirty = true; }
+    if (VoxelChunk* selfCh = GetChunk(cc.x, cc.y)) {
+        selfCh->meshDirty = true;
+        if (markCollision) selfCh->collisionDirty = true;
     }
-    if (lz == 0) {
-        if (VoxelChunk* n = GetChunk(cc.x, cc.y - 1)) { n->MarkAllSectionsDirty(); if (markCollision) n->collisionDirty = true; }
-    } else if (lz == VoxelChunk::kSizeZ - 1) {
-        if (VoxelChunk* n = GetChunk(cc.x, cc.y + 1)) { n->MarkAllSectionsDirty(); if (markCollision) n->collisionDirty = true; }
-    }
+    const int dx = (lx == 0) ? -1 : ((lx == VoxelChunk::kSizeX - 1) ? 1 : 0);
+    const int dz = (lz == 0) ? -1 : ((lz == VoxelChunk::kSizeZ - 1) ? 1 : 0);
+    if (dx != 0) mark(cc.x + dx, cc.y);
+    if (dz != 0) mark(cc.x, cc.y + dz);
+    if (dx != 0 && dz != 0) mark(cc.x + dx, cc.y + dz);
 }
 
 void VoxelWorld::UpdateRedstoneIndex(VoxelChunk& ch, std::uint32_t localIdx, BlockId oldId, BlockId newId) {
@@ -975,7 +1008,7 @@ void VoxelWorld::BeginBulkEdit() {
     ++m_bulkEditDepth;
 }
 
-void VoxelWorld::EndBulkEdit(bool relightAll) {
+void VoxelWorld::EndBulkEditUnlocked(bool relightAll) {
     if (m_bulkEditDepth <= 0) return;
     --m_bulkEditDepth;
     if (m_bulkEditDepth > 0 || m_bulkTouchedChunks.empty()) return;
@@ -987,16 +1020,34 @@ void VoxelWorld::EndBulkEdit(bool relightAll) {
     );
 
     std::vector<IVec2> coords;
-    coords.reserve(m_bulkTouchedChunks.size());
+    coords.reserve(m_bulkTouchedChunks.size() * 9u);
+    std::unordered_set<std::uint64_t> seenKeys;
+    seenKeys.reserve(m_bulkTouchedChunks.size() * 12u);
     for (std::uint64_t key : m_bulkTouchedChunks) {
         int cx = 0, cz = 0;
         UnpackChunkKey(key, cx, cz);
-        coords.emplace_back(cx, cz);
+        if (relightAll) {
+            for (int dz = -1; dz <= 1; ++dz) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const std::uint64_t nk = PackChunkKey(cx + dx, cz + dz);
+                    if (seenKeys.insert(nk).second && GetChunk(cx + dx, cz + dz) != nullptr) {
+                        coords.emplace_back(cx + dx, cz + dz);
+                    }
+                }
+            }
+        } else if (seenKeys.insert(key).second) {
+            coords.emplace_back(cx, cz);
+        }
     }
     m_bulkTouchedChunks.clear();
 
     if (relightAll) {
-        RecomputeLightingForBatch(coords);
+        RecomputeLightingForBatchUnlocked(coords);
+        for (const IVec2& cc : coords) {
+            if (VoxelChunk* ch = GetChunk(cc.x, cc.y)) {
+                ch->MarkAllSectionsDirty();
+            }
+        }
     } else {
         for (const IVec2& cc : coords) {
             if (VoxelChunk* ch = GetChunk(cc.x, cc.y)) {
@@ -1007,18 +1058,24 @@ void VoxelWorld::EndBulkEdit(bool relightAll) {
     }
 }
 
+void VoxelWorld::EndBulkEdit(bool relightAll) {
+    std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
+    EndBulkEditUnlocked(relightAll);
+}
+
 bool VoxelWorld::FillColumn(int wx, int wz, int yMin, int yMax, BlockId id) {
     if (yMin > yMax) std::swap(yMin, yMax);
     yMin = std::max(0, yMin);
     yMax = std::min(VoxelChunk::kSizeY - 1, yMax);
     if (yMin > yMax) return false;
 
+    std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
     const bool autoBulk = (m_bulkEditDepth == 0);
     if (autoBulk) BeginBulkEdit();
 
     bool anyChanged = false;
     const IVec2 cc = WorldToChunk(wx, wz);
-    VoxelChunk& ch = GetOrCreateChunk(cc.x, cc.y);
+    VoxelChunk& ch = GetOrCreateChunkUnlocked(cc.x, cc.y);
     const int lx = kFloorMod(wx, VoxelChunk::kSizeX);
     const int lz = kFloorMod(wz, VoxelChunk::kSizeZ);
 
@@ -1040,15 +1097,11 @@ bool VoxelWorld::FillColumn(int wx, int wz, int yMin, int yMax, BlockId id) {
     }
 
     if (anyChanged) {
-        ch.collisionDirty = true;
-        if (lx == 0) { if (VoxelChunk* n = GetChunk(cc.x - 1, cc.y)) { n->MarkAllSectionsDirty(); n->collisionDirty = true; } }
-        else if (lx == 15) { if (VoxelChunk* n = GetChunk(cc.x + 1, cc.y)) { n->MarkAllSectionsDirty(); n->collisionDirty = true; } }
-        if (lz == 0) { if (VoxelChunk* n = GetChunk(cc.x, cc.y - 1)) { n->MarkAllSectionsDirty(); n->collisionDirty = true; } }
-        else if (lz == 15) { if (VoxelChunk* n = GetChunk(cc.x, cc.y + 1)) { n->MarkAllSectionsDirty(); n->collisionDirty = true; } }
+        MarkChunkAndNeighborsDirty(wx, wz, true);
         m_bulkTouchedChunks.push_back(PackChunkKey(cc.x, cc.y));
     }
 
-    if (autoBulk) EndBulkEdit(true);
+    if (autoBulk) EndBulkEditUnlocked(true);
     return anyChanged;
 }
 
@@ -1079,8 +1132,9 @@ bool VoxelWorld::SetBlock(int wx, int wy, int wz, BlockId id) {
 
 bool VoxelWorld::SetBlockState(int wx, int wy, int wz, BlockId id, std::uint16_t meta) {
     if (wy < 0 || wy >= VoxelChunk::kSizeY) return false;
+    std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
     const IVec2 cc = WorldToChunk(wx, wz);
-    VoxelChunk& ch = GetOrCreateChunk(cc.x, cc.y);
+    VoxelChunk& ch = GetOrCreateChunkUnlocked(cc.x, cc.y);
     const int lx = kFloorMod(wx, VoxelChunk::kSizeX);
     const int lz = kFloorMod(wz, VoxelChunk::kSizeZ);
     const BlockId oldId = ch.GetBlock(lx, wy, lz);
@@ -1100,12 +1154,17 @@ bool VoxelWorld::SetBlockState(int wx, int wy, int wz, BlockId id, std::uint16_t
     if (m_bulkEditDepth > 0) {
         m_bulkTouchedChunks.push_back(PackChunkKey(cc.x, cc.y));
     } else if (oldId != id) {
-        PropagateLightUpdate(wx, wy, wz, oldId, id);
+        PropagateLightUpdateUnlocked(wx, wy, wz, oldId, id);
     }
     return true;
 }
 
 void VoxelWorld::PropagateLightUpdate(int wx, int wy, int wz, BlockId oldId, BlockId newId) {
+    std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
+    PropagateLightUpdateUnlocked(wx, wy, wz, oldId, newId);
+}
+
+void VoxelWorld::PropagateLightUpdateUnlocked(int wx, int wy, int wz, BlockId oldId, BlockId newId) {
     const BlockDef* oldDef = GetBlockDef(oldId);
     const BlockDef* newDef = GetBlockDef(newId);
     const bool oldOpaque = oldDef && oldDef->opaque;
@@ -1141,6 +1200,17 @@ void VoxelWorld::PropagateLightUpdate(int wx, int wy, int wz, BlockId oldId, Blo
     if (newEmit > 0) {
         SetBlockLightRaw(wx, wy, wz, newEmit);
         blkAddQ.push_back({wx, wy, wz});
+    } else if (!newOpaque && (oldOpaque || newOpacity < oldOpacity)) {
+        // 挖掉阻挡方块的空隙允许邻域既有火把/熔岩光直接扩散进来
+        for (const auto& d : kDirs) {
+            const int nx = wx + d[0];
+            const int ny = wy + d[1];
+            const int nz = wz + d[2];
+            if (ny < 0 || ny >= VoxelChunk::kSizeY) continue;
+            if (GetBlockLight(nx, ny, nz) > 1u) {
+                blkAddQ.push_back({nx, ny, nz});
+            }
+        }
     }
 
     for (std::size_t head = 0; head < blkRmQ.size(); ++head) {
@@ -1154,9 +1224,16 @@ void VoxelWorld::PropagateLightUpdate(int wx, int wy, int wz, BlockId oldId, Blo
             if (nVal == 0) continue;
             const BlockDef* nd = GetBlockDef(GetBlock(nx, ny, nz));
             const std::uint8_t nEmit = nd ? nd->lightEmission : 0;
-            if (nVal < cur.val && nEmit < nVal) {
-                SetBlockLightRaw(nx, ny, nz, 0);
-                blkRmQ.push_back({nx, ny, nz, nVal});
+            if (nVal < cur.val) {
+                if (nEmit > 0u) {
+                    // 较弱自发光方块（如红石火把）被更强光源覆盖过：清退旧光晕并恢复自身基准发光再重播
+                    SetBlockLightRaw(nx, ny, nz, nEmit);
+                    blkRmQ.push_back({nx, ny, nz, nVal});
+                    blkAddQ.push_back({nx, ny, nz});
+                } else {
+                    SetBlockLightRaw(nx, ny, nz, 0);
+                    blkRmQ.push_back({nx, ny, nz, nVal});
+                }
             } else if (nVal >= cur.val || nEmit > 0) {
                 blkAddQ.push_back({nx, ny, nz});
             }
@@ -1239,6 +1316,8 @@ void VoxelWorld::PropagateLightUpdate(int wx, int wy, int wz, BlockId oldId, Blo
             const int ny = cur.y + d[1];
             const int nz = cur.z + d[2];
             if (ny < 0 || ny >= VoxelChunk::kSizeY) continue;
+            const IVec2 ncc = WorldToChunk(nx, nz);
+            if (!GetChunk(ncc.x, ncc.y)) continue;
             const std::uint8_t nVal = GetSunLight(nx, ny, nz);
             if (nVal == 0) continue;
             if (nVal < cur.val || (d[1] == -1 && cur.val == 15 && nVal == 15)) {
@@ -1259,6 +1338,8 @@ void VoxelWorld::PropagateLightUpdate(int wx, int wy, int wz, BlockId oldId, Blo
             const int ny = cur.y + d[1];
             const int nz = cur.z + d[2];
             if (ny < 0 || ny >= VoxelChunk::kSizeY) continue;
+            const IVec2 ncc = WorldToChunk(nx, nz);
+            if (!GetChunk(ncc.x, ncc.y)) continue;
             const std::uint8_t op = GetLightOpacityAt(nx, ny, nz);
             if (op >= 15) continue;
             std::uint8_t nextVal = 0;
@@ -1281,6 +1362,11 @@ void VoxelWorld::RecomputeLightingForChunk(int cx, int cz) {
 }
 
 void VoxelWorld::RecomputeLightingForBatch(const std::vector<IVec2>& coords) {
+    std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
+    RecomputeLightingForBatchUnlocked(coords);
+}
+
+void VoxelWorld::RecomputeLightingForBatchUnlocked(const std::vector<IVec2>& coords) {
     if (coords.empty()) return;
 
     std::vector<VoxelChunk*> targets;
@@ -1489,15 +1575,20 @@ void VoxelWorld::RecomputeLightingForBatch(const std::vector<IVec2>& coords) {
 }
 
 void VoxelWorld::RecomputeAllLighting() {
+    std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
     std::vector<IVec2> allCoords;
     allCoords.reserve(CurrentDim().chunks.size());
     for (const auto& kv : CurrentDim().chunks) {
         allCoords.emplace_back(kv.second->cx, kv.second->cz);
     }
-    RecomputeLightingForBatch(allCoords);
+    RecomputeLightingForBatchUnlocked(allCoords);
 }
 
 void VoxelWorld::GenerateChunkTerrainInto(VoxelChunk& ch, std::uint32_t seed) const {
+    GenerateChunkTerrainWithProfile(ch, seed, m_terrainProfile);
+}
+
+void VoxelWorld::GenerateChunkTerrainWithProfile(VoxelChunk& ch, std::uint32_t seed, const VoxelTerrainProfile& profile) {
     for (auto& s : ch.sections) s.reset();
     ch.emptySectionLight.fill(0xF0u);
     ch.redstoneCells.clear();
@@ -1506,8 +1597,8 @@ void VoxelWorld::GenerateChunkTerrainInto(VoxelChunk& ch, std::uint32_t seed) co
     ch.lightInitialized = false;
     ch.modifiedByUser = false;
 
-    if (m_terrainProfile.enabled) {
-        const VoxelTerrainProfile& p = m_terrainProfile;
+    if (profile.enabled) {
+        const VoxelTerrainProfile& p = profile;
         const int baseX = ch.cx * VoxelChunk::kSizeX;
         const int baseZ = ch.cz * VoxelChunk::kSizeZ;
         std::array<int, 256> topYMap{};
@@ -1821,8 +1912,8 @@ void VoxelWorld::GenerateChunkTerrainInto(VoxelChunk& ch, std::uint32_t seed) co
         }
     }
 
-    // 2. 4×4×4 粗糙晶格评估 Fbm3D 洞穴（边界与相邻区块共享，保证跨区块洞穴连续）
-    const int nyGrid = (maxCaveY > 4) ? ((maxCaveY + 3) / 4 + 1) : 2;
+    // 2. 4×4×4 粗糙晶格评估 Fbm3D 洞穴（边界与相邻区块共享，(maxCaveY >> 2) + 2 保证 gy + 1 永不越界）
+    const int nyGrid = (maxCaveY > 4) ? ((maxCaveY >> 2) + 2) : 2;
     std::vector<float> caveGrid(static_cast<std::size_t>(5 * nyGrid * 5), 0.0f);
     auto gridAt = [&](int gx, int gy, int gz) -> float& {
         return caveGrid[(static_cast<std::size_t>(gy) * 5u + static_cast<std::size_t>(gz)) * 5u + static_cast<std::size_t>(gx)];
@@ -1925,6 +2016,15 @@ void VoxelWorld::SetTerrainProfile(const VoxelTerrainProfile& profile) {
 
 VoxelWorld::~VoxelWorld() {
     CancelAndDrainAsyncChunks();
+    std::vector<std::future<Result>> pending;
+    {
+        std::lock_guard<std::mutex> lock(m_persistState->mutex);
+        pending = std::move(m_pendingSaveFutures);
+        m_pendingSaveFutures.clear();
+    }
+    for (auto& f : pending) {
+        if (f.valid()) (void)f.get();
+    }
 }
 
 void VoxelWorld::CancelAndDrainAsyncChunks() {
@@ -1934,6 +2034,7 @@ void VoxelWorld::CancelAndDrainAsyncChunks() {
     }
     std::lock_guard<std::mutex> lock(m_asyncMutex);
     m_inFlightAsyncKeys.clear();
+    m_readyAsyncKeys.clear();
     m_readyAsyncChunks.clear();
 }
 
@@ -1958,51 +2059,62 @@ void VoxelWorld::UpdateStreamingAsync(
     const int curDim = m_currentDimension;
 
     // 1. 从后台完成队列每帧限额提交至主世界（防止单帧光照/网格抖动）
-    std::vector<IVec2> newlyCommitted;
+    std::vector<std::unique_ptr<VoxelChunk>> readyToCommit;
     {
         std::lock_guard<std::mutex> lock(m_asyncMutex);
         int committed = 0;
         const int commitLimit = std::max(1, maxCommitPerFrame);
         for (auto it = m_readyAsyncChunks.begin(); it != m_readyAsyncChunks.end(); ) {
             if (it->generation != curGen || it->dimension != curDim || !it->chunk) {
+                if (it->chunk) m_readyAsyncKeys.erase(PackChunkKey(it->chunk->cx, it->chunk->cz));
                 it = m_readyAsyncChunks.erase(it);
                 continue;
             }
+            const std::uint64_t rKey = PackChunkKey(it->chunk->cx, it->chunk->cz);
             const int dx = std::abs(it->chunk->cx - center.x);
             const int dz = std::abs(it->chunk->cz - center.y);
             if (dx > loadRadiusChunks + 1 || dz > loadRadiusChunks + 1) {
+                m_readyAsyncKeys.erase(rKey);
                 it = m_readyAsyncChunks.erase(it);
                 continue;
             }
             if (committed < commitLimit) {
-                const int cx = it->chunk->cx;
-                const int cz = it->chunk->cz;
-                const std::uint64_t key = PackChunkKey(cx, cz);
-                if (dim.chunks.find(key) == dim.chunks.end()) {
-                    dim.chunks.emplace(key, std::move(it->chunk));
-                    newlyCommitted.emplace_back(cx, cz);
-                    ++committed;
-                }
+                m_readyAsyncKeys.erase(rKey);
+                readyToCommit.push_back(std::move(it->chunk));
+                ++committed;
                 it = m_readyAsyncChunks.erase(it);
             } else {
                 ++it;
             }
         }
     }
-    if (!newlyCommitted.empty()) {
-        m_cacheEpoch = NextGlobalCacheEpoch();
-        RecomputeLightingForBatch(newlyCommitted);
-        for (const IVec2& nc : newlyCommitted) {
-            static constexpr int kOrtho[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
-            for (const auto& d : kOrtho) {
-                if (VoxelChunk* nch = GetChunk(nc.x + d[0], nc.y + d[1])) {
-                    nch->MarkAllSectionsDirty();
+    std::vector<IVec2> newlyCommitted;
+    if (!readyToCommit.empty()) {
+        std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
+        for (auto& chunkPtr : readyToCommit) {
+            const int cx = chunkPtr->cx;
+            const int cz = chunkPtr->cz;
+            const std::uint64_t key = PackChunkKey(cx, cz);
+            if (dim.chunks.find(key) == dim.chunks.end()) {
+                dim.chunks.emplace(key, std::move(chunkPtr));
+                newlyCommitted.emplace_back(cx, cz);
+            }
+        }
+        if (!newlyCommitted.empty()) {
+            m_cacheEpoch = NextGlobalCacheEpoch();
+            RecomputeLightingForBatchUnlocked(newlyCommitted);
+            for (const IVec2& nc : newlyCommitted) {
+                static constexpr int kOrtho[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+                for (const auto& d : kOrtho) {
+                    if (VoxelChunk* nch = GetChunk(nc.x + d[0], nc.y + d[1])) {
+                        nch->MarkAllSectionsDirty();
+                    }
                 }
             }
         }
     }
 
-    // 2. 扫描缺失区块：近身 1 环即时保底（防穿地），外环派发至 JobSystem 后台生成
+    // 2. 扫描缺失区块：优先尝试从磁盘/待落盘缓存恢复玩家修改，再处理近身 1 环即时生成与外环后台派发
     struct Candidate {
         int cx = 0;
         int cz = 0;
@@ -2031,13 +2143,18 @@ void VoxelWorld::UpdateStreamingAsync(
     std::vector<IVec2> immediateLighting;
     int inFlightCount = m_inFlightAsyncJobs.load(std::memory_order_acquire);
     constexpr int kMaxInFlight = 4;
+    const VoxelTerrainProfile terrainProfileCopy = m_terrainProfile;
 
     for (const Candidate& c : candidates) {
+        if (TryRestoreChunk(c.cx, c.cz)) {
+            continue;
+        }
         const std::uint64_t key = PackChunkKey(c.cx, c.cz);
-        if (c.cheb <= 1 || TryRestoreChunk(c.cx, c.cz)) {
+        if (c.cheb <= 1) {
+            std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
             if (!GetChunk(c.cx, c.cz)) {
-                VoxelChunk& ch = GetOrCreateChunk(c.cx, c.cz);
-                GenerateChunkTerrainInto(ch, seed);
+                VoxelChunk& ch = GetOrCreateChunkUnlocked(c.cx, c.cz);
+                GenerateChunkTerrainWithProfile(ch, seed, terrainProfileCopy);
                 immediateLighting.emplace_back(c.cx, c.cz);
             }
             continue;
@@ -2045,34 +2162,63 @@ void VoxelWorld::UpdateStreamingAsync(
         if (inFlightCount >= kMaxInFlight) break;
         {
             std::lock_guard<std::mutex> lock(m_asyncMutex);
-            if (m_inFlightAsyncKeys.find(key) != m_inFlightAsyncKeys.end()) continue;
+            if (m_inFlightAsyncKeys.find(key) != m_inFlightAsyncKeys.end() ||
+                m_readyAsyncKeys.find(key) != m_readyAsyncKeys.end()) {
+                continue;
+            }
             m_inFlightAsyncKeys.insert(key);
         }
         ++inFlightCount;
         m_inFlightAsyncJobs.fetch_add(1, std::memory_order_relaxed);
         const int cx = c.cx;
         const int cz = c.cz;
-        JobSystem::Instance().Dispatch(JobPriority::Low, [this, cx, cz, key, seed, curGen, curDim]() {
-            auto chunk = std::make_unique<VoxelChunk>();
-            chunk->cx = cx;
-            chunk->cz = cz;
-            if (m_asyncGeneration.load(std::memory_order_acquire) == curGen) {
-                GenerateChunkTerrainInto(*chunk, seed);
+        const bool dispatched = JobSystem::Instance().Dispatch(
+            JobPriority::Low,
+            [this, cx, cz, key, seed, curGen, curDim, terrainProfileCopy]() {
+                struct AsyncJobGuard {
+                    VoxelWorld* self;
+                    std::uint64_t k;
+                    bool committed = false;
+                    ~AsyncJobGuard() {
+                        if (!committed) {
+                            std::lock_guard<std::mutex> lock(self->m_asyncMutex);
+                            self->m_inFlightAsyncKeys.erase(k);
+                        }
+                        self->m_inFlightAsyncJobs.fetch_sub(1, std::memory_order_release);
+                    }
+                } guard{this, key, false};
+
+                auto chunk = std::make_unique<VoxelChunk>();
+                chunk->cx = cx;
+                chunk->cz = cz;
+                if (m_asyncGeneration.load(std::memory_order_acquire) == curGen) {
+                    GenerateChunkTerrainWithProfile(*chunk, seed, terrainProfileCopy);
+                }
+                {
+                    std::lock_guard<std::mutex> lock(m_asyncMutex);
+                    m_inFlightAsyncKeys.erase(key);
+                    if (m_asyncGeneration.load(std::memory_order_acquire) == curGen) {
+                        m_readyAsyncKeys.insert(key);
+                        m_readyAsyncChunks.push_back({curDim, curGen, std::move(chunk)});
+                    }
+                    guard.committed = true;
+                }
             }
+        );
+        if (!dispatched) {
             {
                 std::lock_guard<std::mutex> lock(m_asyncMutex);
                 m_inFlightAsyncKeys.erase(key);
-                if (m_asyncGeneration.load(std::memory_order_acquire) == curGen) {
-                    m_readyAsyncChunks.push_back({curDim, curGen, std::move(chunk)});
-                }
             }
             m_inFlightAsyncJobs.fetch_sub(1, std::memory_order_release);
-        });
+            break;
+        }
     }
 
     if (!immediateLighting.empty()) {
+        std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
         m_cacheEpoch = NextGlobalCacheEpoch();
-        RecomputeLightingForBatch(immediateLighting);
+        RecomputeLightingForBatchUnlocked(immediateLighting);
         for (const IVec2& ic : immediateLighting) {
             static constexpr int kOrtho[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
             for (const auto& d : kOrtho) {
@@ -2085,44 +2231,100 @@ void VoxelWorld::UpdateStreamingAsync(
 }
 
 void VoxelWorld::GenerateChunkTerrain(int cx, int cz, std::uint32_t seed) {
-    VoxelChunk& ch = GetOrCreateChunk(cx, cz);
+    std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
+    VoxelChunk& ch = GetOrCreateChunkUnlocked(cx, cz);
     GenerateChunkTerrainInto(ch, seed);
 }
 
 void VoxelWorld::SetPersistenceDirectory(const std::string& dirPath) {
-    std::lock_guard<std::mutex> lock(m_persistMutex);
+    std::lock_guard<std::mutex> lock(m_persistState->mutex);
     m_persistenceDir = dirPath;
 }
 
-void VoxelWorld::FlushPersistence() {
-    std::vector<std::future<Result>> futures;
-    const int savedDim = m_currentDimension;
+void VoxelWorld::EnqueueChunkAsyncSave(const ChunkPersistKey& cacheKey, const std::string& filePath, std::vector<std::uint8_t> bytes) {
+    std::shared_ptr<PersistState> state = m_persistState;
+    std::uint64_t seq = 0;
+    std::shared_ptr<std::mutex> keyMutex;
     {
-        std::lock_guard<std::mutex> lock(m_persistMutex);
-        if (!m_persistenceDir.empty()) {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        seq = state->nextSaveSeq++;
+        state->pendingSavedChunks[cacheKey] = PendingSavedChunk{bytes, seq};
+        auto& mtxPtr = state->keyWriteMutexes[cacheKey];
+        if (!mtxPtr) mtxPtr = std::make_shared<std::mutex>();
+        keyMutex = mtxPtr;
+        m_pendingSaveFutures.erase(
+            std::remove_if(m_pendingSaveFutures.begin(), m_pendingSaveFutures.end(),
+                [](const std::future<Result>& f) {
+                    return !f.valid() || f.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+                }),
+            m_pendingSaveFutures.end()
+        );
+    }
+    std::future<Result> fut = JobSystem::Instance().Submit(
+        [state, keyMutex, cacheKey, seq, filePath, data = std::move(bytes)]() -> Result {
+            std::lock_guard<std::mutex> ioLock(*keyMutex);
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                auto it = state->pendingSavedChunks.find(cacheKey);
+                if (it != state->pendingSavedChunks.end() && it->second.seq > seq) {
+                    return Result::Ok();
+                }
+            }
+            Result res = SaveSystem::SaveBinary(filePath, 2u, data);
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                auto it = state->pendingSavedChunks.find(cacheKey);
+                if (it != state->pendingSavedChunks.end() && it->second.seq == seq) {
+                    state->pendingSavedChunks.erase(it);
+                }
+            }
+            return res;
+        },
+        JobPriority::Low
+    );
+    if (fut.valid()) {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        m_pendingSaveFutures.push_back(std::move(fut));
+    }
+}
+
+void VoxelWorld::FlushPersistence() {
+    struct PendingWriteItem {
+        ChunkPersistKey cacheKey{};
+        std::string filePath;
+        std::vector<std::uint8_t> bytes;
+    };
+    std::vector<PendingWriteItem> items;
+    {
+        std::shared_lock<std::shared_mutex> chunksLock(m_chunksMutex);
+        std::string persistDir;
+        {
+            std::lock_guard<std::mutex> lock(m_persistState->mutex);
+            persistDir = m_persistenceDir;
+        }
+        if (!persistDir.empty()) {
             for (const auto& dkv : m_dimensions) {
                 for (const auto& ckv : dkv.second.chunks) {
                     const VoxelChunk& ch = *ckv.second;
                     if (!ch.modifiedByUser) continue;
-                    m_currentDimension = dkv.first;
-                    m_activeDim = &m_dimensions[dkv.first];
-                    std::vector<std::uint8_t> bytes = SerializeChunkRle(ch.cx, ch.cz);
+                    std::vector<std::uint8_t> bytes = SerializeChunkRleDirect(ch);
                     if (bytes.empty()) continue;
                     m_lastPersistenceBytes = bytes.size();
-                    const std::uint64_t dimBits = static_cast<std::uint64_t>(static_cast<std::uint32_t>(dkv.first));
-                    const std::uint64_t cacheKey = (dimBits << 48) ^ PackChunkKey(ch.cx, ch.cz);
-                    m_pendingSavedChunks[cacheKey] = bytes;
-                    const std::string filePath = m_persistenceDir + "/dim_" + std::to_string(dkv.first) +
+                    const ChunkPersistKey cacheKey{dkv.first, ch.cx, ch.cz};
+                    const std::string filePath = persistDir + "/dim_" + std::to_string(dkv.first) +
                                                  "/chunk_" + std::to_string(ch.cx) + "_" + std::to_string(ch.cz) + ".vchk";
-                    futures.push_back(SaveSystem::SaveBinaryAsync(filePath, 2u, std::move(bytes)));
+                    items.push_back({cacheKey, filePath, std::move(bytes)});
                 }
             }
-            m_currentDimension = savedDim;
-            m_activeDim = &m_dimensions[savedDim];
         }
-        for (auto& f : m_pendingSaveFutures) {
-            futures.push_back(std::move(f));
-        }
+    }
+    for (auto& item : items) {
+        EnqueueChunkAsyncSave(item.cacheKey, item.filePath, std::move(item.bytes));
+    }
+    std::vector<std::future<Result>> futures;
+    {
+        std::lock_guard<std::mutex> lock(m_persistState->mutex);
+        futures = std::move(m_pendingSaveFutures);
         m_pendingSaveFutures.clear();
     }
     for (auto& f : futures) {
@@ -2146,48 +2348,57 @@ void VoxelWorld::UpdateStreaming(
     unloadRadiusChunks = std::max(loadRadiusChunks + 1, unloadRadiusChunks);
     auto& dim = CurrentDim();
 
-    auto makePersistKey = [&](int cx, int cz) noexcept -> std::uint64_t {
-        const std::uint64_t dimBits = static_cast<std::uint64_t>(static_cast<std::uint32_t>(m_currentDimension));
-        return (dimBits << 48) ^ PackChunkKey(cx, cz);
+    auto makePersistKey = [&](int cx, int cz) noexcept -> ChunkPersistKey {
+        return ChunkPersistKey{m_currentDimension, cx, cz};
     };
+    std::string persistDir;
+    {
+        std::lock_guard<std::mutex> lock(m_persistState->mutex);
+        persistDir = m_persistenceDir;
+    }
     auto makeChunkFilePath = [&](int cx, int cz) -> std::string {
-        return m_persistenceDir + "/dim_" + std::to_string(m_currentDimension) +
+        return persistDir + "/dim_" + std::to_string(m_currentDimension) +
                "/chunk_" + std::to_string(cx) + "_" + std::to_string(cz) + ".vchk";
     };
 
-    // 1. 卸载超出范围的区块：若被用户修改且配置了持久化目录，异步原子落盘并缓存在待写表
+    // 1. 卸载超出范围的区块：若被用户修改且配置了持久化目录，先取出再异步原子落盘
+    struct EvictedChunk {
+        std::unique_ptr<VoxelChunk> chunk;
+        std::vector<std::uint8_t> bytes;
+    };
     std::vector<IVec2> unloadedCoords;
-    for (auto it = dim.chunks.begin(); it != dim.chunks.end(); ) {
-        const int dx = std::abs(it->second->cx - center.x);
-        const int dz = std::abs(it->second->cz - center.y);
-        if (dx > unloadRadiusChunks || dz > unloadRadiusChunks) {
-            const int cx = it->second->cx;
-            const int cz = it->second->cz;
-            if (it->second->modifiedByUser && !m_persistenceDir.empty()) {
-                std::vector<std::uint8_t> bytes = SerializeChunkRle(cx, cz);
-                if (!bytes.empty()) {
-                    m_lastPersistenceBytes = bytes.size();
-                    std::lock_guard<std::mutex> lock(m_persistMutex);
-                    m_pendingSavedChunks[makePersistKey(cx, cz)] = bytes;
-                    m_pendingSaveFutures.erase(
-                        std::remove_if(m_pendingSaveFutures.begin(), m_pendingSaveFutures.end(),
-                            [](const std::future<Result>& f) {
-                                return !f.valid() || f.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-                            }),
-                        m_pendingSaveFutures.end()
-                    );
-                    m_pendingSaveFutures.push_back(SaveSystem::SaveBinaryAsync(makeChunkFilePath(cx, cz), 2u, std::move(bytes)));
+    std::vector<EvictedChunk> evicted;
+    {
+        std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
+        for (auto it = dim.chunks.begin(); it != dim.chunks.end(); ) {
+            const int dx = std::abs(it->second->cx - center.x);
+            const int dz = std::abs(it->second->cz - center.y);
+            if (dx > unloadRadiusChunks || dz > unloadRadiusChunks) {
+                const int cx = it->second->cx;
+                const int cz = it->second->cz;
+                std::vector<std::uint8_t> bytes;
+                if (it->second->modifiedByUser && !persistDir.empty()) {
+                    bytes = SerializeChunkRleDirect(*it->second);
+                    if (!bytes.empty()) {
+                        m_lastPersistenceBytes = bytes.size();
+                    }
                 }
+                unloadedCoords.emplace_back(cx, cz);
+                evicted.push_back({std::move(it->second), std::move(bytes)});
+                it = dim.chunks.erase(it);
+            } else {
+                ++it;
             }
-            unloadedCoords.emplace_back(cx, cz);
-            DestroyChunkEntities(*it->second, ecsWorld);
-            it = dim.chunks.erase(it);
-        } else {
-            ++it;
+        }
+        if (!unloadedCoords.empty()) {
+            m_cacheEpoch = NextGlobalCacheEpoch();
         }
     }
-    if (!unloadedCoords.empty()) {
-        m_cacheEpoch = NextGlobalCacheEpoch();
+    for (auto& ev : evicted) {
+        if (!ev.bytes.empty()) {
+            EnqueueChunkAsyncSave(makePersistKey(ev.chunk->cx, ev.chunk->cz), makeChunkFilePath(ev.chunk->cx, ev.chunk->cz), std::move(ev.bytes));
+        }
+        DestroyChunkEntities(*ev.chunk, ecsWorld);
     }
     for (const IVec2& uc : unloadedCoords) {
         MarkChunkRingDirty(uc.x, uc.y);
@@ -2222,34 +2433,42 @@ void VoxelWorld::UpdateStreaming(
         candidates.resize(static_cast<std::size_t>(maxNewChunks));
     }
 
-    // 3. 优先从持久化内存写回缓存或磁盘恢复已修改区块，未存档区块走程序化生成
-    std::vector<VoxelChunk*> genPtrs;
-    std::vector<IVec2> newlyLoaded;
-    genPtrs.reserve(candidates.size());
-    newlyLoaded.reserve(candidates.size());
-    for (const Candidate& c : candidates) {
-        bool restored = false;
-        if (!m_persistenceDir.empty()) {
+    // 3. 优先从持久化内存写回缓存或磁盘恢复已修改区块，未存档区块走受保护的程序化生成
+    std::vector<std::vector<std::uint8_t>> candidateSavedBytes(candidates.size());
+    if (!persistDir.empty()) {
+        for (std::size_t ci = 0; ci < candidates.size(); ++ci) {
+            const Candidate& c = candidates[ci];
             std::vector<std::uint8_t> savedBytes;
             {
-                std::lock_guard<std::mutex> lock(m_persistMutex);
-                if (auto pit = m_pendingSavedChunks.find(makePersistKey(c.cx, c.cz)); pit != m_pendingSavedChunks.end()) {
-                    savedBytes = pit->second;
+                std::lock_guard<std::mutex> lock(m_persistState->mutex);
+                if (auto pit = m_persistState->pendingSavedChunks.find(makePersistKey(c.cx, c.cz));
+                    pit != m_persistState->pendingSavedChunks.end()) {
+                    savedBytes = pit->second.bytes;
                 }
             }
             if (savedBytes.empty()) {
                 std::uint32_t ver = 0;
                 (void)SaveSystem::LoadBinary(makeChunkFilePath(c.cx, c.cz), ver, savedBytes);
             }
-            if (!savedBytes.empty() && DeserializeChunkRle(savedBytes.data(), savedBytes.size(), nullptr, nullptr, true)) {
-                if (VoxelChunk* rch = GetChunk(c.cx, c.cz)) {
-                    rch->modifiedByUser = true;
-                }
-                restored = true;
-            }
+            candidateSavedBytes[ci] = std::move(savedBytes);
+        }
+    }
+
+    std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
+    std::vector<VoxelChunk*> genPtrs;
+    std::vector<IVec2> newlyLoaded;
+    genPtrs.reserve(candidates.size());
+    newlyLoaded.reserve(candidates.size());
+    for (std::size_t ci = 0; ci < candidates.size(); ++ci) {
+        const Candidate& c = candidates[ci];
+        bool restored = false;
+        const auto& savedBytes = candidateSavedBytes[ci];
+        if (!savedBytes.empty() &&
+            DeserializeChunkRleUnlocked(savedBytes.data(), savedBytes.size(), nullptr, nullptr, true, true)) {
+            restored = true;
         }
         if (!restored) {
-            VoxelChunk& ch = GetOrCreateChunk(c.cx, c.cz);
+            VoxelChunk& ch = GetOrCreateChunkUnlocked(c.cx, c.cz);
             ch.modifiedByUser = false;
             genPtrs.push_back(&ch);
         }
@@ -2266,7 +2485,7 @@ void VoxelWorld::UpdateStreaming(
         GenerateChunkTerrainInto(*genPtrs[0], seed);
     }
 
-    RecomputeLightingForBatch(newlyLoaded);
+    RecomputeLightingForBatchUnlocked(newlyLoaded);
     for (const IVec2& nl : newlyLoaded) {
         static constexpr int kOrtho[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
         for (const auto& d : kOrtho) {
@@ -2282,28 +2501,29 @@ bool VoxelWorld::HasChunk(int cx, int cz) const noexcept {
 }
 
 bool VoxelWorld::TryRestoreChunk(int cx, int cz) {
-    if (m_persistenceDir.empty()) return false;
-    const std::uint64_t dimBits = static_cast<std::uint64_t>(static_cast<std::uint32_t>(m_currentDimension));
-    const std::uint64_t cacheKey = (dimBits << 48) ^ PackChunkKey(cx, cz);
+    const ChunkPersistKey cacheKey{m_currentDimension, cx, cz};
+    std::string persistDir;
     std::vector<std::uint8_t> savedBytes;
     {
-        std::lock_guard<std::mutex> lock(m_persistMutex);
-        if (auto pit = m_pendingSavedChunks.find(cacheKey); pit != m_pendingSavedChunks.end()) {
-            savedBytes = pit->second;
+        std::lock_guard<std::mutex> lock(m_persistState->mutex);
+        persistDir = m_persistenceDir;
+        if (persistDir.empty()) return false;
+        if (auto pit = m_persistState->pendingSavedChunks.find(cacheKey); pit != m_persistState->pendingSavedChunks.end()) {
+            savedBytes = pit->second.bytes;
         }
     }
     if (savedBytes.empty()) {
-        const std::string filePath = m_persistenceDir + "/dim_" + std::to_string(m_currentDimension) +
+        const std::string filePath = persistDir + "/dim_" + std::to_string(m_currentDimension) +
                                      "/chunk_" + std::to_string(cx) + "_" + std::to_string(cz) + ".vchk";
         std::uint32_t ver = 0;
         (void)SaveSystem::LoadBinary(filePath, ver, savedBytes);
     }
-    if (!savedBytes.empty() && DeserializeChunkRle(savedBytes.data(), savedBytes.size(), nullptr, nullptr, true)) {
-        if (VoxelChunk* rch = GetChunk(cx, cz)) {
-            rch->modifiedByUser = true;
+    if (!savedBytes.empty()) {
+        std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
+        if (DeserializeChunkRleUnlocked(savedBytes.data(), savedBytes.size(), nullptr, nullptr, true, true)) {
+            RecomputeLightingForBatchUnlocked({IVec2(cx, cz)});
+            return true;
         }
-        RecomputeLightingForChunk(cx, cz);
-        return true;
     }
     return false;
 }
@@ -2316,47 +2536,58 @@ int VoxelWorld::UnloadDistantChunks(const Vec3& viewerPos, int unloadRadiusChunk
     unloadRadiusChunks = std::max(1, unloadRadiusChunks);
     auto& dim = CurrentDim();
 
-    auto makePersistKey = [&](int cx, int cz) noexcept -> std::uint64_t {
-        const std::uint64_t dimBits = static_cast<std::uint64_t>(static_cast<std::uint32_t>(m_currentDimension));
-        return (dimBits << 48) ^ PackChunkKey(cx, cz);
+    auto makePersistKey = [&](int cx, int cz) noexcept -> ChunkPersistKey {
+        return ChunkPersistKey{m_currentDimension, cx, cz};
     };
+    std::string persistDir;
+    {
+        std::lock_guard<std::mutex> lock(m_persistState->mutex);
+        persistDir = m_persistenceDir;
+    }
     auto makeChunkFilePath = [&](int cx, int cz) -> std::string {
-        return m_persistenceDir + "/dim_" + std::to_string(m_currentDimension) +
+        return persistDir + "/dim_" + std::to_string(m_currentDimension) +
                "/chunk_" + std::to_string(cx) + "_" + std::to_string(cz) + ".vchk";
     };
 
+    struct EvictedChunk {
+        std::unique_ptr<VoxelChunk> chunk;
+        std::vector<std::uint8_t> bytes;
+    };
     std::vector<IVec2> unloadedCoords;
-    for (auto it = dim.chunks.begin(); it != dim.chunks.end(); ) {
-        const int dx = std::abs(it->second->cx - center.x);
-        const int dz = std::abs(it->second->cz - center.y);
-        if (dx > unloadRadiusChunks || dz > unloadRadiusChunks) {
-            const int cx = it->second->cx;
-            const int cz = it->second->cz;
-            if (it->second->modifiedByUser && !m_persistenceDir.empty()) {
-                std::vector<std::uint8_t> bytes = SerializeChunkRle(cx, cz);
-                if (!bytes.empty()) {
-                    m_lastPersistenceBytes = bytes.size();
-                    std::lock_guard<std::mutex> lock(m_persistMutex);
-                    m_pendingSavedChunks[makePersistKey(cx, cz)] = bytes;
-                    m_pendingSaveFutures.erase(
-                        std::remove_if(m_pendingSaveFutures.begin(), m_pendingSaveFutures.end(),
-                            [](const std::future<Result>& f) {
-                                return !f.valid() || f.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-                            }),
-                        m_pendingSaveFutures.end()
-                    );
-                    m_pendingSaveFutures.push_back(SaveSystem::SaveBinaryAsync(makeChunkFilePath(cx, cz), 2u, std::move(bytes)));
+    std::vector<EvictedChunk> evicted;
+    {
+        std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
+        for (auto it = dim.chunks.begin(); it != dim.chunks.end(); ) {
+            const int dx = std::abs(it->second->cx - center.x);
+            const int dz = std::abs(it->second->cz - center.y);
+            if (dx > unloadRadiusChunks || dz > unloadRadiusChunks) {
+                const int cx = it->second->cx;
+                const int cz = it->second->cz;
+                std::vector<std::uint8_t> bytes;
+                if (it->second->modifiedByUser && !persistDir.empty()) {
+                    bytes = SerializeChunkRleDirect(*it->second);
+                    if (!bytes.empty()) {
+                        m_lastPersistenceBytes = bytes.size();
+                    }
                 }
+                unloadedCoords.emplace_back(cx, cz);
+                evicted.push_back({std::move(it->second), std::move(bytes)});
+                it = dim.chunks.erase(it);
+            } else {
+                ++it;
             }
-            unloadedCoords.emplace_back(cx, cz);
-            DestroyChunkEntities(*it->second, ecsWorld);
-            it = dim.chunks.erase(it);
-        } else {
-            ++it;
+        }
+        if (!unloadedCoords.empty()) {
+            m_cacheEpoch = NextGlobalCacheEpoch();
         }
     }
+    for (auto& ev : evicted) {
+        if (!ev.bytes.empty()) {
+            EnqueueChunkAsyncSave(makePersistKey(ev.chunk->cx, ev.chunk->cz), makeChunkFilePath(ev.chunk->cx, ev.chunk->cz), std::move(ev.bytes));
+        }
+        DestroyChunkEntities(*ev.chunk, ecsWorld);
+    }
     if (!unloadedCoords.empty()) {
-        m_cacheEpoch = NextGlobalCacheEpoch();
         for (const IVec2& uc : unloadedCoords) {
             MarkChunkRingDirty(uc.x, uc.y);
         }
@@ -3130,6 +3361,7 @@ void VoxelWorld::SetWorldOriginOffset(const Vec3& offset, World* ecsWorld) {
 }
 
 void VoxelWorld::SetWorldOriginOffsetD(const glm::dvec3& offset, World* ecsWorld) {
+    std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
     const glm::dvec3 delta = offset - m_worldOriginOffset;
     if (glm::length2(delta) < 1e-12) return;
     m_worldOriginOffset = offset;
@@ -3301,7 +3533,7 @@ void VoxelWorld::SyncToWorld(
         if (item.builtCollision) {
             ch.hasCollision = !collisionMesh.indices.empty();
         }
-        const bool hasCollision = ch.hasCollision || (assets.GetMesh(collisionKey) != nullptr);
+        const bool hasCollision = item.builtCollision ? ch.hasCollision : (ch.hasCollision || (assets.GetMesh(collisionKey) != nullptr));
         if (item.builtCollision && ch.hasCollision && !item.builtCompoundShape) {
             assets.RegisterMesh(collisionKey, std::move(collisionMesh));
         }
@@ -3449,6 +3681,11 @@ void VoxelWorld::SyncToWorld(
 
 VoxelRaycastHit VoxelWorld::Raycast(const Vec3& origin, const Vec3& direction, float maxDistance, bool hitLiquids) const {
     VoxelRaycastHit hit;
+    if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z) ||
+        !std::isfinite(direction.x) || !std::isfinite(direction.y) || !std::isfinite(direction.z) ||
+        !std::isfinite(maxDistance)) {
+        return hit;
+    }
     const float dirLen = glm::length(direction);
     if (dirLen < 1e-6f || maxDistance <= 0.0f) return hit;
     const Vec3 dir = direction / dirLen;
@@ -3462,6 +3699,9 @@ VoxelRaycastHit VoxelWorld::Raycast(const Vec3& origin, const Vec3& direction, f
     const int stepX = (dir.x > 0.0f) ? 1 : ((dir.x < 0.0f) ? -1 : 0);
     const int stepY = (dir.y > 0.0f) ? 1 : ((dir.y < 0.0f) ? -1 : 0);
     const int stepZ = (dir.z > 0.0f) ? 1 : ((dir.z < 0.0f) ? -1 : 0);
+    if (stepX < 0 && vOrigin.x == static_cast<double>(x)) --x;
+    if (stepY < 0 && vOrigin.y == static_cast<double>(y)) --y;
+    if (stepZ < 0 && vOrigin.z == static_cast<double>(z)) --z;
 
     constexpr float kInf = std::numeric_limits<float>::max();
     const float tDeltaX = (stepX != 0) ? std::fabs(1.0f / dir.x) : kInf;
@@ -3485,8 +3725,9 @@ VoxelRaycastHit VoxelWorld::Raycast(const Vec3& origin, const Vec3& direction, f
     int curCx = std::numeric_limits<int>::max();
     int curCz = std::numeric_limits<int>::max();
     const VoxelChunk* curCh = nullptr;
+    const int maxSteps = std::max(64, static_cast<int>(std::ceil(maxDistance * 4.0f)) + 16);
 
-    for (int iter = 0; iter < 1024; ++iter) {
+    for (int iter = 0; iter < maxSteps; ++iter) {
         if (y >= 0 && y < VoxelChunk::kSizeY) {
             const int cx = kFloorDiv(x, VoxelChunk::kSizeX);
             const int cz = kFloorDiv(z, VoxelChunk::kSizeZ);
@@ -3501,7 +3742,9 @@ VoxelRaycastHit VoxelWorld::Raycast(const Vec3& origin, const Vec3& direction, f
                 const BlockId id = curCh->GetBlock(lx, y, lz);
                 if (id != kBlockAir) {
                     const BlockDef* def = GetBlockDef(id);
-                    if (def && (def->solid || (hitLiquids && def->liquid) || def->shape == BlockShape::Torch || def->shape == BlockShape::CrossPlant)) {
+                    if (def && (def->solid || (hitLiquids && def->liquid) ||
+                                def->shape == BlockShape::Torch || def->shape == BlockShape::CrossPlant ||
+                                def->shape == BlockShape::FlatLayer || def->shape == BlockShape::CustomBox)) {
                         hit.hit = true;
                         hit.blockPos = IVec3(x, y, z);
                         hit.faceNormal = normal;
@@ -3730,48 +3973,71 @@ void VoxelWorld::UpdateRedstoneNetwork(int wx, int wy, int wz, std::vector<IVec3
         std::uint8_t power = 0;
     };
 
-    constexpr int kRadius = 24;
+    auto packPosKey = [](int x, int y, int z) noexcept -> std::uint64_t {
+        const std::uint64_t ux = static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) & 0x3FFFFFFULL;
+        const std::uint64_t uz = static_cast<std::uint64_t>(static_cast<std::uint32_t>(z)) & 0x3FFFFFFULL;
+        const std::uint64_t uy = static_cast<std::uint64_t>(static_cast<std::uint32_t>(y)) & 0xFFFu;
+        return (uy << 52) | (ux << 26) | uz;
+    };
+
+    // 1. 沿连通红石网络（线/导体/中继器/电源 + 相邻电源）做 BFS 重置，解除 24x8x24 硬边界截断
+    std::vector<IVec3> bfsQ;
+    std::unordered_set<std::uint64_t> visited;
+    bfsQ.reserve(64);
+    visited.reserve(128);
+    auto enqueueSeed = [&](int x, int y, int z) {
+        if (y < 0 || y >= VoxelChunk::kSizeY) return;
+        const BlockDef* def = GetBlockDef(GetBlock(x, y, z));
+        if (!def) return;
+        if (IsRedstoneTrackedBlock(def) || GetRedstonePower(x, y, z) > 0) {
+            if (visited.insert(packPosKey(x, y, z)).second) {
+                bfsQ.emplace_back(x, y, z);
+            }
+        }
+    };
+    if (visited.insert(packPosKey(wx, wy, wz)).second) {
+        bfsQ.emplace_back(wx, wy, wz);
+    }
+    for (const auto& d : kDirs) {
+        enqueueSeed(wx + d[0], wy + d[1], wz + d[2]);
+    }
+
+    constexpr std::size_t kMaxRedstoneComponentNodes = 4096u;
     std::vector<RsNode> q;
     std::vector<IVec3> affected;
     q.reserve(64);
     affected.reserve(64);
 
-    // 仅遍历半径内区块的红石元件索引，避免对 40,817 个空气格做哈希探测
-    const IVec2 cMin = WorldToChunk(wx - kRadius, wz - kRadius);
-    const IVec2 cMax = WorldToChunk(wx + kRadius, wz + kRadius);
-    for (int cz = cMin.y; cz <= cMax.y; ++cz) {
-        for (int cx = cMin.x; cx <= cMax.x; ++cx) {
-            VoxelChunk* ch = GetChunk(cx, cz);
-            if (!ch || ch->redstoneCells.empty()) continue;
-            const int baseX = ch->cx * VoxelChunk::kSizeX;
-            const int baseZ = ch->cz * VoxelChunk::kSizeZ;
-
-            for (std::uint32_t localIdx : ch->redstoneCells) {
-                const int lx = static_cast<int>(localIdx & 0x0Fu);
-                const int lz = static_cast<int>((localIdx >> 4) & 0x0Fu);
-                const int yy = static_cast<int>(localIdx >> 8);
-                const int xx = baseX + lx;
-                const int zz = baseZ + lz;
-                if (std::abs(xx - wx) > kRadius || std::abs(zz - wz) > kRadius || std::abs(yy - wy) > 8) continue;
-
-                const BlockDef* def = GetBlockDef(ch->GetBlock(lx, yy, lz));
-                if (!def) continue;
-
+    for (std::size_t head = 0; head < bfsQ.size() && bfsQ.size() < kMaxRedstoneComponentNodes; ++head) {
+        const IVec3 p = bfsQ[head];
+        const BlockId id = GetBlock(p.x, p.y, p.z);
+        const BlockDef* def = GetBlockDef(id);
+        const bool tracked = IsRedstoneTrackedBlock(def);
+        if (tracked) {
+            const IVec2 cc = WorldToChunk(p.x, p.z);
+            if (VoxelChunk* ch = GetChunk(cc.x, cc.y)) {
+                const int lx = kFloorMod(p.x, VoxelChunk::kSizeX);
+                const int lz = kFloorMod(p.z, VoxelChunk::kSizeZ);
                 if (def->isRedstonePowerSource) {
-                    const std::uint16_t m = ch->GetMeta(lx, yy, lz);
+                    const std::uint16_t m = ch->GetMeta(lx, p.y, lz);
                     const std::uint8_t emit = (m & 0x10u) ? 0 : 15;
-                    if (ch->GetRedstonePower(lx, yy, lz) != emit) {
-                        ch->SetRedstonePower(lx, yy, lz, emit);
-                        ch->MarkSectionDirty(yy);
-                        if (outChanged) outChanged->emplace_back(xx, yy, zz);
+                    if (ch->GetRedstonePower(lx, p.y, lz) != emit) {
+                        ch->SetRedstonePower(lx, p.y, lz, emit);
+                        ch->MarkSectionDirty(p.y);
+                        if (outChanged) outChanged->push_back(p);
                     }
-                    if (emit > 0) q.push_back({xx, yy, zz, emit});
-                } else if (def->isRedstoneWire || def->isRedstoneConductor || def->isRedstoneRepeater) {
-                    if (ch->GetRedstonePower(lx, yy, lz) != 0) {
-                        ch->SetRedstonePower(lx, yy, lz, 0);
-                        affected.emplace_back(xx, yy, zz);
+                    if (emit > 0) q.push_back({p.x, p.y, p.z, emit});
+                } else {
+                    if (ch->GetRedstonePower(lx, p.y, lz) != 0) {
+                        ch->SetRedstonePower(lx, p.y, lz, 0);
+                        affected.push_back(p);
                     }
                 }
+            }
+        }
+        if (tracked || (p.x == wx && p.y == wy && p.z == wz)) {
+            for (const auto& d : kDirs) {
+                enqueueSeed(p.x + d[0], p.y + d[1], p.z + d[2]);
             }
         }
     }
@@ -3797,11 +4063,18 @@ void VoxelWorld::UpdateRedstoneNetwork(int wx, int wy, int wz, std::vector<IVec3
             const std::uint16_t m = GetBlockMeta(cur.x, cur.y, cur.z);
             const int facing = static_cast<int>(m & 0x03u);
             constexpr int kFwd[4][2] = {{0, 1}, {-1, 0}, {0, -1}, {1, 0}};
-            const int fx = cur.x + kFwd[facing][0];
-            const int fz = cur.z + kFwd[facing][1];
+            const int dx = kFwd[facing][0];
+            const int dz = kFwd[facing][1];
+            const int fx = cur.x + dx;
+            const int fz = cur.z + dz;
             const BlockDef* fDef = GetBlockDef(GetBlock(fx, cur.y, fz));
-            if (fDef && (fDef->isRedstoneWire || fDef->isRedstoneConductor || fDef->isRedstoneRepeater)) {
-                if (GetRedstonePower(fx, cur.y, fz) < 15) {
+            if (fDef) {
+                bool canReceive = (fDef->isRedstoneWire || fDef->isRedstoneConductor);
+                if (fDef->isRedstoneRepeater) {
+                    const int fFacing = static_cast<int>(GetBlockMeta(fx, cur.y, fz) & 0x03u);
+                    canReceive = (dx == kFwd[fFacing][0] && dz == kFwd[fFacing][1]);
+                }
+                if (canReceive && GetRedstonePower(fx, cur.y, fz) < 15) {
                     setPower(fx, cur.y, fz, 15);
                     q.push_back({fx, cur.y, fz, 15});
                 }
@@ -4007,8 +4280,35 @@ void VoxelWorld::StampStructure(
 
         std::uint16_t rotatedMeta = cell.meta;
         const BlockDef* def = GetBlockDef(cell.blockId);
-        if (def && def->shape == BlockShape::Stair) {
-            rotatedMeta = static_cast<std::uint16_t>((cell.meta & ~0x03u) | ((cell.meta + rot) & 0x03u));
+        auto transformDirXZ = [&](int vx, int vz) -> IVec2 {
+            if (mirrorX) vx = -vx;
+            if (mirrorZ) vz = -vz;
+            if (rot == 1) return IVec2(-vz, vx);
+            if (rot == 2) return IVec2(-vx, -vz);
+            if (rot == 3) return IVec2(vz, -vx);
+            return IVec2(vx, vz);
+        };
+        if (def && (def->shape == BlockShape::Stair || def->isRedstoneRepeater)) {
+            constexpr int kFacingVec[4][2] = {{0, 1}, {-1, 0}, {0, -1}, {1, 0}};
+            const int f = static_cast<int>(cell.meta & 0x03u);
+            const IVec2 tv = transformDirXZ(kFacingVec[f][0], kFacingVec[f][1]);
+            int newF = f;
+            for (int cand = 0; cand < 4; ++cand) {
+                if (tv.x == kFacingVec[cand][0] && tv.y == kFacingVec[cand][1]) {
+                    newF = cand;
+                    break;
+                }
+            }
+            rotatedMeta = static_cast<std::uint16_t>((cell.meta & ~0x03u) | static_cast<std::uint16_t>(newF));
+        } else if (def && def->shape == BlockShape::Torch && cell.meta >= 1u && cell.meta <= 4u) {
+            constexpr int kTorchVec[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+            const IVec2 tv = transformDirXZ(kTorchVec[cell.meta - 1u][0], kTorchVec[cell.meta - 1u][1]);
+            for (int cand = 0; cand < 4; ++cand) {
+                if (tv.x == kTorchVec[cand][0] && tv.y == kTorchVec[cand][1]) {
+                    rotatedMeta = static_cast<std::uint16_t>(cand + 1);
+                    break;
+                }
+            }
         }
 
         const int wx = origin.x + rx;
@@ -4023,8 +4323,16 @@ void VoxelWorld::StampStructure(
 }
 
 std::vector<std::uint8_t> VoxelWorld::SerializeChunkRle(int cx, int cz) const {
+    std::shared_lock<std::shared_mutex> chunksLock(m_chunksMutex);
     const VoxelChunk* ch = GetChunk(cx, cz);
     if (!ch) return {};
+    return SerializeChunkRleDirect(*ch);
+}
+
+std::vector<std::uint8_t> VoxelWorld::SerializeChunkRleDirect(const VoxelChunk& chVal) const {
+    const VoxelChunk* ch = &chVal;
+    const int cx = ch->cx;
+    const int cz = ch->cz;
 
     std::vector<std::uint8_t> out;
     out.reserve(512);
@@ -4160,6 +4468,18 @@ bool VoxelWorld::DeserializeChunkRle(
     int* outCz,
     bool deferLighting
 ) {
+    std::unique_lock<std::shared_mutex> chunksLock(m_chunksMutex);
+    return DeserializeChunkRleUnlocked(data, size, outCx, outCz, deferLighting, false);
+}
+
+bool VoxelWorld::DeserializeChunkRleUnlocked(
+    const std::uint8_t* data,
+    std::size_t size,
+    int* outCx,
+    int* outCz,
+    bool deferLighting,
+    bool markModified
+) {
     if (!data || size < 14) return false;
     std::size_t offset = 0;
     std::size_t payloadEnd = size;
@@ -4269,6 +4589,7 @@ bool VoxelWorld::DeserializeChunkRle(
         if (flags & 4u) {
             std::uint32_t beCount = 0;
             if (!readPod(beCount)) return false;
+            if (beCount > (payloadEnd - offset) / 8u) return false;
             if (beCount > 0) {
                 tempChunk->blockEntities = std::make_unique<std::unordered_map<std::uint32_t, std::string>>();
                 tempChunk->blockEntities->reserve(beCount);
@@ -4276,7 +4597,7 @@ bool VoxelWorld::DeserializeChunkRle(
                     std::uint32_t idx = 0;
                     std::uint32_t len = 0;
                     if (!readPod(idx) || !readPod(len)) return false;
-                    if (offset + len > payloadEnd) return false;
+                    if (idx >= VoxelChunk::kVolume || len > (payloadEnd - offset)) return false;
                     (*tempChunk->blockEntities)[idx] = std::string(reinterpret_cast<const char*>(data + offset), len);
                     offset += len;
                 }
@@ -4285,6 +4606,7 @@ bool VoxelWorld::DeserializeChunkRle(
     }
 
     tempChunk->collisionDirty = true;
+    tempChunk->modifiedByUser = markModified;
     tempChunk->MarkAllSectionsDirty();
 
     auto& dim = CurrentDim();
@@ -4300,7 +4622,7 @@ bool VoxelWorld::DeserializeChunkRle(
     MarkChunkRingDirty(cx, cz);
 
     if (!deferLighting) {
-        RecomputeLightingForChunk(cx, cz);
+        RecomputeLightingForBatchUnlocked({IVec2(cx, cz)});
     }
     if (outCx) *outCx = cx;
     if (outCz) *outCz = cz;

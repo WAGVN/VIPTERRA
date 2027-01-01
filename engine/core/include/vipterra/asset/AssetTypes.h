@@ -110,6 +110,7 @@ struct ImageDataRGBA8 {
     int height = 0;
     std::vector<std::uint8_t> pixels; // width * height * 4
     bool srgb = true;
+    bool isNormalMap = false;
     std::vector<MipLevelData> prebuiltMips;
 
     bool IsValid() const noexcept {

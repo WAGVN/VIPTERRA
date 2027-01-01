@@ -13,9 +13,13 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <limits>
 #include <queue>
 #include <unordered_set>
+
+namespace fs = std::filesystem;
 
 namespace vipterra {
 namespace {
@@ -400,7 +404,7 @@ bool CookTextureToVtex(const ImageDataRGBA8& src, VtexFormat format, const std::
         }
     }
 
-    std::ofstream ofs(outPath, std::ios::binary | std::ios::trunc);
+    std::ofstream ofs(fs::u8path(outPath), std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) return false;
     VtexHeaderDisk hdr;
     hdr.width = static_cast<std::uint32_t>(src.width);
@@ -414,21 +418,47 @@ bool CookTextureToVtex(const ImageDataRGBA8& src, VtexFormat format, const std::
 }
 
 bool LoadVtexMipRange(const std::string& path, std::uint32_t minMipLevel, VtexAsset& outAsset) {
-    std::ifstream ifs(path, std::ios::binary);
+    std::ifstream ifs(fs::u8path(path), std::ios::binary);
     if (!ifs.is_open()) return false;
+    ifs.seekg(0, std::ios::end);
+    const std::streamoff endOff = ifs.tellg();
+    if (endOff <= static_cast<std::streamoff>(sizeof(VtexHeaderDisk))) return false;
+    const std::uint64_t fileSize = static_cast<std::uint64_t>(endOff);
+    ifs.seekg(0, std::ios::beg);
+
     VtexHeaderDisk hdr;
     ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
-    if (!ifs.good() || hdr.magic != kVtexMagic || hdr.mipCount == 0 || hdr.mipCount > 16) return false;
+    if (!ifs.good() || hdr.magic != kVtexMagic || hdr.mipCount == 0 || hdr.mipCount > 16 ||
+        hdr.width == 0 || hdr.height == 0 || hdr.width > 16384u || hdr.height > 16384u ||
+        hdr.format > static_cast<std::uint32_t>(VtexFormat::BC7_UNORM_SRGB)) {
+        return false;
+    }
+
+    const std::uint64_t dataStartInFile = sizeof(VtexHeaderDisk) + static_cast<std::uint64_t>(hdr.mipCount) * sizeof(VtexMipInfo);
+    if (dataStartInFile >= fileSize) return false;
+    const std::uint64_t payloadAvail = fileSize - dataStartInFile;
 
     std::vector<VtexMipInfo> allMips(hdr.mipCount);
     ifs.read(reinterpret_cast<char*>(allMips.data()), static_cast<std::streamsize>(hdr.mipCount * sizeof(VtexMipInfo)));
     if (!ifs.good()) return false;
 
+    for (std::uint32_t m = 0; m < hdr.mipCount; ++m) {
+        const auto& mip = allMips[m];
+        if (mip.width == 0 || mip.height == 0 || mip.byteSize == 0 ||
+            mip.offset > payloadAvail || mip.byteSize > payloadAvail - mip.offset) {
+            return false;
+        }
+        if (m > 0 && mip.offset < allMips[m - 1].offset + allMips[m - 1].byteSize) {
+            return false;
+        }
+    }
+
     const std::uint32_t startMip = std::min(minMipLevel, hdr.mipCount - 1u);
-    const std::uint64_t dataStartInFile = sizeof(VtexHeaderDisk) + hdr.mipCount * sizeof(VtexMipInfo);
     const std::uint64_t baseOffset = allMips[startMip].offset;
     const auto& lastMip = allMips.back();
-    const std::size_t readBytes = static_cast<std::size_t>((lastMip.offset + lastMip.byteSize) - baseOffset);
+    const std::uint64_t totalEnd = lastMip.offset + lastMip.byteSize;
+    if (totalEnd < baseOffset || totalEnd - baseOffset > 512ull * 1024ull * 1024ull) return false;
+    const std::size_t readBytes = static_cast<std::size_t>(totalEnd - baseOffset);
 
     outAsset.format = static_cast<VtexFormat>(hdr.format);
     outAsset.width = allMips[startMip].width;
@@ -754,6 +784,19 @@ bool CookMeshToVmesh(const MeshData& src, const std::string& outPath, const std:
     const Vec3 bMin = baseMesh.bounds.min;
     const Vec3 bExt = glm::max(baseMesh.bounds.max - baseMesh.bounds.min, Vec3(1e-4f));
 
+    Vec2 uvMin(std::numeric_limits<float>::max());
+    Vec2 uvMax(std::numeric_limits<float>::lowest());
+    for (const auto& m : lods) {
+        for (const auto& v : m.vertices) {
+            uvMin = glm::min(uvMin, v.texCoord);
+            uvMax = glm::max(uvMax, v.texCoord);
+        }
+    }
+    if (uvMin.x > uvMax.x) { uvMin = Vec2(0.0f); uvMax = Vec2(1.0f); }
+    const bool useUvBoundsV2 = (uvMin.x < 0.0f || uvMin.y < 0.0f || uvMax.x > 1.0f || uvMax.y > 1.0f);
+    const Vec2 encUvMin = useUvBoundsV2 ? uvMin : Vec2(0.0f);
+    const Vec2 encUvExt = useUvBoundsV2 ? glm::max(uvMax - uvMin, Vec2(1e-4f)) : Vec2(1.0f);
+
     std::vector<VmshLodDescDisk> descs(lods.size());
     std::vector<std::uint8_t> blob;
     for (std::size_t i = 0; i < lods.size(); ++i) {
@@ -774,7 +817,7 @@ bool CookMeshToVmesh(const MeshData& src, const std::string& outPath, const std:
             const auto oct = EncodeOctNormal(m.vertices[k].normal);
             qv[k].octNorm[0] = oct[0];
             qv[k].octNorm[1] = oct[1];
-            const Vec2 uv = glm::clamp(m.vertices[k].texCoord, Vec2(0.0f), Vec2(1.0f));
+            const Vec2 uv = glm::clamp((m.vertices[k].texCoord - encUvMin) / encUvExt, Vec2(0.0f), Vec2(1.0f));
             qv[k].uv[0] = static_cast<std::uint16_t>(std::lround(uv.x * 65535.0f));
             qv[k].uv[1] = static_cast<std::uint16_t>(std::lround(uv.y * 65535.0f));
         }
@@ -782,40 +825,83 @@ bool CookMeshToVmesh(const MeshData& src, const std::string& outPath, const std:
         std::memcpy(blob.data() + descs[i].indexOffset, m.indices.data(), iBytes);
     }
 
-    std::ofstream ofs(outPath, std::ios::binary | std::ios::trunc);
+    std::ofstream ofs(fs::u8path(outPath), std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) return false;
     VmshHeaderDisk hdr;
+    hdr.version = useUvBoundsV2 ? 2u : 1u;
     hdr.minBounds[0] = bMin.x; hdr.minBounds[1] = bMin.y; hdr.minBounds[2] = bMin.z;
     hdr.maxBounds[0] = baseMesh.bounds.max.x; hdr.maxBounds[1] = baseMesh.bounds.max.y; hdr.maxBounds[2] = baseMesh.bounds.max.z;
     hdr.lodCount = static_cast<std::uint32_t>(lods.size());
     ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    if (hdr.version == 2u) {
+        const float uvRange[4] = {encUvMin.x, encUvMin.y, encUvExt.x, encUvExt.y};
+        ofs.write(reinterpret_cast<const char*>(uvRange), sizeof(uvRange));
+    }
     ofs.write(reinterpret_cast<const char*>(descs.data()), static_cast<std::streamsize>(descs.size() * sizeof(VmshLodDescDisk)));
     ofs.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
     return ofs.good();
 }
 
 bool LoadVmeshLod(const std::string& path, std::uint32_t lodLevel, MeshData& outMesh, std::uint32_t* outTotalLods) {
-    std::ifstream ifs(path, std::ios::binary);
+    std::ifstream ifs(fs::u8path(path), std::ios::binary);
     if (!ifs.is_open()) return false;
+    ifs.seekg(0, std::ios::end);
+    const std::streamoff endOff = ifs.tellg();
+    if (endOff <= static_cast<std::streamoff>(sizeof(VmshHeaderDisk))) return false;
+    const std::uint64_t fileSize = static_cast<std::uint64_t>(endOff);
+    ifs.seekg(0, std::ios::beg);
+
     VmshHeaderDisk hdr;
     ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
-    if (!ifs.good() || hdr.magic != kVmshMagic || hdr.lodCount == 0 || hdr.lodCount > 16) return false;
+    if (!ifs.good() || hdr.magic != kVmshMagic || hdr.lodCount == 0 || hdr.lodCount > 16 ||
+        (hdr.version != 1u && hdr.version != 2u)) {
+        return false;
+    }
     if (outTotalLods) *outTotalLods = hdr.lodCount;
     if (lodLevel >= hdr.lodCount) return false;
+
+    Vec2 uvMin(0.0f);
+    Vec2 uvExt(1.0f);
+    std::uint64_t extraHdrBytes = 0u;
+    if (hdr.version == 2u) {
+        float uvRange[4]{0.0f, 0.0f, 1.0f, 1.0f};
+        ifs.read(reinterpret_cast<char*>(uvRange), sizeof(uvRange));
+        if (!ifs.good()) return false;
+        uvMin = Vec2(uvRange[0], uvRange[1]);
+        uvExt = Vec2(uvRange[2], uvRange[3]);
+        extraHdrBytes = sizeof(uvRange);
+    }
+
+    const std::uint64_t dataStart = sizeof(VmshHeaderDisk) + extraHdrBytes +
+                                    static_cast<std::uint64_t>(hdr.lodCount) * sizeof(VmshLodDescDisk);
+    if (dataStart > fileSize) return false;
+    const std::uint64_t payloadAvail = fileSize - dataStart;
 
     std::vector<VmshLodDescDisk> descs(hdr.lodCount);
     ifs.read(reinterpret_cast<char*>(descs.data()), static_cast<std::streamsize>(hdr.lodCount * sizeof(VmshLodDescDisk)));
     if (!ifs.good()) return false;
 
     const auto& d = descs[lodLevel];
-    const std::uint64_t dataStart = sizeof(VmshHeaderDisk) + hdr.lodCount * sizeof(VmshLodDescDisk);
+    if (d.vertexCount == 0 || d.indexCount == 0 || d.vertexCount > 10000000u || d.indexCount > 30000000u) {
+        return false;
+    }
+    const std::uint64_t vBytes = static_cast<std::uint64_t>(d.vertexCount) * sizeof(VmshQuantizedVertex);
+    const std::uint64_t iBytes = static_cast<std::uint64_t>(d.indexCount) * sizeof(std::uint32_t);
+    if (d.vertexOffset > payloadAvail || vBytes > payloadAvail - d.vertexOffset ||
+        d.indexOffset > payloadAvail || iBytes > payloadAvail - d.indexOffset) {
+        return false;
+    }
+
     std::vector<VmshQuantizedVertex> qv(d.vertexCount);
     ifs.seekg(static_cast<std::streamoff>(dataStart + d.vertexOffset), std::ios::beg);
-    ifs.read(reinterpret_cast<char*>(qv.data()), static_cast<std::streamsize>(d.vertexCount * sizeof(VmshQuantizedVertex)));
+    ifs.read(reinterpret_cast<char*>(qv.data()), static_cast<std::streamsize>(vBytes));
     outMesh.indices.resize(d.indexCount);
     ifs.seekg(static_cast<std::streamoff>(dataStart + d.indexOffset), std::ios::beg);
-    ifs.read(reinterpret_cast<char*>(outMesh.indices.data()), static_cast<std::streamsize>(d.indexCount * sizeof(std::uint32_t)));
+    ifs.read(reinterpret_cast<char*>(outMesh.indices.data()), static_cast<std::streamsize>(iBytes));
     if (!ifs.good()) return false;
+    for (std::uint32_t idx : outMesh.indices) {
+        if (idx >= d.vertexCount) return false;
+    }
 
     const Vec3 bMin(hdr.minBounds[0], hdr.minBounds[1], hdr.minBounds[2]);
     const Vec3 bMax(hdr.maxBounds[0], hdr.maxBounds[1], hdr.maxBounds[2]);
@@ -829,10 +915,10 @@ bool LoadVmeshLod(const std::string& path, std::uint32_t lodLevel, MeshData& out
             static_cast<float>(qv[i].pos[2]) / 65535.0f
         ) * bExt;
         dst.normal = DecodeOctNormal(qv[i].octNorm);
-        dst.texCoord = Vec2(
+        dst.texCoord = uvMin + Vec2(
             static_cast<float>(qv[i].uv[0]) / 65535.0f,
             static_cast<float>(qv[i].uv[1]) / 65535.0f
-        );
+        ) * uvExt;
         dst.tangent = Vec4(1.0f, 0.0f, 0.0f, 1.0f);
         dst.color = Vec4(1.0f);
     }
@@ -841,7 +927,7 @@ bool LoadVmeshLod(const std::string& path, std::uint32_t lodLevel, MeshData& out
 }
 
 std::uint64_t AssetDependencyGraph::ComputeFileHash(const std::string& path) {
-    std::ifstream ifs(path, std::ios::binary);
+    std::ifstream ifs(fs::u8path(path), std::ios::binary);
     if (!ifs.is_open()) return 0;
     std::uint64_t h = 14695981039346656037ULL;
     char buf[4096];
@@ -896,14 +982,14 @@ bool AssetDependencyGraph::SaveJson(const std::string& path) const {
         arr.push_back({{"source", e.sourcePath}, {"cooked", e.cookedPath}, {"hash", e.lastCookedHash}});
     }
     nlohmann::json root{{"version", 1}, {"entries", std::move(arr)}};
-    std::ofstream ofs(path, std::ios::trunc);
+    std::ofstream ofs(fs::u8path(path), std::ios::trunc);
     if (!ofs.is_open()) return false;
     ofs << root.dump(2);
     return ofs.good();
 }
 
 bool AssetDependencyGraph::LoadJson(const std::string& path) {
-    std::ifstream ifs(path);
+    std::ifstream ifs(fs::u8path(path));
     if (!ifs.is_open()) return false;
     try {
         nlohmann::json root;

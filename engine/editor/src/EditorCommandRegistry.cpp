@@ -12,6 +12,9 @@
 #include "vipterra/runtime/EngineApp.h"
 #include "vipterra/runtime/ProjectConfig.h"
 
+#include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <filesystem>
 #include <stdexcept>
 
@@ -37,6 +40,52 @@ Vec3 ReadVec3Param(const Json& j, const char* key, const Vec3& def = Vec3(0.0f))
         return Vec3(j[key][0].get<float>(), j[key][1].get<float>(), j[key][2].get<float>());
     }
     return def;
+}
+
+bool IsFiniteVec3(const Vec3& v) noexcept {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+Mat4 ComputeParentWorldMatrix(const World& world, Entity e) {
+    const Entity parent = world.GetParent(e);
+    if (world.IsAlive(parent)) {
+        if (const auto* pTf = world.GetComponent<TransformComponent>(parent)) {
+            return pTf->worldMatrix;
+        }
+    }
+    return Mat4(1.0f);
+}
+
+struct SimpleTransformSnapshot {
+    Vec3 position{0.0f};
+    Quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
+    Vec3 scale{1.0f};
+};
+
+bool IsSafeProjectDirName(const std::string& name) {
+    if (name.empty() || name == "." || name == "..") return false;
+    for (unsigned char uc : name) {
+        if (uc < 0x20u || uc == 0x7Fu ||
+            uc == '/' || uc == '\\' || uc == ':' || uc == '*' ||
+            uc == '?' || uc == '"' || uc == '<' || uc == '>' || uc == '|') {
+            return false;
+        }
+    }
+    if (name.back() == ' ' || name.back() == '.') return false;
+    std::string upper;
+    upper.reserve(name.size());
+    for (unsigned char uc : name) {
+        upper.push_back(static_cast<char>(std::toupper(uc)));
+    }
+    static const char* kReserved[] = {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+    };
+    for (const char* r : kReserved) {
+        if (upper == r) return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -77,6 +126,13 @@ Json EditorCommandRegistry::Execute(const std::string& method, const Json& param
 
 Json EditorCommandRegistry::HandleJsonRpc(const Json& request) {
     if (request.is_array()) {
+        if (request.empty()) {
+            return {
+                {"jsonrpc", "2.0"},
+                {"id", nullptr},
+                {"error", {{"code", -32600}, {"message", "Invalid JSON-RPC Request: empty batch"}}}
+            };
+        }
         Json batch = Json::array();
         for (const auto& item : request) {
             batch.push_back(HandleJsonRpc(item));
@@ -94,7 +150,14 @@ Json EditorCommandRegistry::HandleJsonRpc(const Json& request) {
 
     const Json id = request.contains("id") ? request["id"] : Json(nullptr);
     const std::string method = request["method"].get<std::string>();
-    const Json params = request.contains("params") ? request["params"] : Json::object();
+    if (request.contains("params") && !request["params"].is_object() && !request["params"].is_null()) {
+        return {
+            {"jsonrpc", "2.0"},
+            {"id", id},
+            {"error", {{"code", -32602}, {"message", "Invalid params: expected object or null"}}}
+        };
+    }
+    const Json params = (request.contains("params") && request["params"].is_object()) ? request["params"] : Json::object();
 
     if (!HasCommand(method)) {
         return {
@@ -168,6 +231,7 @@ void EditorCommandRegistry::RegisterDefaults(const EditorStateRefs& refs) {
             if (!r.ok) throw std::runtime_error(r.message);
             app->SetActiveScenePath(path);
             if (refs.selectedEntity) *refs.selectedEntity = Entity::Null();
+            if (refs.undoStack) refs.undoStack->Clear();
             return { {"path", path}, {"entityCount", app->GetWorld().GetAliveEntities().size()} };
         }
     });
@@ -212,7 +276,10 @@ void EditorCommandRegistry::RegisterDefaults(const EditorStateRefs& refs) {
             const std::string name = p.value("name", "Entity");
             Entity e = app->GetWorld().CreateEntity(name);
             if (p.contains("position")) {
-                app->GetWorld().GetComponent<TransformComponent>(e)->position = ReadVec3Param(p, "position");
+                if (auto* tf = app->GetWorld().GetComponent<TransformComponent>(e)) {
+                    tf->position = ReadVec3Param(p, "position");
+                    tf->InvalidateLocalCache();
+                }
             }
             if (p.contains("parent") && p["parent"].is_string()) {
                 Entity par = app->GetWorld().FindEntityByName(p["parent"].get<std::string>());
@@ -362,7 +429,10 @@ void EditorCommandRegistry::RegisterDefaults(const EditorStateRefs& refs) {
             const Entity root = app->GetAssets().ImportGltfIntoWorld(app->GetWorld(), path, name, &err);
             if (!app->GetWorld().IsAlive(root)) throw std::runtime_error("导入 glTF 失败: " + err);
             if (p.contains("position")) {
-                app->GetWorld().GetComponent<TransformComponent>(root)->position = ReadVec3Param(p, "position");
+                if (auto* tf = app->GetWorld().GetComponent<TransformComponent>(root)) {
+                    tf->position = ReadVec3Param(p, "position");
+                    tf->InvalidateLocalCache();
+                }
             }
             TransformSystem::UpdateAll(app->GetWorld());
             return SceneSerializer::SerializeEntity(app->GetWorld(), root);
@@ -391,9 +461,13 @@ void EditorCommandRegistry::RegisterDefaults(const EditorStateRefs& refs) {
             if (p.contains("drawSkybox")) s.drawSkybox = p["drawSkybox"].get<bool>();
             if (p.contains("drawGrid")) s.drawGrid = p["drawGrid"].get<bool>();
             if (p.contains("drawColliders")) s.drawColliders = p["drawColliders"].get<bool>();
-            if (p.contains("exposure")) s.exposure = p["exposure"].get<float>();
-            if (p.contains("ssaoStrength")) s.ssaoStrength = p["ssaoStrength"].get<float>();
-            if (p.contains("tonemapMode")) s.tonemapMode = static_cast<TonemapMode>(p["tonemapMode"].get<int>());
+            if (p.contains("exposure")) s.exposure = std::clamp(p["exposure"].get<float>(), 0.05f, 16.0f);
+            if (p.contains("ssaoStrength")) s.ssaoStrength = std::clamp(p["ssaoStrength"].get<float>(), 0.0f, 4.0f);
+            if (p.contains("tonemapMode")) {
+                const int tm = p["tonemapMode"].get<int>();
+                if (tm < 0 || tm > 2) throw std::invalid_argument("tonemapMode 必须在 [0, 2] 范围内");
+                s.tonemapMode = static_cast<TonemapMode>(tm);
+            }
             return { {"exposure", s.exposure}, {"ssao", s.enableSSAO}, {"shadows", s.enableShadows} };
         }
     });
@@ -404,8 +478,10 @@ void EditorCommandRegistry::RegisterDefaults(const EditorStateRefs& refs) {
             const std::string path = p.at("path").get<std::string>();
             DebugDraw dbg;
             if (refs.gizmo && refs.selectedEntity && app->GetWorld().IsAlive(*refs.selectedEntity)) {
-                const Vec3 camPos = (refs.editorCamera && refs.editorCamera->enabled) ? refs.editorCamera->position : Vec3(0, 3, 6);
-                refs.gizmo->Draw(dbg, *app->GetWorld().GetComponent<TransformComponent>(*refs.selectedEntity), camPos);
+                if (const auto* selTf = app->GetWorld().GetComponent<TransformComponent>(*refs.selectedEntity)) {
+                    const Vec3 camPos = (refs.editorCamera && refs.editorCamera->enabled) ? refs.editorCamera->position : Vec3(0, 3, 6);
+                    refs.gizmo->Draw(dbg, *selTf, camPos, ComputeParentWorldMatrix(app->GetWorld(), *refs.selectedEntity));
+                }
             }
             app->GetRenderer().RenderScene(app->GetWorld(), (refs.editorCamera && refs.editorCamera->enabled) ? refs.editorCamera : nullptr, &dbg);
             if (!app->GetRenderer().CaptureViewportToPng(path)) {
@@ -421,13 +497,26 @@ void EditorCommandRegistry::RegisterDefaults(const EditorStateRefs& refs) {
             if (!refs.editorCamera) return { {"applied", false} };
             const Vec3 pos = ReadVec3Param(p, "position", Vec3(0, 3, 6));
             const Vec3 tgt = ReadVec3Param(p, "target", Vec3(0, 0.5f, 0));
-            const float fov = p.value("fov", 60.0f);
+            if (!IsFiniteVec3(pos) || !IsFiniteVec3(tgt)) {
+                throw std::invalid_argument("camera position/target 必须为有限浮点数");
+            }
+            const Vec3 diff = tgt - pos;
+            if (glm::length2(diff) <= 1e-8f) {
+                throw std::invalid_argument("camera position 与 target 不能重合");
+            }
+            const Vec3 dir = glm::normalize(diff);
+            const Vec3 up = (std::fabs(glm::dot(dir, Vec3(0, 1, 0))) > 0.999f) ? Vec3(0, 0, 1) : Vec3(0, 1, 0);
+            const float rawFov = p.value("fov", 60.0f);
+            const float fov = std::isfinite(rawFov) ? std::clamp(rawFov, 10.0f, 160.0f) : 60.0f;
             const float aspect = static_cast<float>(app->GetRenderer().GetStats().viewportWidth > 0 ? app->GetRenderer().GetStats().viewportWidth : 1280)
                                / static_cast<float>(app->GetRenderer().GetStats().viewportHeight > 0 ? app->GetRenderer().GetStats().viewportHeight : 720);
             refs.editorCamera->enabled = true;
             refs.editorCamera->position = pos;
-            refs.editorCamera->view = glm::lookAtRH(pos, tgt, Vec3(0, 1, 0));
+            refs.editorCamera->view = glm::lookAtRH(pos, tgt, up);
             refs.editorCamera->proj = SceneRenderer::BuildVulkanPerspective(fov, aspect, 0.1f, 500.0f);
+            if (refs.editorCamPos) *refs.editorCamPos = pos;
+            if (refs.editorCamPitch) *refs.editorCamPitch = glm::degrees(std::asin(std::clamp(dir.y, -1.0f, 1.0f)));
+            if (refs.editorCamYaw) *refs.editorCamYaw = glm::degrees(std::atan2(dir.z, dir.x));
             return { {"applied", true} };
         }
     });
@@ -454,7 +543,8 @@ void EditorCommandRegistry::RegisterDefaults(const EditorStateRefs& refs) {
             const Entity e = ResolveTargetEntity(app->GetWorld(), p);
             if (!app->GetWorld().IsAlive(e)) throw std::runtime_error("目标实体不存在");
             if (refs.selectedEntity) *refs.selectedEntity = e;
-            return { {"selected", true}, {"name", app->GetWorld().GetComponent<TagComponent>(e)->name} };
+            const auto* tag = app->GetWorld().GetComponent<TagComponent>(e);
+            return { {"selected", true}, {"name", tag ? tag->name : ""} };
         }
     });
     Register({
@@ -464,7 +554,8 @@ void EditorCommandRegistry::RegisterDefaults(const EditorStateRefs& refs) {
             const Entity e = ResolveTargetEntity(app->GetWorld(), p);
             if (!app->GetWorld().IsAlive(e)) throw std::runtime_error("目标实体不存在");
             auto* tf = app->GetWorld().GetComponent<TransformComponent>(e);
-            const TransformComponent before = *tf;
+            if (!tf) throw std::runtime_error("目标实体缺少 TransformComponent");
+            const SimpleTransformSnapshot before{ tf->position, tf->rotation, tf->scale };
             GizmoMode mode = refs.gizmo ? refs.gizmo->GetMode() : GizmoMode::Translate;
             if (p.contains("mode")) {
                 const std::string m = p["mode"].get<std::string>();
@@ -473,16 +564,31 @@ void EditorCommandRegistry::RegisterDefaults(const EditorStateRefs& refs) {
                 else mode = GizmoMode::Translate;
             }
             const Vec3 delta = ReadVec3Param(p, "delta");
-            TransformGizmo::ApplyDelta(*tf, mode, refs.gizmo ? refs.gizmo->GetSpace() : GizmoSpace::World, delta);
-            const TransformComponent after = *tf;
+            const Mat4 parentWorld = ComputeParentWorldMatrix(app->GetWorld(), e);
+            TransformGizmo::ApplyDelta(*tf, mode, refs.gizmo ? refs.gizmo->GetSpace() : GizmoSpace::World, delta, parentWorld);
+            const SimpleTransformSnapshot after{ tf->position, tf->rotation, tf->scale };
+            const auto* tag = app->GetWorld().GetComponent<TagComponent>(e);
+            const Uuid targetUuid = tag ? tag->uuid : Uuid{};
             if (refs.undoStack) {
+                auto applySnap = [app, e, targetUuid](const SimpleTransformSnapshot& snap) {
+                    auto& w = app->GetWorld();
+                    Entity target = targetUuid.IsValid() ? w.FindEntityByUuid(targetUuid) : e;
+                    if (!w.IsAlive(target)) return;
+                    if (auto* t = w.GetComponent<TransformComponent>(target)) {
+                        t->position = snap.position;
+                        t->rotation = snap.rotation;
+                        t->scale = snap.scale;
+                        t->InvalidateLocalCache();
+                        TransformSystem::UpdateSubtree(w, target);
+                    }
+                };
                 refs.undoStack->Push({
                     "Gizmo Delta",
-                    [app, e, before]() { if (app->GetWorld().IsAlive(e)) *app->GetWorld().GetComponent<TransformComponent>(e) = before; },
-                    [app, e, after]()  { if (app->GetWorld().IsAlive(e)) *app->GetWorld().GetComponent<TransformComponent>(e) = after; }
+                    [applySnap, before]() { applySnap(before); },
+                    [applySnap, after]()  { applySnap(after); }
                 });
             }
-            TransformSystem::UpdateAll(app->GetWorld());
+            TransformSystem::UpdateSubtree(app->GetWorld(), e);
             return SceneSerializer::SerializeComponentJson(app->GetWorld(), e, "Transform");
         }
     });
@@ -554,24 +660,33 @@ void EditorCommandRegistry::RegisterDefaults(const EditorStateRefs& refs) {
     // -------------------------------------------------------------------------
     Register({
         "sim.play", "启动游戏仿真（保存场景快照）", Json::object(),
-        [app](const Json&) -> Json {
+        [app, refs](const Json&) -> Json {
             app->CapturePlayModeSnapshot();
             app->SetSimulationRunning(true);
+            if (refs.isPlaying) *refs.isPlaying = true;
+            if (refs.isPaused) *refs.isPaused = false;
             return { {"playing", true} };
         }
     });
     Register({
         "sim.pause", "暂停游戏仿真", Json::object(),
-        [app](const Json&) -> Json {
+        [app, refs](const Json&) -> Json {
             app->SetSimulationRunning(false);
+            if (refs.isPaused) *refs.isPaused = true;
             return { {"paused", true} };
         }
     });
     Register({
         "sim.stop", "停止仿真并恢复快照", Json::object(),
-        [app](const Json&) -> Json {
+        [app, refs](const Json&) -> Json {
             app->SetSimulationRunning(false);
             app->RestorePlayModeSnapshot();
+            if (refs.isPlaying) *refs.isPlaying = false;
+            if (refs.isPaused) *refs.isPaused = false;
+            if (refs.undoStack) refs.undoStack->Clear();
+            if (refs.selectedEntity && !app->GetWorld().IsAlive(*refs.selectedEntity)) {
+                *refs.selectedEntity = Entity::Null();
+            }
             return { {"stopped", true} };
         }
     });
@@ -579,8 +694,9 @@ void EditorCommandRegistry::RegisterDefaults(const EditorStateRefs& refs) {
         "sim.step", "确定性推进指定帧数（物理 + Lua + 音频）",
         { {"frames", "int"}, {"dt", "number?"} },
         [app](const Json& p) -> Json {
-            const int frames = std::max(1, p.value("frames", 1));
-            const float dt = p.value("dt", 1.0f / 60.0f);
+            const int frames = std::clamp(p.value("frames", 1), 1, 10000);
+            const float rawDt = p.value("dt", 1.0f / 60.0f);
+            const float dt = std::isfinite(rawDt) ? std::clamp(rawDt, 1e-4f, 0.25f) : (1.0f / 60.0f);
             app->GetScripts().SyncScripts();
             for (int i = 0; i < frames; ++i) {
                 app->GetPhysics().Step(app->GetWorld(), dt);
@@ -629,6 +745,9 @@ void EditorCommandRegistry::RegisterDefaults(const EditorStateRefs& refs) {
         { {"name", "string"}, {"baseDir", "string?"} },
         [](const Json& p) -> Json {
             const std::string name = p.at("name").get<std::string>();
+            if (!IsSafeProjectDirName(name)) {
+                throw std::invalid_argument("非法的游戏工程名称（禁止路径穿越、分隔符或系统保留名）: " + name);
+            }
             const std::string base = p.value("baseDir", FileSystem::NormalizePath(FileSystem::GetEngineRoot() + "/../games"));
             const std::filesystem::path projRoot = std::filesystem::u8path(base) / std::filesystem::u8path(name);
             static const char* kDirs[] = {

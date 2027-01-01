@@ -52,7 +52,7 @@ function(vipterra_configure_target TARGET_NAME)
             /wd4324         # 允许因对齐产生的填充提示
         )
         if(VIPTERRA_RELEASE_PDB)
-            target_compile_options(${TARGET_NAME} PRIVATE $<$<CONFIG:Release>:/Zi>)
+            target_compile_options(${TARGET_NAME} PRIVATE $<$<CONFIG:Release>:/Zi /FS>)
             get_target_property(_target_type ${TARGET_NAME} TYPE)
             if(_target_type STREQUAL "EXECUTABLE" OR _target_type STREQUAL "SHARED_LIBRARY")
                 target_link_options(${TARGET_NAME} PRIVATE $<$<CONFIG:Release>:/DEBUG /OPT:REF /OPT:ICF>)

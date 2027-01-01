@@ -32,15 +32,22 @@ layout(std430, set = 0, binding = 3) writeonly buffer ClusterLightIndices {
     uint clusterIndices[];
 };
 
-vec3 ScreenToViewRay(vec2 uv) {
-    vec4 clip = vec4(uv * 2.0 - 1.0, 1.0, 1.0);
+vec3 ClipToView(vec2 uv, float ndcZ) {
+    // NVRHI Vulkan 负视口：屏幕顶部 uv.y=0 对应 ndc.y=+1，底部 uv.y=1 对应 ndc.y=-1
+    vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, ndcZ, 1.0);
     vec4 view = ubo.invProj * clip;
-    return view.xyz / max(abs(view.w), 1e-5);
+    return view.xyz / (abs(view.w) > 1e-6 ? view.w : 1e-6);
 }
 
-vec3 IntersectZPlane(vec3 ray, float negViewZ) {
-    float t = negViewZ / max(-ray.z, 1e-4);
-    return ray * t;
+void IntersectClusterSegment(vec2 uv, float zNear, float zFar, out vec3 outNear, out vec3 outFar) {
+    vec3 pNearClip = ClipToView(uv, 0.0);
+    vec3 pFarClip  = ClipToView(uv, 1.0);
+    float dz = pFarClip.z - pNearClip.z;
+    float invDz = (abs(dz) > 1e-6) ? (1.0 / dz) : -1.0;
+    float tNear = (-zNear - pNearClip.z) * invDz;
+    float tFar  = (-zFar  - pNearClip.z) * invDz;
+    outNear = mix(pNearClip, pFarClip, tNear);
+    outFar  = mix(pNearClip, pFarClip, tFar);
 }
 
 void main() {
@@ -61,19 +68,11 @@ void main() {
     vec2 uvMin = vec2(float(cx) / 16.0, float(cy) / 9.0);
     vec2 uvMax = vec2(float(cx + 1u) / 16.0, float(cy + 1u) / 9.0);
 
-    vec3 r00 = ScreenToViewRay(vec2(uvMin.x, uvMin.y));
-    vec3 r10 = ScreenToViewRay(vec2(uvMax.x, uvMin.y));
-    vec3 r01 = ScreenToViewRay(vec2(uvMin.x, uvMax.y));
-    vec3 r11 = ScreenToViewRay(vec2(uvMax.x, uvMax.y));
-
-    vec3 p0 = IntersectZPlane(r00, zNear);
-    vec3 p1 = IntersectZPlane(r10, zNear);
-    vec3 p2 = IntersectZPlane(r01, zNear);
-    vec3 p3 = IntersectZPlane(r11, zNear);
-    vec3 p4 = IntersectZPlane(r00, zFar);
-    vec3 p5 = IntersectZPlane(r10, zFar);
-    vec3 p6 = IntersectZPlane(r01, zFar);
-    vec3 p7 = IntersectZPlane(r11, zFar);
+    vec3 p0, p1, p2, p3, p4, p5, p6, p7;
+    IntersectClusterSegment(vec2(uvMin.x, uvMin.y), zNear, zFar, p0, p4);
+    IntersectClusterSegment(vec2(uvMax.x, uvMin.y), zNear, zFar, p1, p5);
+    IntersectClusterSegment(vec2(uvMin.x, uvMax.y), zNear, zFar, p2, p6);
+    IntersectClusterSegment(vec2(uvMax.x, uvMax.y), zNear, zFar, p3, p7);
 
     vec3 aabbMin = min(min(min(p0, p1), min(p2, p3)), min(min(p4, p5), min(p6, p7)));
     vec3 aabbMax = max(max(max(p0, p1), max(p2, p3)), max(max(p4, p5), max(p6, p7)));

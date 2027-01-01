@@ -6,9 +6,14 @@
 #include "vipterra/core/RegionPersistence.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <thread>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -58,13 +63,27 @@ struct VregRecordHeader {
 #pragma pack(pop)
 
 bool AtomicReplaceFile(const std::string& tmpPath, const std::string& dstPath) {
+    static std::array<std::mutex, 16> s_replaceMutexes;
+    const std::size_t stripe = std::hash<std::string>{}(fs::u8path(dstPath).u8string()) % s_replaceMutexes.size();
+    std::lock_guard<std::mutex> replaceLock(s_replaceMutexes[stripe]);
+
 #ifdef _WIN32
-    const std::wstring wTmp = fs::path(tmpPath).wstring();
-    const std::wstring wDst = fs::path(dstPath).wstring();
-    return MoveFileExW(wTmp.c_str(), wDst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    const std::wstring wTmp = fs::u8path(tmpPath).wstring();
+    const std::wstring wDst = fs::u8path(dstPath).wstring();
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (MoveFileExW(wTmp.c_str(), wDst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return true;
+        }
+        const DWORD err = GetLastError();
+        if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
 #else
     std::error_code ec;
-    fs::rename(tmpPath, dstPath, ec);
+    fs::rename(fs::u8path(tmpPath), fs::u8path(dstPath), ec);
     return !ec;
 #endif
 }
@@ -110,7 +129,7 @@ void RegionArchive::WorldToRegionLocal(
 }
 
 std::string RegionArchive::GetRegionFilePath(int rx, int rz) const {
-    return (fs::path(m_dirPath) / ("r." + std::to_string(rx) + "." + std::to_string(rz) + ".vreg")).string();
+    return (fs::u8path(m_dirPath) / ("r." + std::to_string(rx) + "." + std::to_string(rz) + ".vreg")).u8string();
 }
 
 bool RegionArchive::LoadRegionFileRaw(
@@ -121,10 +140,11 @@ bool RegionArchive::LoadRegionFileRaw(
 ) {
     outRecords.clear();
     std::error_code ec;
-    const std::uintmax_t fileSize = fs::file_size(filePath, ec);
+    const fs::path p = fs::u8path(filePath);
+    const std::uintmax_t fileSize = fs::file_size(p, ec);
     if (ec || fileSize < sizeof(VregFileHeader)) return false;
 
-    std::ifstream ifs(filePath, std::ios::binary);
+    std::ifstream ifs(p, std::ios::binary);
     if (!ifs.is_open()) return false;
 
     VregFileHeader hdr;
@@ -132,14 +152,35 @@ bool RegionArchive::LoadRegionFileRaw(
     if (!ifs.good() || hdr.magic != kVregMagic || hdr.fileVersion != kVregFileVersion || hdr.recordCount > 65536u) {
         return false;
     }
+    const std::uintmax_t minRecordHeaderBytes = sizeof(VregRecordHeader);
+    if (static_cast<std::uintmax_t>(hdr.recordCount) > (fileSize - sizeof(VregFileHeader)) / minRecordHeaderBytes) {
+        return false;
+    }
     outRx = hdr.rx;
     outRz = hdr.rz;
     outRecords.reserve(hdr.recordCount);
 
+    std::uintmax_t pos = sizeof(VregFileHeader);
     for (std::uint32_t i = 0; i < hdr.recordCount; ++i) {
         VregRecordHeader rh;
         ifs.read(reinterpret_cast<char*>(&rh), sizeof(rh));
-        if (!ifs.good() || rh.payloadSize > 32u * 1024u * 1024u) {
+        if (!ifs.good() || pos + sizeof(VregRecordHeader) > fileSize) {
+            outRecords.clear();
+            return false;
+        }
+        pos += sizeof(VregRecordHeader);
+        if (rh.kind < static_cast<std::uint8_t>(RegionRecordKind::VoxelChunk) ||
+            rh.kind > static_cast<std::uint8_t>(RegionRecordKind::TerrainDelta)) {
+            outRecords.clear();
+            return false;
+        }
+        if (rh.localX < 0 || rh.localX >= kRegionCellsPerAxis ||
+            rh.localZ < 0 || rh.localZ >= kRegionCellsPerAxis) {
+            outRecords.clear();
+            return false;
+        }
+        if (rh.payloadSize > 32u * 1024u * 1024u ||
+            static_cast<std::uintmax_t>(rh.payloadSize) > (fileSize - pos)) {
             outRecords.clear();
             return false;
         }
@@ -151,10 +192,11 @@ bool RegionArchive::LoadRegionFileRaw(
         rec.payload.resize(rh.payloadSize);
         if (rh.payloadSize > 0) {
             ifs.read(reinterpret_cast<char*>(rec.payload.data()), static_cast<std::streamsize>(rh.payloadSize));
-            if (!ifs.good()) {
+            if (ifs.gcount() != static_cast<std::streamsize>(rh.payloadSize) || ifs.bad()) {
                 outRecords.clear();
                 return false;
             }
+            pos += rh.payloadSize;
         }
         const std::uint32_t crc = ComputeCrc32(rec.payload.data(), rec.payload.size());
         if (crc != rh.crc32) {
@@ -163,7 +205,7 @@ bool RegionArchive::LoadRegionFileRaw(
         }
         outRecords.push_back(std::move(rec));
     }
-    return static_cast<std::uintmax_t>(ifs.tellg()) == fileSize;
+    return pos == fileSize;
 }
 
 bool RegionArchive::WriteRegionFileAtomic(
@@ -172,14 +214,21 @@ bool RegionArchive::WriteRegionFileAtomic(
     std::int32_t rz,
     const std::vector<RegionRecord>& records
 ) {
-    const fs::path dstPath(filePath);
+    if (records.size() > 65536u) return false;
+    for (const auto& rec : records) {
+        if (rec.payload.size() > 32u * 1024u * 1024u) return false;
+    }
+    const fs::path dstPath = fs::u8path(filePath);
     std::error_code ec;
     if (dstPath.has_parent_path()) {
         fs::create_directories(dstPath.parent_path(), ec);
     }
-    const std::string tmpPath = filePath + ".tmp";
+    static std::atomic<std::uint64_t> s_tmpSeq{1};
+    const std::uint64_t seq = s_tmpSeq.fetch_add(1, std::memory_order_relaxed);
+    const std::string tmpPath = filePath + "." + std::to_string(seq) + ".tmp";
+    const fs::path tmpFsPath = fs::u8path(tmpPath);
     {
-        std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+        std::ofstream ofs(tmpFsPath, std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) return false;
 
         VregFileHeader hdr;
@@ -202,12 +251,28 @@ bool RegionArchive::WriteRegionFileAtomic(
             }
         }
         ofs.flush();
-        if (!ofs.good()) return false;
+        if (!ofs.good()) {
+            ofs.close();
+            fs::remove(tmpFsPath, ec);
+            return false;
+        }
     }
-    return AtomicReplaceFile(tmpPath, filePath);
+    if (!AtomicReplaceFile(tmpPath, filePath)) {
+        fs::remove(tmpFsPath, ec);
+        return false;
+    }
+    return true;
+}
+
+RegionArchive::~RegionArchive() {
+    try {
+        WaitAsyncFlushes();
+    } catch (...) {
+    }
 }
 
 bool RegionArchive::OpenAndRecoverDirectory(const std::string& dirPath) {
+    WaitAsyncFlushes();
     std::lock_guard<std::mutex> lock(m_mutex);
     m_dirPath = dirPath;
     m_regions.clear();
@@ -215,24 +280,74 @@ bool RegionArchive::OpenAndRecoverDirectory(const std::string& dirPath) {
     m_discardedTmpCount = 0;
 
     std::error_code ec;
-    fs::create_directories(dirPath, ec);
+    const fs::path dirFsPath = fs::u8path(dirPath);
+    fs::create_directories(dirFsPath, ec);
     if (ec) return false;
 
-    for (const auto& entry : fs::directory_iterator(dirPath, ec)) {
-        if (!entry.is_regular_file()) continue;
-        const std::string p = entry.path().string();
-        if (p.size() > 9 && p.compare(p.size() - 9, 9, ".vreg.tmp") == 0) {
-            const std::string mainPath = p.substr(0, p.size() - 4);
-            std::int32_t rx = 0, rz = 0;
-            std::vector<RegionRecord> recs;
-            if (LoadRegionFileRaw(p, rx, rz, recs)) {
-                if (AtomicReplaceFile(p, mainPath)) {
-                    ++m_recoveredTmpCount;
+    struct TmpCandidate {
+        std::int64_t mtimeNs = 0;
+        std::uint64_t seq = 0;
+        fs::path path;
+        std::string tmpUtf8;
+        std::string mainUtf8;
+    };
+    std::vector<TmpCandidate> candidates;
+
+    fs::directory_iterator dirIt(dirFsPath, ec);
+    if (ec) return false;
+    for (const auto& entry : dirIt) {
+        std::error_code entryEc;
+        if (!entry.is_regular_file(entryEc) || entryEc) continue;
+        const std::string fname = entry.path().filename().u8string();
+        const std::size_t vregPos = fname.rfind(".vreg.");
+        if (vregPos == std::string::npos || fname.size() < 4 || fname.compare(fname.size() - 4, 4, ".tmp") != 0) {
+            continue;
+        }
+        const std::string suffix = fname.substr(vregPos + 6);
+        std::uint64_t seq = 0;
+        bool isRegionTmp = false;
+        if (suffix == "tmp") {
+            isRegionTmp = true;
+            seq = 0;
+        } else if (suffix.size() > 4 && suffix.compare(suffix.size() - 4, 4, ".tmp") == 0) {
+            const std::string digits = suffix.substr(0, suffix.size() - 4);
+            if (std::all_of(digits.begin(), digits.end(), [](unsigned char ch) { return std::isdigit(ch) != 0; })) {
+                isRegionTmp = true;
+                try {
+                    seq = std::stoull(digits);
+                } catch (...) {
+                    seq = 0;
                 }
-            } else {
-                fs::remove(entry.path(), ec);
-                ++m_discardedTmpCount;
             }
+        }
+        if (isRegionTmp) {
+            const std::string fullTmp = entry.path().u8string();
+            const std::string fullMain = (entry.path().parent_path() / fname.substr(0, vregPos + 5)).u8string();
+            const auto ftime = fs::last_write_time(entry.path(), entryEc);
+            const std::int64_t mtimeNs = entryEc ? 0 : static_cast<std::int64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(ftime.time_since_epoch()).count());
+            candidates.push_back({mtimeNs, seq, entry.path(), fullTmp, fullMain});
+        }
+    }
+
+    std::sort(candidates.begin(), candidates.end(), [](const TmpCandidate& a, const TmpCandidate& b) {
+        if (a.mtimeNs != b.mtimeNs) return a.mtimeNs < b.mtimeNs;
+        if (a.seq != b.seq) return a.seq < b.seq;
+        return a.tmpUtf8 < b.tmpUtf8;
+    });
+
+    for (const auto& cand : candidates) {
+        std::int32_t rx = 0, rz = 0;
+        std::vector<RegionRecord> recs;
+        if (LoadRegionFileRaw(cand.tmpUtf8, rx, rz, recs)) {
+            if (AtomicReplaceFile(cand.tmpUtf8, cand.mainUtf8)) {
+                ++m_recoveredTmpCount;
+            } else {
+                fs::remove(cand.path, ec);
+            }
+        } else {
+            fs::remove(cand.path, ec);
+            ++m_discardedTmpCount;
         }
     }
     return true;
@@ -259,6 +374,12 @@ RegionArchive::RegionBucket& RegionArchive::GetOrLoadBucketLocked(int rx, int rz
     return bucket;
 }
 
+std::shared_ptr<RegionArchive::RegionWriteGate> RegionArchive::GetWriteGateLocked(std::uint64_t rKey) {
+    auto& gate = m_writeGates[rKey];
+    if (!gate) gate = std::make_shared<RegionWriteGate>();
+    return gate;
+}
+
 void RegionArchive::PutRecord(
     RegionRecordKind kind,
     int worldCellX,
@@ -279,6 +400,7 @@ void RegionArchive::PutRecord(
     rec.payload = std::move(payload);
     bucket.records[PackRecordKey(kind, lx, lz)] = std::move(rec);
     bucket.dirty = true;
+    ++bucket.dirtySeq;
 }
 
 bool RegionArchive::GetRecord(RegionRecordKind kind, int worldCellX, int worldCellZ, RegionRecord& outRecord) const {
@@ -294,20 +416,49 @@ bool RegionArchive::GetRecord(RegionRecordKind kind, int worldCellX, int worldCe
 }
 
 bool RegionArchive::FlushRegion(int rx, int rz) {
+    const std::uint64_t rKey = PackRegionKey(rx, rz);
     std::vector<RegionRecord> snapshot;
     std::string path;
+    std::uint64_t targetSeq = 0;
+    std::shared_ptr<RegionWriteGate> gate;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        auto it = m_regions.find(PackRegionKey(rx, rz));
+        auto it = m_regions.find(rKey);
         if (it == m_regions.end() || !it->second.dirty) return true;
         snapshot.reserve(it->second.records.size());
         for (const auto& [_, rec] : it->second.records) {
             snapshot.push_back(rec);
         }
-        it->second.dirty = false;
+        targetSeq = it->second.dirtySeq;
         path = GetRegionFilePath(rx, rz);
+        gate = GetWriteGateLocked(rKey);
+        gate->latestScheduledSeq = std::max(gate->latestScheduledSeq, targetSeq);
     }
-    return WriteRegionFileAtomic(path, rx, rz, snapshot);
+
+    bool wroteOk = false;
+    {
+        std::lock_guard<std::mutex> writeLock(gate->writeMutex);
+        if (targetSeq <= gate->persistedSeq) {
+            wroteOk = true;
+        } else {
+            wroteOk = WriteRegionFileAtomic(path, rx, rz, snapshot);
+            if (wroteOk) {
+                gate->persistedSeq = targetSeq;
+            }
+        }
+    }
+
+    if (wroteOk) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_regions.find(rKey);
+        if (it != m_regions.end()) {
+            it->second.flushedSeq = std::max(it->second.flushedSeq, targetSeq);
+            if (it->second.dirtySeq <= it->second.flushedSeq) {
+                it->second.dirty = false;
+            }
+        }
+    }
+    return wroteOk;
 }
 
 void RegionArchive::FlushAll() {
@@ -325,17 +476,22 @@ void RegionArchive::FlushAll() {
 
 void RegionArchive::FlushAsync(JobSystem& js) {
     struct FlushJob {
+        std::uint64_t rKey = 0;
+        std::uint64_t seq = 0;
         int rx = 0;
         int rz = 0;
         std::string path;
         std::vector<RegionRecord> records;
+        std::shared_ptr<RegionWriteGate> gate;
     };
     std::vector<FlushJob> jobs;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        for (auto& [_, b] : m_regions) {
+        for (auto& [rKey, b] : m_regions) {
             if (!b.dirty) continue;
             FlushJob job;
+            job.rKey = rKey;
+            job.seq = b.dirtySeq;
             job.rx = b.rx;
             job.rz = b.rz;
             job.path = GetRegionFilePath(b.rx, b.rz);
@@ -343,14 +499,50 @@ void RegionArchive::FlushAsync(JobSystem& js) {
             for (const auto& [__, rec] : b.records) {
                 job.records.push_back(rec);
             }
-            b.dirty = false;
+            job.gate = GetWriteGateLocked(rKey);
+            job.gate->latestScheduledSeq = std::max(job.gate->latestScheduledSeq, job.seq);
             jobs.push_back(std::move(job));
         }
     }
+    std::vector<std::future<void>> newFlushes;
+    newFlushes.reserve(jobs.size());
     for (auto& job : jobs) {
-        m_asyncFlushes.push_back(js.Submit([j = std::move(job)]() {
-            (void)WriteRegionFileAtomic(j.path, j.rx, j.rz, j.records);
+        newFlushes.push_back(js.Submit([this, j = std::move(job)]() {
+            bool wroteOk = false;
+            {
+                std::lock_guard<std::mutex> writeLock(j.gate->writeMutex);
+                if (j.seq <= j.gate->persistedSeq || j.seq < j.gate->latestScheduledSeq) {
+                    return; // 已被更新的快照取代
+                }
+                wroteOk = WriteRegionFileAtomic(j.path, j.rx, j.rz, j.records);
+                if (wroteOk) {
+                    j.gate->persistedSeq = j.seq;
+                }
+            }
+            if (wroteOk) {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                auto it = m_regions.find(j.rKey);
+                if (it != m_regions.end()) {
+                    it->second.flushedSeq = std::max(it->second.flushedSeq, j.seq);
+                    if (it->second.dirtySeq <= it->second.flushedSeq) {
+                        it->second.dirty = false;
+                    }
+                }
+            }
         }, JobPriority::Low));
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_asyncFlushes.erase(
+            std::remove_if(m_asyncFlushes.begin(), m_asyncFlushes.end(),
+                [](const std::future<void>& f) {
+                    return !f.valid() || f.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+                }),
+            m_asyncFlushes.end()
+        );
+        for (auto& f : newFlushes) {
+            m_asyncFlushes.push_back(std::move(f));
+        }
     }
 }
 
@@ -370,21 +562,32 @@ void RegionArchive::RegisterMigration(RegionRecordKind kind, std::uint32_t fromV
     m_migrations[PackMigrationKey(kind, fromVer, toVer)] = std::move(fn);
 }
 
-bool RegionArchive::MigrateRegionFile(const std::string& filePath, std::uint32_t targetVersion) const {
+bool RegionArchive::MigrateRegionFile(const std::string& filePath, std::uint32_t targetVersion) {
+    WaitAsyncFlushes();
     std::int32_t rx = 0, rz = 0;
     std::vector<RegionRecord> recs;
     if (!LoadRegionFileRaw(filePath, rx, rz, recs)) return false;
 
-    std::lock_guard<std::mutex> lock(m_mutex);
-    for (auto& rec : recs) {
-        while (rec.schemaVersion < targetVersion) {
-            const std::uint32_t nextVer = rec.schemaVersion + 1u;
-            auto it = m_migrations.find(PackMigrationKey(rec.kind, rec.schemaVersion, nextVer));
-            if (it != m_migrations.end() && it->second) {
-                if (!it->second(rec.payload)) return false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (auto& rec : recs) {
+            while (rec.schemaVersion < targetVersion) {
+                std::uint32_t bestTo = 0;
+                RegionMigrationFn bestFn;
+                for (std::uint32_t candTo = targetVersion; candTo > rec.schemaVersion; --candTo) {
+                    auto it = m_migrations.find(PackMigrationKey(rec.kind, rec.schemaVersion, candTo));
+                    if (it != m_migrations.end() && it->second) {
+                        bestTo = candTo;
+                        bestFn = it->second;
+                        break;
+                    }
+                }
+                if (!bestFn) break; // 该记录类型未注册后续迁移规则，保留其当前 schemaVersion
+                if (!bestFn(rec.payload)) return false;
+                rec.schemaVersion = bestTo;
             }
-            rec.schemaVersion = nextVer;
         }
+        m_regions.erase(PackRegionKey(rx, rz));
     }
     return WriteRegionFileAtomic(filePath, rx, rz, recs);
 }

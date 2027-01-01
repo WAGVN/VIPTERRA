@@ -8,8 +8,10 @@
 #include <imgui.h>
 #include <nvrhi/nvrhi.h>
 
+#include <array>
 #include <cstdint>
 #include <unordered_map>
+#include <vector>
 
 namespace vipterra::editor {
 
@@ -37,6 +39,8 @@ public:
     ImTextureID RegisterTexture(nvrhi::ITexture* texture);
 
 private:
+    static constexpr std::size_t kFrameRingCount = 3u;
+
     struct CachedFbEntry {
         nvrhi::FramebufferHandle fb;
         std::uint64_t lastUsedFrame = 0;
@@ -44,6 +48,10 @@ private:
     struct CachedBindingEntry {
         nvrhi::BindingSetHandle bindingSet;
         std::uint64_t lastUsedFrame = 0;
+    };
+    struct RetiredBuffer {
+        std::uint64_t retireFrame = 0;
+        nvrhi::BufferHandle buffer;
     };
 
     bool CreateFontTexture();
@@ -61,10 +69,11 @@ private:
     nvrhi::TextureHandle m_fontTexture;
     nvrhi::BufferHandle m_constantBuffer;
 
-    nvrhi::BufferHandle m_vertexBuffer;
-    nvrhi::BufferHandle m_indexBuffer;
-    std::size_t m_vbSize = 0;
-    std::size_t m_ibSize = 0;
+    std::array<nvrhi::BufferHandle, kFrameRingCount> m_vertexBuffers{};
+    std::array<nvrhi::BufferHandle, kFrameRingCount> m_indexBuffers{};
+    std::array<std::size_t, kFrameRingCount> m_vbSizes{};
+    std::array<std::size_t, kFrameRingCount> m_ibSizes{};
+    std::vector<RetiredBuffer> m_retiredBuffers;
     std::vector<ImDrawVert> m_vtxUpload;
     std::vector<ImDrawIdx> m_idxUpload;
 

@@ -94,25 +94,34 @@ const Glyph5x7& LookupAscii5x7(char c) {
 std::uint32_t NextUtf8Codepoint(const std::string& s, std::size_t& idx) {
     const unsigned char b0 = static_cast<unsigned char>(s[idx]);
     if (b0 < 0x80) { ++idx; return b0; }
-    if ((b0 & 0xE0) == 0xC0 && idx + 1 < s.size()) {
-        const std::uint32_t cp = ((b0 & 0x1Fu) << 6) | (static_cast<unsigned char>(s[idx + 1]) & 0x3Fu);
-        idx += 2;
-        return cp;
-    }
-    if ((b0 & 0xF0) == 0xE0 && idx + 2 < s.size()) {
-        const std::uint32_t cp = ((b0 & 0x0Fu) << 12) |
-                                 ((static_cast<unsigned char>(s[idx + 1]) & 0x3Fu) << 6) |
-                                 (static_cast<unsigned char>(s[idx + 2]) & 0x3Fu);
-        idx += 3;
-        return cp;
-    }
-    if ((b0 & 0xF8) == 0xF0 && idx + 3 < s.size()) {
-        const std::uint32_t cp = ((b0 & 0x07u) << 18) |
-                                 ((static_cast<unsigned char>(s[idx + 1]) & 0x3Fu) << 12) |
-                                 ((static_cast<unsigned char>(s[idx + 2]) & 0x3Fu) << 6) |
-                                 (static_cast<unsigned char>(s[idx + 3]) & 0x3Fu);
-        idx += 4;
-        return cp;
+    if (b0 >= 0xC2 && b0 <= 0xDF && idx + 1 < s.size()) {
+        const unsigned char b1 = static_cast<unsigned char>(s[idx + 1]);
+        if ((b1 & 0xC0) == 0x80) {
+            idx += 2;
+            return ((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
+        }
+    } else if (b0 >= 0xE0 && b0 <= 0xEF && idx + 2 < s.size()) {
+        const unsigned char b1 = static_cast<unsigned char>(s[idx + 1]);
+        const unsigned char b2 = static_cast<unsigned char>(s[idx + 2]);
+        const bool validSecond = (b1 & 0xC0) == 0x80 &&
+                                 !(b0 == 0xE0 && b1 < 0xA0) &&
+                                 !(b0 == 0xED && b1 > 0x9F);
+        if (validSecond && (b2 & 0xC0) == 0x80) {
+            idx += 3;
+            return ((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+        }
+    } else if (b0 >= 0xF0 && b0 <= 0xF4 && idx + 3 < s.size()) {
+        const unsigned char b1 = static_cast<unsigned char>(s[idx + 1]);
+        const unsigned char b2 = static_cast<unsigned char>(s[idx + 2]);
+        const unsigned char b3 = static_cast<unsigned char>(s[idx + 3]);
+        const bool validSecond = (b1 & 0xC0) == 0x80 &&
+                                 !(b0 == 0xF0 && b1 < 0x90) &&
+                                 !(b0 == 0xF4 && b1 > 0x8F);
+        if (validSecond && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) {
+            idx += 4;
+            return ((b0 & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) |
+                   ((b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
+        }
     }
     ++idx;
     return '?';
@@ -196,6 +205,10 @@ struct DynamicTtfFont {
                 } else {
                     return false;
                 }
+            }
+
+            if (penX + gw + kPad > atlasWidth || penY + gh + kPad > atlasHeight) {
+                return false;
             }
 
             const std::size_t needBytes = static_cast<std::size_t>(gw) * gh;
@@ -327,6 +340,8 @@ bool UiCanvas::LoadBitmapFont(const std::string& fontId, const std::string& json
                 font.glyphs[cp] = g;
             }
         }
+        m_ttfFonts.erase(fontId);
+        m_measureCache.clear();
         m_fonts[fontId] = std::move(font);
         return true;
     } catch (const std::exception& ex) {
@@ -606,28 +621,36 @@ void UiCanvas::DrawNineSlice(
     const Vec4& tint,
     bool nearest
 ) {
+    const float uL = std::clamp(borderUvLTRB.x, 0.0f, 0.49f);
+    const float uR = std::clamp(borderUvLTRB.z, 0.0f, 0.49f);
+    const float vT = std::clamp(borderUvLTRB.y, 0.0f, 0.49f);
+    const float vB = std::clamp(borderUvLTRB.w, 0.0f, 0.49f);
+
     const float u0 = 0.0f;
-    const float u1 = std::clamp(borderUvLTRB.x, 0.0f, 0.49f);
-    const float u2 = std::clamp(1.0f - borderUvLTRB.z, u1, 1.0f);
+    const float u1 = uL;
+    const float u2 = std::max(u1, 1.0f - uR);
     const float u3 = 1.0f;
 
     const float v0 = 0.0f;
-    const float v1 = std::clamp(borderUvLTRB.y, 0.0f, 0.49f);
-    const float v2 = std::clamp(1.0f - borderUvLTRB.w, v1, 1.0f);
+    const float v1 = vT;
+    const float v2 = std::max(v1, 1.0f - vB);
     const float v3 = 1.0f;
 
-    const float bL = std::min(size.x * 0.45f, std::max(4.0f, size.x * u1));
-    const float bR = std::min(size.x * 0.45f, std::max(4.0f, size.x * borderUvLTRB.z));
-    const float bT = std::min(size.y * 0.45f, std::max(4.0f, size.y * v1));
-    const float bB = std::min(size.y * 0.45f, std::max(4.0f, size.y * borderUvLTRB.w));
+    const float wPos = std::max(0.0f, size.x);
+    const float hPos = std::max(0.0f, size.y);
+    const float bL = (uL > 1e-5f) ? std::min(wPos * 0.45f, std::max(4.0f, wPos * uL)) : 0.0f;
+    const float bR = (uR > 1e-5f) ? std::min(wPos * 0.45f, std::max(4.0f, wPos * uR)) : 0.0f;
+    const float bT = (vT > 1e-5f) ? std::min(hPos * 0.45f, std::max(4.0f, hPos * vT)) : 0.0f;
+    const float bB = (vB > 1e-5f) ? std::min(hPos * 0.45f, std::max(4.0f, hPos * vB)) : 0.0f;
 
-    const float xs[4] = { pos.x, pos.x + bL, pos.x + size.x - bR, pos.x + size.x };
-    const float ys[4] = { pos.y, pos.y + bT, pos.y + size.y - bB, pos.y + size.y };
+    const float xs[4] = { pos.x, pos.x + bL, pos.x + wPos - bR, pos.x + wPos };
+    const float ys[4] = { pos.y, pos.y + bT, pos.y + hPos - bB, pos.y + hPos };
     const float us[4] = { u0, u1, u2, u3 };
     const float vs[4] = { v0, v1, v2, v3 };
 
     for (int row = 0; row < 3; ++row) {
         for (int col = 0; col < 3; ++col) {
+            if (xs[col + 1] <= xs[col] || ys[row + 1] <= ys[row]) continue;
             AppendQuad(
                 textureKey, nearest, false,
                 Vec2(xs[col], ys[row]), Vec2(xs[col + 1], ys[row]),
@@ -733,9 +756,15 @@ bool UiCanvas::WorldToScreen(
     Vec2& outScreenPos
 ) noexcept {
     const Vec4 clip = viewProj * Vec4(worldPos, 1.0f);
-    if (clip.w <= 1e-5f) return false;
+    if (!std::isfinite(clip.x) || !std::isfinite(clip.y) ||
+        !std::isfinite(clip.z) || !std::isfinite(clip.w) || clip.w <= 1e-5f) {
+        return false;
+    }
     const Vec3 ndc = Vec3(clip) / clip.w;
-    if (ndc.z < 0.0f || ndc.z > 1.0f) return false;
+    if (!std::isfinite(ndc.x) || !std::isfinite(ndc.y) || !std::isfinite(ndc.z) ||
+        ndc.z < 0.0f || ndc.z > 1.0f) {
+        return false;
+    }
     // NVRHI Vulkan 使用 VKViewportWithDXCoords（NDC +1 在顶部，-1 在底部）
     outScreenPos.x = (ndc.x * 0.5f + 0.5f) * screenWidth;
     outScreenPos.y = (0.5f - ndc.y * 0.5f) * screenHeight;
@@ -854,6 +883,8 @@ Vec2 UiCanvas::MeasureString(const std::string& utf8Text, float fontSizePx, cons
             lineW += it->second.xAdvance * scale;
         } else if (ttf) {
             lineW += ttf->MeasureAdvance(cp) * scale;
+        } else if (auto qit = font.glyphs.find(static_cast<std::uint32_t>('?')); qit != font.glyphs.end()) {
+            lineW += qit->second.xAdvance * scale;
         } else {
             lineW += 6.0f * scale;
         }

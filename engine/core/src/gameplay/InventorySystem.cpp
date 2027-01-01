@@ -26,6 +26,10 @@ inline int RandRange(std::uint32_t& s, int lo, int hi) noexcept {
 
 void TrimGrid(int w, int h, const std::vector<std::string>& items,
               int& outW, int& outH, std::vector<std::string>& outTrimmed) {
+    if (w <= 0 || h <= 0) {
+        outW = 0; outH = 0; outTrimmed.clear();
+        return;
+    }
     int minX = w, maxX = -1, minY = h, maxY = -1;
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
@@ -44,11 +48,14 @@ void TrimGrid(int w, int h, const std::vector<std::string>& items,
     }
     outW = maxX - minX + 1;
     outH = maxY - minY + 1;
-    outTrimmed.assign(static_cast<std::size_t>(outW) * outH, {});
+    outTrimmed.assign(static_cast<std::size_t>(outW) * static_cast<std::size_t>(outH), {});
     for (int y = minY; y <= maxY; ++y) {
         for (int x = minX; x <= maxX; ++x) {
-            outTrimmed[static_cast<std::size_t>(y - minY) * outW + (x - minX)] =
-                items[static_cast<std::size_t>(y) * w + x];
+            const std::size_t srcIdx = static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x);
+            if (srcIdx < items.size()) {
+                outTrimmed[static_cast<std::size_t>(y - minY) * static_cast<std::size_t>(outW) + static_cast<std::size_t>(x - minX)] =
+                    items[srcIdx];
+            }
         }
     }
 }
@@ -60,10 +67,10 @@ int InventoryComponent::AddItem(const ItemStack& stack, int maxStackLimit) {
     int remaining = stack.count;
     const int limit = std::max(1, maxStackLimit);
 
-    // 1. 先尝试合并到已有同类且 metadata 相同的槽位
+    // 1. 先尝试合并到已有同类且无耐久损耗、metadata 相同的槽位
     if (stack.durability <= 0 && limit > 1) {
         for (auto& s : slots) {
-            if (s.itemId == stack.itemId && s.metadataJson == stack.metadataJson && s.count < limit) {
+            if (s.itemId == stack.itemId && s.durability <= 0 && s.metadataJson == stack.metadataJson && s.count < limit) {
                 const int add = std::min(remaining, limit - s.count);
                 s.count += add;
                 remaining -= add;
@@ -119,9 +126,14 @@ bool InventoryComponent::SplitSlot(std::size_t src, std::size_t dst, int moveCou
     if (src >= slots.size() || dst >= slots.size() || src == dst || moveCount <= 0) return false;
     if (slots[src].IsEmpty() || slots[src].count < moveCount) return false;
     if (!slots[dst].IsEmpty()) {
-        if (slots[dst].itemId != slots[src].itemId || slots[dst].metadataJson != slots[src].metadataJson) {
+        if (slots[dst].itemId != slots[src].itemId ||
+            slots[dst].metadataJson != slots[src].metadataJson ||
+            slots[src].durability > 0 || slots[dst].durability > 0) {
             return false;
         }
+        constexpr int kDefaultSplitMaxStack = 64;
+        const int room = kDefaultSplitMaxStack - slots[dst].count;
+        if (room < moveCount) return false;
         slots[dst].count += moveCount;
     } else {
         slots[dst] = slots[src];
@@ -244,16 +256,30 @@ bool InventoryRegistry::CraftInInventory(const std::string& recipeId, InventoryC
     auto it = m_recipeIdToIndex.find(recipeId);
     if (it == m_recipeIdToIndex.end()) return false;
     const RecipeDef& recipe = m_recipes[it->second];
+    if (recipe.compiledIngredients.empty() || recipe.output.IsEmpty()) return false;
 
     for (const auto& kv : recipe.compiledIngredients) {
         if (inv.CountItem(kv.first) < kv.second) return false;
     }
+
+    // 事务化合成：先备份槽位，若成品无法完全放入背包则完整回滚
+    std::vector<ItemStack> savedSlots = inv.slots;
     for (const auto& kv : recipe.compiledIngredients) {
-        inv.RemoveItem(kv.first, kv.second);
+        if (!inv.RemoveItem(kv.first, kv.second)) {
+            inv.slots = std::move(savedSlots);
+            return false;
+        }
     }
     const ItemDef* outDef = GetItemDef(recipe.output.itemId);
-    const int limit = outDef ? outDef->maxStack : 64;
-    inv.AddItem(recipe.output, limit);
+    const int limit = outDef ? std::max(1, outDef->maxStack) : 64;
+    ItemStack outStack = recipe.output;
+    if (outDef && outDef->maxDurability > 0 && outStack.durability <= 0) {
+        outStack.durability = outDef->maxDurability;
+    }
+    if (inv.AddItem(outStack, limit) > 0) {
+        inv.slots = std::move(savedSlots);
+        return false;
+    }
     return true;
 }
 
@@ -282,11 +308,14 @@ std::vector<ItemStack> InventoryRegistry::RollLoot(const std::string& tableId, s
         for (int r = 0; r < rolls; ++r) {
             const float pick = (static_cast<float>(NextLootRand(rng) & 0x00FFFFFFu) / static_cast<float>(0x01000000u)) * totalWeight;
             float acc = 0.0f;
-            const LootEntry* chosen = &pool.entries.back();
+            const LootEntry* chosen = nullptr;
             for (const auto& e : pool.entries) {
-                acc += std::max(0.0f, e.weight);
-                if (pick <= acc) { chosen = &e; break; }
+                if (e.weight <= 0.0f) continue;
+                chosen = &e;
+                acc += e.weight;
+                if (pick < acc) break;
             }
+            if (!chosen) continue;
             const int extraMax = static_cast<int>(std::floor(std::max(0.0f, luckLevel) * chosen->fortuneBonus));
             const int count = RandRange(rng, chosen->minCount, chosen->maxCount + extraMax);
             if (count > 0 && !chosen->itemId.empty()) {

@@ -53,6 +53,10 @@ public:
     static std::string GetProjectRoot();
     static std::uint64_t GetRootVersion() noexcept;
 
+    /// 独立发布模式：资源解析只允许使用已设置的项目根与引擎根，禁止回退到工作目录或编译机绝对路径
+    static void SetStandaloneMode(bool enabled) noexcept;
+    static bool IsStandaloneMode() noexcept;
+
     /// 计算字符串 FNV-1a 64 位哈希（用于着色器缓存键与资源摘要）
     static std::uint64_t HashString64(const std::string& text) noexcept;
 

@@ -47,14 +47,17 @@ void ProceduralMesh::ComputeTangents(MeshData& mesh) {
 
     // 使用 Gram-Schmidt 对法线正交化，并计算副切线手性符号 w
     for (std::size_t i = 0; i < vCount; ++i) {
-        const Vec3 n = glm::normalize(mesh.vertices[i].normal);
+        const float nLen2 = glm::length2(mesh.vertices[i].normal);
+        const Vec3 n = (nLen2 > 1e-12f) ? (mesh.vertices[i].normal * (1.0f / std::sqrt(nLen2))) : Vec3(0.0f, 1.0f, 0.0f);
         const Vec3& t = tanAccum[i];
-        if (glm::length2(t) < 1e-8f) {
+        const Vec3 orthoRaw = t - n * glm::dot(n, t);
+        const float orthoLen2 = glm::length2(orthoRaw);
+        if (orthoLen2 < 1e-12f) {
             const Vec3 ref = (std::fabs(n.y) < 0.99f) ? Vec3(0.0f, 1.0f, 0.0f) : Vec3(1.0f, 0.0f, 0.0f);
             mesh.vertices[i].tangent = Vec4(glm::normalize(glm::cross(ref, n)), 1.0f);
             continue;
         }
-        const Vec3 orthoT = glm::normalize(t - n * glm::dot(n, t));
+        const Vec3 orthoT = orthoRaw * (1.0f / std::sqrt(orthoLen2));
         const float handedness = (glm::dot(glm::cross(n, orthoT), bitanAccum[i]) < 0.0f) ? -1.0f : 1.0f;
         mesh.vertices[i].tangent = Vec4(orthoT, handedness);
     }
@@ -191,11 +194,11 @@ MeshData ProceduralMesh::CreateCylinder(float radius, float height, int segments
     for (int i = 0; i < segments; ++i) {
         const std::uint32_t i0 = static_cast<std::uint32_t>(i * 2);
         mesh.indices.push_back(i0 + 0);
-        mesh.indices.push_back(i0 + 2);
-        mesh.indices.push_back(i0 + 1);
         mesh.indices.push_back(i0 + 1);
         mesh.indices.push_back(i0 + 2);
+        mesh.indices.push_back(i0 + 1);
         mesh.indices.push_back(i0 + 3);
+        mesh.indices.push_back(i0 + 2);
     }
 
     // 顶盖

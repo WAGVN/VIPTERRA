@@ -7,10 +7,14 @@
 #include "vipterra/editor/EditorCommandRegistry.h"
 
 #include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace vipterra::editor {
 
@@ -25,7 +29,7 @@ public:
     /// 模式 2：从标准输入逐行读取 JSON-RPC 2.0 并从标准输出回写（适合 AI 代理作为子进程驱动）
     static void RunStdioLoop(EditorCommandRegistry& registry);
 
-    /// 模式 3：启动本地回环 HTTP POST /rpc 服务（线程安全投递至主线程消费）
+    /// 模式 3：启动本地回环 HTTP POST /rpc 服务（同步完成 bind/listen，失败立即返回 false）
     bool StartHttpServer(int port);
     void StopHttpServer();
 
@@ -40,12 +44,16 @@ private:
         std::string body;
         std::string response;
         bool done = false;
+        bool cancelled = false;
     };
 
     std::atomic<bool> m_running{false};
     int m_port = 0;
+    std::intptr_t m_serverSock = -1;
+    bool m_wsaInitialized = false;
     std::thread m_serverThread;
     std::mutex m_queueMutex;
+    std::condition_variable m_queueCv;
     std::vector<std::shared_ptr<PendingRequest>> m_queue;
 };
 

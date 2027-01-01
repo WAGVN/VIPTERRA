@@ -14,16 +14,22 @@ void UpdateSubtreeRecursive(
     const ComponentPool<HierarchyComponent>* hierPool,
     Entity entity,
     const Mat4& parentWorld,
-    bool parentChanged
+    bool parentChanged,
+    std::size_t depth = 0
 ) {
+    if (depth >= 1024) return;
     TransformComponent* tf = tfPool->Get(entity);
-    if (!tf) return;
-
-    const bool localChanged = tf->RefreshLocalCache();
-    const bool needWrite = parentChanged || localChanged || tf->dirty;
-    if (needWrite) {
-        tf->worldMatrix = parentWorld * tf->cachedLocalMatrix;
-        tf->dirty = false;
+    const Mat4* nextParentWorld = &parentWorld;
+    bool nextChanged = parentChanged;
+    if (tf) {
+        const bool localChanged = tf->RefreshLocalCache();
+        const bool needWrite = parentChanged || localChanged || tf->dirty;
+        if (needWrite) {
+            tf->worldMatrix = parentWorld * tf->cachedLocalMatrix;
+            tf->dirty = false;
+        }
+        nextParentWorld = &tf->worldMatrix;
+        nextChanged = needWrite;
     }
 
     const HierarchyComponent* hier = hierPool ? hierPool->Get(entity) : nullptr;
@@ -31,9 +37,27 @@ void UpdateSubtreeRecursive(
 
     for (Entity child : hier->children) {
         if (world.IsAlive(child)) {
-            UpdateSubtreeRecursive(world, tfPool, hierPool, child, tf->worldMatrix, needWrite);
+            UpdateSubtreeRecursive(world, tfPool, hierPool, child, *nextParentWorld, nextChanged, depth + 1);
         }
     }
+}
+
+bool HasAliveTransformAncestor(
+    const World& world,
+    const ComponentPool<TransformComponent>* tfPool,
+    const ComponentPool<HierarchyComponent>* hierPool,
+    const HierarchyComponent* hier
+) {
+    if (!hier || !hierPool) return false;
+    Entity cur = hier->parent;
+    std::size_t guard = 0;
+    while (world.IsAlive(cur) && guard++ < 1024) {
+        if (tfPool->Has(cur)) return true;
+        const HierarchyComponent* pHier = hierPool->Get(cur);
+        if (!pHier) break;
+        cur = pHier->parent;
+    }
+    return false;
 }
 } // namespace
 
@@ -61,8 +85,8 @@ void TransformSystem::UpdateAll(World& world) {
             continue;
         }
 
-        // 若有存活父节点，将由其根祖先自顶向下统一递推
-        if (world.IsAlive(hier->parent)) {
+        // 若存在任何存活且含 TransformComponent 的祖先节点（含隔代），将由该祖先自顶向下统一递推
+        if (HasAliveTransformAncestor(world, tfPool, hierPool, hier)) {
             continue;
         }
 
@@ -81,7 +105,7 @@ void TransformSystem::UpdateAll(World& world) {
             }
             for (Entity child : hier->children) {
                 if (world.IsAlive(child)) {
-                    UpdateSubtreeRecursive(world, tfPool, hierPool, child, tf.worldMatrix, changed);
+                    UpdateSubtreeRecursive(world, tfPool, hierPool, child, tf.worldMatrix, changed, 1);
                 }
             }
         }

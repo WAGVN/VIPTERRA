@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -22,7 +24,8 @@ namespace {
 constexpr int kPatchQuads = 16;
 
 inline float SampleGridBilinear(const std::vector<float>& grid, int side, float u01, float v01) noexcept {
-    if (grid.empty() || side < 2) return 0.0f;
+    if (side < 2 || grid.size() < static_cast<std::size_t>(side) * static_cast<std::size_t>(side)) return 0.0f;
+    if (!std::isfinite(u01) || !std::isfinite(v01)) return 0.0f;
     const float fx = std::clamp(u01, 0.0f, 1.0f) * static_cast<float>(side - 1);
     const float fz = std::clamp(v01, 0.0f, 1.0f) * static_cast<float>(side - 1);
     const int x0 = std::min(side - 2, static_cast<int>(std::floor(fx)));
@@ -30,10 +33,14 @@ inline float SampleGridBilinear(const std::vector<float>& grid, int side, float 
     const float tx = fx - static_cast<float>(x0);
     const float tz = fz - static_cast<float>(z0);
 
-    const float h00 = grid[static_cast<std::size_t>(z0) * side + x0];
-    const float h10 = grid[static_cast<std::size_t>(z0) * side + (x0 + 1)];
-    const float h01 = grid[static_cast<std::size_t>(z0 + 1) * side + x0];
-    const float h11 = grid[static_cast<std::size_t>(z0 + 1) * side + (x0 + 1)];
+    auto readH = [&](int gx, int gz) noexcept {
+        const float h = grid[static_cast<std::size_t>(gz) * side + gx];
+        return std::isfinite(h) ? h : 0.0f;
+    };
+    const float h00 = readH(x0, z0);
+    const float h10 = readH(x0 + 1, z0);
+    const float h01 = readH(x0, z0 + 1);
+    const float h11 = readH(x0 + 1, z0 + 1);
     const float hx0 = h00 + (h10 - h00) * tx;
     const float hx1 = h01 + (h11 - h01) * tx;
     return hx0 + (hx1 - hx0) * tz;
@@ -128,10 +135,11 @@ MeshData BuildTerrainLodMesh(
             leftEdge[i] = static_cast<std::uint32_t>(i * lodN);
             rightEdge[i] = static_cast<std::uint32_t>(i * lodN + (lodN - 1));
         }
-        addSkirtStrip(topEdge, false);
-        addSkirtStrip(bottomEdge, true);
-        addSkirtStrip(leftEdge, true);
-        addSkirtStrip(rightEdge, false);
+        // 保证四条边界裙边朝外（Top=-Z, Bottom=+Z, Left=-X, Right=+X）为 CCW 正面
+        addSkirtStrip(topEdge, true);
+        addSkirtStrip(bottomEdge, false);
+        addSkirtStrip(leftEdge, false);
+        addSkirtStrip(rightEdge, true);
     }
 
     mesh.RecomputeBounds();
@@ -148,16 +156,18 @@ struct CachedGridIndices {
     std::vector<PatchSpan> spans;
 };
 
-/// 获取或构造指定采样边长 n 的分块有序地形索引缓冲（按 kPatchQuads×kPatchQuads 分块）
-const CachedGridIndices& GetOrBuildGridIndices(int n) {
-    static std::unordered_map<int, CachedGridIndices> s_cache;
+/// 获取或构造指定采样边长 n 的分块有序地形索引缓冲（按 kPatchQuads×kPatchQuads 分块，互斥保护多线程安全）
+std::shared_ptr<const CachedGridIndices> GetOrBuildGridIndices(int n) {
+    static std::mutex s_cacheMutex;
+    static std::unordered_map<int, std::shared_ptr<const CachedGridIndices>> s_cache;
+    std::lock_guard<std::mutex> lock(s_cacheMutex);
     if (auto it = s_cache.find(n); it != s_cache.end()) {
         return it->second;
     }
 
-    CachedGridIndices entry;
+    auto entry = std::make_shared<CachedGridIndices>();
     const int quads = n - 1;
-    entry.indices.reserve(static_cast<std::size_t>(quads) * quads * 6u);
+    entry->indices.reserve(static_cast<std::size_t>(quads) * quads * 6u);
 
     for (int pz = 0; pz < quads; pz += kPatchQuads) {
         const int zEnd = std::min(quads, pz + kPatchQuads);
@@ -168,7 +178,7 @@ const CachedGridIndices& GetOrBuildGridIndices(int n) {
             span.z0 = pz;
             span.x1 = xEnd;
             span.z1 = zEnd;
-            span.indexOffset = static_cast<std::uint32_t>(entry.indices.size());
+            span.indexOffset = static_cast<std::uint32_t>(entry->indices.size());
 
             for (int z = pz; z < zEnd; ++z) {
                 for (int x = px; x < xEnd; ++x) {
@@ -177,17 +187,17 @@ const CachedGridIndices& GetOrBuildGridIndices(int n) {
                     const std::uint32_t i01 = static_cast<std::uint32_t>((z + 1) * n + x);
                     const std::uint32_t i11 = static_cast<std::uint32_t>((z + 1) * n + (x + 1));
 
-                    entry.indices.push_back(i00);
-                    entry.indices.push_back(i01);
-                    entry.indices.push_back(i10);
+                    entry->indices.push_back(i00);
+                    entry->indices.push_back(i01);
+                    entry->indices.push_back(i10);
 
-                    entry.indices.push_back(i10);
-                    entry.indices.push_back(i01);
-                    entry.indices.push_back(i11);
+                    entry->indices.push_back(i10);
+                    entry->indices.push_back(i01);
+                    entry->indices.push_back(i11);
                 }
             }
-            span.indexCount = static_cast<std::uint32_t>(entry.indices.size()) - span.indexOffset;
-            entry.spans.push_back(span);
+            span.indexCount = static_cast<std::uint32_t>(entry->indices.size()) - span.indexOffset;
+            entry->spans.push_back(span);
         }
     }
 
@@ -197,7 +207,33 @@ const CachedGridIndices& GetOrBuildGridIndices(int n) {
 
 } // namespace
 
+TerrainSystem::~TerrainSystem() {
+    CancelAndDrainPhysicsJobs();
+}
+
+void TerrainSystem::CancelAndDrainPhysicsJobs() {
+    for (auto& [_, job] : m_pendingPhysics) {
+        if (job.future.valid()) {
+            job.future.wait();
+        }
+    }
+    m_pendingPhysics.clear();
+    for (auto& fut : m_retiredPhysicsJobs) {
+        if (fut.valid()) {
+            fut.wait();
+        }
+    }
+    m_retiredPhysicsJobs.clear();
+}
+
 void TerrainSystem::CommitReadyPhysicsJobs(World& world, PhysicsWorld* physics) {
+    for (auto rit = m_retiredPhysicsJobs.begin(); rit != m_retiredPhysicsJobs.end(); ) {
+        if (!rit->valid() || rit->wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            rit = m_retiredPhysicsJobs.erase(rit);
+        } else {
+            ++rit;
+        }
+    }
     if (!physics || m_pendingPhysics.empty()) return;
     for (auto it = m_pendingPhysics.begin(); it != m_pendingPhysics.end(); ) {
         if (!it->second.future.valid()) {
@@ -210,9 +246,13 @@ void TerrainSystem::CommitReadyPhysicsJobs(World& world, PhysicsWorld* physics) 
         }
         std::shared_ptr<void> shape = it->second.future.get();
         const Entity e = it->second.entity;
-        const Vec3 originOffset = it->second.originOffset;
+        Vec3 originOffset = it->second.originOffset;
         it = m_pendingPhysics.erase(it);
         if (world.IsAlive(e) && shape) {
+            // 提交时按当前世界原点补偿重新计算变换，防止异步烘焙期间原点漂移错位
+            if (world.HasComponent<TransformComponent>(e)) {
+                originOffset = Vec3(TransformSystem::ComputeWorldMatrix(world, e)[3]);
+            }
             if (physics->SetEntityHeightFieldShape(e, originOffset, shape, 0x0001, 0xFFFF)) {
                 if (auto* tc = world.GetComponent<TerrainComponent>(e)) {
                     tc->physicsReady = true;
@@ -223,6 +263,10 @@ void TerrainSystem::CommitReadyPhysicsJobs(World& world, PhysicsWorld* physics) 
 }
 
 void TerrainSystem::WaitPendingPhysicsJobs(World& world, PhysicsWorld* physics) {
+    for (auto& fut : m_retiredPhysicsJobs) {
+        if (fut.valid()) fut.wait();
+    }
+    m_retiredPhysicsJobs.clear();
     while (!m_pendingPhysics.empty()) {
         for (auto it = m_pendingPhysics.begin(); it != m_pendingPhysics.end(); ) {
             if (!it->second.future.valid()) {
@@ -231,9 +275,12 @@ void TerrainSystem::WaitPendingPhysicsJobs(World& world, PhysicsWorld* physics) 
             }
             std::shared_ptr<void> shape = it->second.future.get();
             const Entity e = it->second.entity;
-            const Vec3 originOffset = it->second.originOffset;
+            Vec3 originOffset = it->second.originOffset;
             it = m_pendingPhysics.erase(it);
             if (physics && world.IsAlive(e) && shape) {
+                if (world.HasComponent<TransformComponent>(e)) {
+                    originOffset = Vec3(TransformSystem::ComputeWorldMatrix(world, e)[3]);
+                }
                 if (physics->SetEntityHeightFieldShape(e, originOffset, shape, 0x0001, 0xFFFF)) {
                     if (auto* tc = world.GetComponent<TerrainComponent>(e)) {
                         tc->physicsReady = true;
@@ -348,12 +395,12 @@ void TerrainSystem::Update(World& world, AssetManager& assets, SceneRenderer* re
             }
         }
 
-        const CachedGridIndices& gridIndices = GetOrBuildGridIndices(n);
-        mesh.indices = gridIndices.indices;
+        const auto gridIndices = GetOrBuildGridIndices(n);
+        mesh.indices = gridIndices->indices;
 
         tc->patches.clear();
-        tc->patches.reserve(gridIndices.spans.size());
-        for (const auto& span : gridIndices.spans) {
+        tc->patches.reserve(gridIndices->spans.size());
+        for (const auto& span : gridIndices->spans) {
             TerrainPatch patch;
             patch.indexOffset = span.indexOffset;
             patch.indexCount = span.indexCount;
@@ -403,6 +450,10 @@ void TerrainSystem::Update(World& world, AssetManager& assets, SceneRenderer* re
                 tc->physicsReady = false;
                 std::vector<float> heightsCopy = tc->heights;
                 const std::uint32_t sampleCount = tc->sampleCount;
+                if (auto existingIt = m_pendingPhysics.find(e.Pack()); existingIt != m_pendingPhysics.end() &&
+                    existingIt->second.future.valid()) {
+                    m_retiredPhysicsJobs.push_back(std::move(existingIt->second.future));
+                }
                 PendingHeightFieldJob job;
                 job.entity = e;
                 job.originOffset = originOffset;
@@ -441,7 +492,6 @@ void TerrainSystem::UpdateLod(World& world, const Vec3& cameraPos, SceneRenderer
             if (auto* mr = world.GetComponent<MeshRendererComponent>(e)) {
                 mr->meshPath = tc.meshKey;
             }
-            if (renderer) renderer->InvalidateMesh(tc.meshKey);
         }
     });
 }
@@ -509,11 +559,30 @@ float TerrainSystem::SampleWorldHeight(const World& world, float worldX, float w
 }
 
 Vec3 TerrainSystem::SampleWorldNormal(const World& world, float worldX, float worldZ) {
+    auto trySampleAt = [&](float wx, float wz, float& outH) -> bool {
+        bool hit = false;
+        world.ForEach<TransformComponent, TerrainComponent>([&](Entity, const TransformComponent& tf, const TerrainComponent& tc) {
+            if (hit || tc.heights.empty() || tc.sampleCount < 2) return;
+            const Vec3 origin = tf.GetWorldPosition();
+            if (wx >= origin.x - 1e-3f && wx <= origin.x + tc.sizeX + 1e-3f &&
+                wz >= origin.z - 1e-3f && wz <= origin.z + tc.sizeZ + 1e-3f) {
+                outH = SampleHeight(tc, origin, wx, wz);
+                hit = true;
+            }
+        });
+        return hit;
+    };
+
+    float hC = 0.0f;
+    if (!trySampleAt(worldX, worldZ, hC)) {
+        return Vec3(0.0f, 1.0f, 0.0f);
+    }
     const float eps = 0.5f;
-    const float hL = SampleWorldHeight(world, worldX - eps, worldZ);
-    const float hR = SampleWorldHeight(world, worldX + eps, worldZ);
-    const float hD = SampleWorldHeight(world, worldX, worldZ - eps);
-    const float hU = SampleWorldHeight(world, worldX, worldZ + eps);
+    float hL = hC, hR = hC, hD = hC, hU = hC;
+    (void)trySampleAt(worldX - eps, worldZ, hL);
+    (void)trySampleAt(worldX + eps, worldZ, hR);
+    (void)trySampleAt(worldX, worldZ - eps, hD);
+    (void)trySampleAt(worldX, worldZ + eps, hU);
     return glm::normalize(Vec3(hL - hR, 2.0f * eps, hD - hU));
 }
 

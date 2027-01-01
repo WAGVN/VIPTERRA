@@ -159,14 +159,20 @@ std::string LocalizationSystem::Translate(const std::string& key) const {
     if (const std::string* s = FindString(m_activeLanguage, key)) {
         return *s;
     }
-    if (const LanguageInfo* info = GetLanguageInfo(m_activeLanguage)) {
-        if (!info->fallback.empty()) {
-            if (const std::string* fb = FindString(info->fallback, key)) {
-                return *fb;
-            }
+    std::vector<std::string> visited{m_activeLanguage};
+    std::string cur = m_activeLanguage;
+    for (int hop = 0; hop < 16; ++hop) {
+        const LanguageInfo* info = GetLanguageInfo(cur);
+        if (!info || info->fallback.empty()) break;
+        const std::string& fbCode = info->fallback;
+        if (std::find(visited.begin(), visited.end(), fbCode) != visited.end()) break;
+        visited.push_back(fbCode);
+        if (const std::string* fb = FindString(fbCode, key)) {
+            return *fb;
         }
+        cur = fbCode;
     }
-    if (m_defaultLanguage != m_activeLanguage) {
+    if (std::find(visited.begin(), visited.end(), m_defaultLanguage) == visited.end()) {
         if (const std::string* def = FindString(m_defaultLanguage, key)) {
             return *def;
         }
@@ -231,10 +237,19 @@ std::string LocalizationSystem::ResolveLocalizedAsset(const std::string& assetPa
     };
 
     if (const std::string hit = tryLang(m_activeLanguage); !hit.empty()) return hit;
-    if (const LanguageInfo* info = GetLanguageInfo(m_activeLanguage)) {
-        if (!info->fallback.empty()) {
-            if (const std::string fbHit = tryLang(info->fallback); !fbHit.empty()) return fbHit;
-        }
+    std::vector<std::string> visited{m_activeLanguage};
+    std::string cur = m_activeLanguage;
+    for (int hop = 0; hop < 16; ++hop) {
+        const LanguageInfo* info = GetLanguageInfo(cur);
+        if (!info || info->fallback.empty()) break;
+        const std::string& fbCode = info->fallback;
+        if (std::find(visited.begin(), visited.end(), fbCode) != visited.end()) break;
+        visited.push_back(fbCode);
+        if (const std::string fbHit = tryLang(fbCode); !fbHit.empty()) return fbHit;
+        cur = fbCode;
+    }
+    if (std::find(visited.begin(), visited.end(), m_defaultLanguage) == visited.end()) {
+        if (const std::string defHit = tryLang(m_defaultLanguage); !defHit.empty()) return defHit;
     }
     return assetPath;
 }

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace vipterra {
 namespace {
@@ -14,6 +15,7 @@ namespace {
 constexpr std::uint8_t kRepMsgClientInput = 1u;
 constexpr std::uint8_t kRepMsgSnapshot    = 2u;
 constexpr std::uint8_t kRepMsgDespawn     = 3u;
+constexpr std::uint8_t kRepMsgSnapshotAck = 4u;
 
 constexpr std::uint8_t kMaskPos   = 0x01u;
 constexpr std::uint8_t kMaskRot   = 0x02u;
@@ -24,17 +26,26 @@ inline std::uint64_t PackAoiCell(int gx, int gz) noexcept {
     return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(gx)) << 32) | static_cast<std::uint32_t>(gz);
 }
 
+inline bool IsFiniteVec3(const Vec3& v) noexcept {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+inline bool IsFiniteQuat(const Quat& q) noexcept {
+    return std::isfinite(q.w) && std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z);
+}
+
 } // namespace
 
 void SimulateMoveStep(ReplicatedEntityState& state, const ClientInputCmd& cmd, float moveSpeed) noexcept {
-    Vec3 dir = cmd.moveDir;
+    const float safeSpeed = std::isfinite(moveSpeed) ? moveSpeed : 0.0f;
+    Vec3 dir = IsFiniteVec3(cmd.moveDir) ? cmd.moveDir : Vec3(0.0f);
     dir.y = 0.0f;
     const float len2 = glm::length2(dir);
     if (len2 > 1.0f) {
         dir /= std::sqrt(len2);
     }
-    const float dt = std::clamp(cmd.dt, 0.0f, 0.1f);
-    state.velocity = dir * moveSpeed;
+    const float dt = std::isfinite(cmd.dt) ? std::clamp(cmd.dt, 0.0f, 0.1f) : 0.0f;
+    state.velocity = dir * safeSpeed;
     state.position += state.velocity * dt;
     state.lastProcessedInputSeq = cmd.seq;
 }
@@ -45,6 +56,17 @@ void ReplicationServer::RegisterEntity(const ReplicatedEntityState& state) {
 
 void ReplicationServer::UnregisterEntity(std::uint32_t netId) {
     m_entities.erase(netId);
+    for (auto& [cid, cli] : m_clients) {
+        cli.baselines.erase(netId);
+        cli.priorityAccum.erase(netId);
+        for (auto& snap : cli.sentSnapshots) {
+            snap.states.erase(
+                std::remove_if(snap.states.begin(), snap.states.end(),
+                    [netId](const auto& pair) { return pair.first == netId; }),
+                snap.states.end()
+            );
+        }
+    }
 }
 
 void ReplicationServer::BindClientAvatar(std::uint32_t clientId, std::uint32_t netId) {
@@ -61,11 +83,36 @@ std::size_t ReplicationServer::GetLastTickBytesSent(std::uint32_t clientId) cons
     return (it != m_clients.end()) ? it->second.lastTickBytesSent : 0u;
 }
 
+void ReplicationServer::AckClientSnapshot(
+    ClientRepState& cli,
+    std::uint32_t ackedTick,
+    const std::unordered_map<std::uint32_t, ReplicatedEntityState>& entities
+) {
+    if (ackedTick <= cli.lastAckedSnapshotTick) return;
+    cli.lastAckedSnapshotTick = ackedTick;
+    for (const auto& snap : cli.sentSnapshots) {
+        if (snap.tick == ackedTick) {
+            for (const auto& [nid, st] : snap.states) {
+                if (cli.activeAoi.find(nid) != cli.activeAoi.end() &&
+                    entities.find(nid) != entities.end()) {
+                    cli.baselines[nid] = st;
+                }
+            }
+            break;
+        }
+    }
+    while (!cli.sentSnapshots.empty() && cli.sentSnapshots.front().tick <= ackedTick) {
+        cli.sentSnapshots.pop_front();
+    }
+}
+
 void ReplicationServer::Step(NetworkManager& net, float deltaTime) {
     m_serverTime += static_cast<double>(std::max(0.0f, deltaTime));
     m_tickAccum += std::max(0.0f, deltaTime);
+    const float tickStep = 1.0f / std::max(1.0f, m_cfg.tickRateHz);
+    const float maxInputDtPerTick = std::max(0.2f, tickStep * 4.0f);
 
-    // 1. 消费客户端输入与连接事件
+    // 1. 消费客户端输入、快照 ACK 与连接事件
     for (const NetEvent& ev : net.DrainEvents()) {
         if (ev.type == NetEventType::Connected) {
             (void)m_clients[ev.peerId];
@@ -78,27 +125,47 @@ void ReplicationServer::Step(NetworkManager& net, float deltaTime) {
             if (msgType == kRepMsgClientInput) {
                 ClientInputCmd cmd;
                 std::uint8_t jumpU8 = 0;
+                std::uint32_t clientLastTick = 0;
                 if (!br.ReadU32(cmd.seq) || !br.ReadF32(cmd.dt) || !br.ReadVec3(cmd.moveDir) || !br.ReadU8(jumpU8)) {
                     continue;
                 }
+                if (!std::isfinite(cmd.dt) || !IsFiniteVec3(cmd.moveDir)) {
+                    continue;
+                }
                 cmd.jump = (jumpU8 != 0);
+                cmd.dt = std::clamp(cmd.dt, 0.0f, 0.1f);
                 auto& cli = m_clients[ev.peerId];
-                if (cmd.seq > cli.lastInputSeq) {
+                if (br.ReadU32(clientLastTick)) {
+                    AckClientSnapshot(cli, clientLastTick, m_entities);
+                }
+                if (cmd.seq > cli.lastInputSeq &&
+                    cli.inputsThisTick < 16u &&
+                    (cli.inputDtBudgetUsed + cmd.dt) <= maxInputDtPerTick) {
                     cli.lastInputSeq = cmd.seq;
+                    cli.inputDtBudgetUsed += cmd.dt;
+                    ++cli.inputsThisTick;
                     if (auto eIt = m_entities.find(cli.avatarNetId); eIt != m_entities.end()) {
                         SimulateMoveStep(eIt->second, cmd, m_cfg.moveSpeed);
                     }
+                }
+            } else if (msgType == kRepMsgSnapshotAck) {
+                std::uint32_t ackedTick = 0;
+                if (br.ReadU32(ackedTick)) {
+                    AckClientSnapshot(m_clients[ev.peerId], ackedTick, m_entities);
                 }
             }
         }
     }
 
-    const float tickStep = 1.0f / std::max(1.0f, m_cfg.tickRateHz);
     if (m_tickAccum < tickStep) return;
 
     while (m_tickAccum >= tickStep) {
         m_tickAccum -= tickStep;
         ++m_serverTick;
+    }
+    for (auto& [_, cli] : m_clients) {
+        cli.inputDtBudgetUsed = 0.0f;
+        cli.inputsThisTick = 0u;
     }
 
     // 2. 记录本 tick 延迟补偿历史帧
@@ -139,16 +206,25 @@ void ReplicationServer::Step(NetworkManager& net, float deltaTime) {
 
         std::unordered_set<std::uint32_t> visibleNow;
         if (hasFocus) {
-            const int cx = static_cast<int>(std::floor(focusPos.x / cellSz));
-            const int cz = static_cast<int>(std::floor(focusPos.z / cellSz));
-            for (int dz = -cellRad; dz <= cellRad; ++dz) {
-                for (int dx = -cellRad; dx <= cellRad; ++dx) {
-                    auto gIt = grid.find(PackAoiCell(cx + dx, cz + dz));
-                    if (gIt == grid.end()) continue;
-                    for (std::uint32_t nid : gIt->second) {
-                        const auto& st = m_entities.at(nid);
-                        if (nid == cli.avatarNetId || glm::length2(st.position - focusPos) <= aoiR2) {
-                            visibleNow.insert(nid);
+            const std::uint64_t gridChecks = static_cast<std::uint64_t>(2 * cellRad + 1) * static_cast<std::uint64_t>(2 * cellRad + 1);
+            if (gridChecks > m_entities.size()) {
+                for (const auto& [nid, st] : m_entities) {
+                    if (nid == cli.avatarNetId || glm::length2(st.position - focusPos) <= aoiR2) {
+                        visibleNow.insert(nid);
+                    }
+                }
+            } else {
+                const int cx = static_cast<int>(std::floor(focusPos.x / cellSz));
+                const int cz = static_cast<int>(std::floor(focusPos.z / cellSz));
+                for (int dz = -cellRad; dz <= cellRad; ++dz) {
+                    for (int dx = -cellRad; dx <= cellRad; ++dx) {
+                        auto gIt = grid.find(PackAoiCell(cx + dx, cz + dz));
+                        if (gIt == grid.end()) continue;
+                        for (std::uint32_t nid : gIt->second) {
+                            const auto& st = m_entities.at(nid);
+                            if (nid == cli.avatarNetId || glm::length2(st.position - focusPos) <= aoiR2) {
+                                visibleNow.insert(nid);
+                            }
                         }
                     }
                 }
@@ -157,15 +233,24 @@ void ReplicationServer::Step(NetworkManager& net, float deltaTime) {
             for (const auto& [nid, _] : m_entities) visibleNow.insert(nid);
         }
 
-        // 通知已离开 AOI 或被销毁的实体
+        // 通知已离开 AOI 或被销毁的实体（附带 serverTick 并同步清理在途快照记录防延迟 ACK 复活基线）
         for (auto it = cli.activeAoi.begin(); it != cli.activeAoi.end(); ) {
             if (visibleNow.find(*it) == visibleNow.end()) {
+                const std::uint32_t deadNid = *it;
                 ByteWriter dw;
                 dw.WriteU8(kRepMsgDespawn);
-                dw.WriteU32(*it);
+                dw.WriteU32(deadNid);
+                dw.WriteU32(m_serverTick);
                 net.SendToClient(clientId, NetChannel::ReliableOrdered, dw.Data().data(), dw.Data().size());
-                cli.baselines.erase(*it);
-                cli.priorityAccum.erase(*it);
+                cli.baselines.erase(deadNid);
+                cli.priorityAccum.erase(deadNid);
+                for (auto& snap : cli.sentSnapshots) {
+                    snap.states.erase(
+                        std::remove_if(snap.states.begin(), snap.states.end(),
+                            [deadNid](const auto& pair) { return pair.first == deadNid; }),
+                        snap.states.end()
+                    );
+                }
                 it = cli.activeAoi.erase(it);
             } else {
                 ++it;
@@ -195,7 +280,11 @@ void ReplicationServer::Step(NetworkManager& net, float deltaTime) {
                 if (cur.flags != base.flags) mask |= kMaskFlags;
             }
             float& p = cli.priorityAccum[nid];
-            p += (nid == cli.avatarNetId) ? 100.0f : (mask != 0 ? 10.0f : 1.0f);
+            if (nid == cli.avatarNetId) {
+                p = 1e6f;
+            } else if (mask != 0) {
+                p = std::min(p + 10.0f, 10000.0f);
+            }
             if (mask != 0 || nid == cli.avatarNetId) {
                 cands.push_back({nid, p, mask});
             }
@@ -205,16 +294,18 @@ void ReplicationServer::Step(NetworkManager& net, float deltaTime) {
             return a.prio > b.prio;
         });
 
-        // 打包快照，严格遵守 maxBytesPerClientPerTick 带宽上限
+        // 打包快照，严格遵守 maxBytesPerClientPerTick 带宽上限；仅将待确认状态记入 sentSnapshots
         ByteWriter bw;
         bw.WriteU8(kRepMsgSnapshot);
         bw.WriteU32(m_serverTick);
-        bw.WriteF32(static_cast<float>(m_serverTime));
+        bw.WriteF64(m_serverTime);
         bw.WriteU32(cli.avatarNetId);
         bw.WriteU32(cli.lastInputSeq);
         const std::size_t countPos = bw.Data().size();
         bw.WriteU16(0u);
 
+        SentSnapshot sentRecord;
+        sentRecord.tick = m_serverTick;
         std::uint16_t packedCount = 0;
         const std::size_t budget = std::max<std::size_t>(64u, m_cfg.maxBytesPerClientPerTick);
         for (const Cand& c : cands) {
@@ -231,12 +322,16 @@ void ReplicationServer::Step(NetworkManager& net, float deltaTime) {
                 break;
             }
             bw.WriteBytes(item.Data().data(), item.Data().size());
-            cli.baselines[c.netId] = cur;
+            sentRecord.states.emplace_back(c.netId, cur);
             cli.priorityAccum[c.netId] = 0.0f;
             ++packedCount;
         }
 
         if (packedCount > 0 || cli.avatarNetId != 0) {
+            if (!sentRecord.states.empty()) {
+                if (cli.sentSnapshots.size() >= 32u) cli.sentSnapshots.pop_front();
+                cli.sentSnapshots.push_back(std::move(sentRecord));
+            }
             std::vector<std::uint8_t> pkt = bw.Take();
             pkt[countPos + 0] = static_cast<std::uint8_t>(packedCount & 0xFFu);
             pkt[countPos + 1] = static_cast<std::uint8_t>((packedCount >> 8) & 0xFFu);
@@ -270,6 +365,9 @@ void ReplicationServer::Clear() {
 }
 
 void ReplicationClient::SendInput(NetworkManager& net, const ClientInputCmd& cmd) {
+    while (m_unackedInputs.size() >= 256u) {
+        m_unackedInputs.pop_front();
+    }
     m_unackedInputs.push_back(cmd);
     SimulateMoveStep(m_localState, cmd, m_cfg.moveSpeed);
 
@@ -279,6 +377,7 @@ void ReplicationClient::SendInput(NetworkManager& net, const ClientInputCmd& cmd
     bw.WriteF32(cmd.dt);
     bw.WriteVec3(cmd.moveDir);
     bw.WriteU8(cmd.jump ? 1u : 0u);
+    bw.WriteU32(m_lastServerTick);
     net.SendToServer(NetChannel::UnreliableSequenced, bw.Data().data(), bw.Data().size());
 }
 
@@ -292,56 +391,84 @@ void ReplicationClient::Step(NetworkManager& net, float) {
         if (msgType == kRepMsgDespawn) {
             std::uint32_t nid = 0;
             if (br.ReadU32(nid)) {
-                m_remoteStates.erase(nid);
+                std::uint32_t despawnTick = m_lastServerTick;
+                (void)br.ReadU32(despawnTick);
+                auto ltIt = m_remoteLastTick.find(nid);
+                if (ltIt == m_remoteLastTick.end() || despawnTick >= ltIt->second) {
+                    m_remoteStates.erase(nid);
+                    m_remoteLastTick.erase(nid);
+                    m_interpolator.RemoveEntity(nid);
+                }
             }
         } else if (msgType == kRepMsgSnapshot) {
             std::uint32_t serverTick = 0;
-            float serverTimeF = 0.0f;
+            double serverTimeD = 0.0;
             std::uint32_t avatarNetId = 0;
             std::uint32_t lastAckedSeq = 0;
             std::uint16_t count = 0;
-            if (!br.ReadU32(serverTick) || !br.ReadF32(serverTimeF) ||
+            if (!br.ReadU32(serverTick) || !br.ReadF64(serverTimeD) ||
                 !br.ReadU32(avatarNetId) || !br.ReadU32(lastAckedSeq) || !br.ReadU16(count)) {
                 continue;
             }
-            if (serverTick < m_lastServerTick) continue;
+            if (!std::isfinite(serverTimeD)) continue;
+            if (serverTick <= m_lastServerTick) continue;
             m_lastServerTick = serverTick;
-            m_lastServerTime = static_cast<double>(serverTimeF);
+            m_lastServerTime = serverTimeD;
             m_localNetId = avatarNetId;
 
+            // 回传轻量级快照确认，驱使服务端基线推进与丢包增量补发
+            ByteWriter ackBw;
+            ackBw.WriteU8(kRepMsgSnapshotAck);
+            ackBw.WriteU32(serverTick);
+            net.SendToServer(NetChannel::UnreliableSequenced, ackBw.Data().data(), ackBw.Data().size());
+
             bool localUpdated = false;
-            ReplicatedEntityState authLocal = m_localState;
+            ReplicatedEntityState authLocal = m_authoritativeLocalState;
 
             for (std::uint16_t i = 0; i < count; ++i) {
                 std::uint32_t nid = 0;
                 std::uint8_t mask = 0;
                 if (!br.ReadU32(nid) || !br.ReadU8(mask)) break;
 
-                ReplicatedEntityState& st = (nid == m_localNetId) ? authLocal : m_remoteStates[nid];
-                st.netId = nid;
-                if ((mask & kMaskPos) && !br.ReadVec3(st.position)) break;
-                if ((mask & kMaskRot) && !br.ReadQuat(st.rotation)) break;
-                if ((mask & kMaskVel) && !br.ReadVec3(st.velocity)) break;
-                if ((mask & kMaskFlags) && !br.ReadU16(st.flags)) break;
+                ReplicatedEntityState decoded{};
+                if (nid == m_localNetId) {
+                    decoded = authLocal;
+                } else if (auto rIt = m_remoteStates.find(nid); rIt != m_remoteStates.end()) {
+                    decoded = rIt->second;
+                }
+                decoded.netId = nid;
+                if ((mask & kMaskPos) && !br.ReadVec3(decoded.position)) break;
+                if ((mask & kMaskRot) && !br.ReadQuat(decoded.rotation)) break;
+                if ((mask & kMaskVel) && !br.ReadVec3(decoded.velocity)) break;
+                if ((mask & kMaskFlags) && !br.ReadU16(decoded.flags)) break;
+
+                if (!IsFiniteVec3(decoded.position) || !IsFiniteQuat(decoded.rotation) || !IsFiniteVec3(decoded.velocity)) {
+                    continue;
+                }
 
                 if (nid == m_localNetId) {
+                    authLocal = decoded;
                     localUpdated = true;
                 } else {
+                    m_remoteStates[nid] = decoded;
+                    m_remoteLastTick[nid] = serverTick;
                     SnapshotInterpolator::PoseSnapshot snap;
                     snap.timestamp = m_lastServerTime;
-                    snap.position = st.position;
-                    snap.rotation = st.rotation;
-                    snap.velocity = st.velocity;
+                    snap.position = decoded.position;
+                    snap.rotation = decoded.rotation;
+                    snap.velocity = decoded.velocity;
                     m_interpolator.PushSnapshot(nid, snap);
                 }
             }
 
-            // 丢弃已确认输入；若收到本地主角权威状态则从权威状态重放未确认输入完成和解
-            while (!m_unackedInputs.empty() && m_unackedInputs.front().seq <= lastAckedSeq) {
-                m_unackedInputs.pop_front();
-            }
             if (localUpdated) {
-                m_localState = authLocal;
+                // 仅当收到服务端包含本地实体更新时丢弃已确认输入；基于持久权威态重放未确认输入完成和解
+                while (!m_unackedInputs.empty() && m_unackedInputs.front().seq <= lastAckedSeq) {
+                    m_unackedInputs.pop_front();
+                }
+                m_authoritativeLocalState = authLocal;
+                m_hasAuthoritativeLocal = true;
+                m_localState = m_authoritativeLocalState;
                 for (const ClientInputCmd& pending : m_unackedInputs) {
                     SimulateMoveStep(m_localState, pending, m_cfg.moveSpeed);
                 }
@@ -361,8 +488,11 @@ bool ReplicationClient::SampleRemoteEntity(std::uint32_t netId, double renderTim
 void ReplicationClient::Clear() {
     m_localNetId = 0;
     m_localState = ReplicatedEntityState{};
+    m_authoritativeLocalState = ReplicatedEntityState{};
+    m_hasAuthoritativeLocal = false;
     m_unackedInputs.clear();
     m_remoteStates.clear();
+    m_remoteLastTick.clear();
     m_interpolator.Clear();
     m_lastServerTick = 0;
     m_lastServerTime = 0.0;

@@ -243,11 +243,17 @@ bool IblBaker::BakeFromHdri(const ImageDataRGBA32F& hdriImage, const std::string
     nvrhi::TextureHandle envCube = makeCubeTex(kEnvSize, 1, "IBL_EnvCube");
     nvrhi::TextureHandle irrCube = makeCubeTex(kIrrSize, 1, "IBL_IrradianceCube");
     nvrhi::TextureHandle preCube = makeCubeTex(kPreSize, kPreMips, "IBL_PrefilterCube");
+    nvrhi::CommandListHandle cmd = m_device->createCommandList();
+    if (!equirectTex || !envCube || !irrCube || !preCube || !cmd) {
+        VIPTERRA_LOG_ERROR("IblBaker", "Failed to allocate GPU resources for IBL bake");
+        return false;
+    }
 
-    const Mat4 proj = glm::perspectiveRH_ZO(glm::radians(90.0f), 1.0f, 0.1f, 10.0f);
+    // NVRHI Vulkan 后端启用了负视口高度（VKViewportWithDXCoords），此处翻转 proj[1][1] 使 6 个面的采样坐标系与 Vulkan Cubemap 一致
+    Mat4 proj = glm::perspectiveRH_ZO(glm::radians(90.0f), 1.0f, 0.1f, 10.0f);
+    proj[1][1] *= -1.0f;
     const auto views = BuildCubeViewMatrices();
 
-    nvrhi::CommandListHandle cmd = m_device->createCommandList();
     cmd->open();
 
     // 上传 HDRI 像素数据
@@ -312,6 +318,7 @@ bool IblBaker::BakeFromHdri(const ImageDataRGBA32F& hdriImage, const std::string
         td.keepInitialState = true;
         td.debugName = "IBL_BRDF_LUT";
         m_brdfLut = m_device->createTexture(td);
+        if (!m_brdfLut) return false;
 
         auto brdfFb = m_device->createFramebuffer(nvrhi::FramebufferDesc().addColorAttachment(m_brdfLut));
         nvrhi::GraphicsState brdfState;

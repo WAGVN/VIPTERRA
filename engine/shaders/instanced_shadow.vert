@@ -36,6 +36,7 @@ struct ObjectGpu {
 
 layout(set = 0, binding = 0) uniform ShadowSceneUBO {
     mat4 cascadeViewProj[4];
+    vec4 timeParams;
 } scene;
 
 layout(std430, set = 0, binding = 1) readonly buffer ObjectSSBO {
@@ -54,6 +55,12 @@ void main() {
     ObjectGpu obj = objects[pc.x];
     mat4 instMat = mat4(inInstCol0, inInstCol1, inInstCol2, inInstCol3);
     vec4 worldPos = obj.model * (instMat * vec4(inPos, 1.0));
+    if (obj.styleParams.w > 0.001) {
+        float hFactor = clamp(inPos.y, 0.0, 4.0);
+        float phase = scene.timeParams.x * obj.toonShadowParams.w + worldPos.x * 0.73 + worldPos.z * 0.51;
+        float sway = sin(phase) * obj.styleParams.w * hFactor;
+        worldPos.xz += scene.timeParams.zw * sway;
+    }
     uint cascadeIdx = min(pc.z, 3u);
     gl_Position = scene.cascadeViewProj[cascadeIdx] * worldPos;
 }

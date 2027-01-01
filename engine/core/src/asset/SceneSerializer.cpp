@@ -14,6 +14,7 @@
 #include "vipterra/gameplay/InventorySystem.h"
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -23,37 +24,53 @@ namespace fs = std::filesystem;
 
 namespace vipterra {
 
+static Result ApplyComponentJsonNoBump(World& world, Entity entity, const std::string& componentName, const Json& j);
+
 namespace {
 
-Json Vec2ToJson(const Vec2& v) { return Json::array({v.x, v.y}); }
-Json Vec3ToJson(const Vec3& v) { return Json::array({v.x, v.y, v.z}); }
-Json Vec4ToJson(const Vec4& v) { return Json::array({v.x, v.y, v.z, v.w}); }
-Json QuatToJson(const Quat& q) { return Json::array({q.w, q.x, q.y, q.z}); }
+float SafeFloat(float v, float def = 0.0f) noexcept {
+    return std::isfinite(v) ? v : def;
+}
+
+Json Vec2ToJson(const Vec2& v) { return Json::array({SafeFloat(v.x), SafeFloat(v.y)}); }
+Json Vec3ToJson(const Vec3& v) { return Json::array({SafeFloat(v.x), SafeFloat(v.y), SafeFloat(v.z)}); }
+Json Vec4ToJson(const Vec4& v) { return Json::array({SafeFloat(v.x), SafeFloat(v.y), SafeFloat(v.z), SafeFloat(v.w)}); }
+Json QuatToJson(const Quat& q) { return Json::array({SafeFloat(q.w, 1.0f), SafeFloat(q.x), SafeFloat(q.y), SafeFloat(q.z)}); }
 
 Vec2 JsonToVec2(const Json& j, const Vec2& def) {
-    if (j.is_array() && j.size() >= 2) {
-        return Vec2(j[0].get<float>(), j[1].get<float>());
+    if (j.is_array() && j.size() >= 2 && j[0].is_number() && j[1].is_number()) {
+        return Vec2(SafeFloat(j[0].get<float>(), def.x), SafeFloat(j[1].get<float>(), def.y));
     }
     return def;
 }
 
 Vec3 JsonToVec3(const Json& j, const Vec3& def) {
-    if (j.is_array() && j.size() >= 3) {
-        return Vec3(j[0].get<float>(), j[1].get<float>(), j[2].get<float>());
+    if (j.is_array() && j.size() >= 3 && j[0].is_number() && j[1].is_number() && j[2].is_number()) {
+        return Vec3(SafeFloat(j[0].get<float>(), def.x),
+                    SafeFloat(j[1].get<float>(), def.y),
+                    SafeFloat(j[2].get<float>(), def.z));
     }
     return def;
 }
 
 Vec4 JsonToVec4(const Json& j, const Vec4& def) {
-    if (j.is_array() && j.size() >= 4) {
-        return Vec4(j[0].get<float>(), j[1].get<float>(), j[2].get<float>(), j[3].get<float>());
+    if (j.is_array() && j.size() >= 4 && j[0].is_number() && j[1].is_number() && j[2].is_number() && j[3].is_number()) {
+        return Vec4(SafeFloat(j[0].get<float>(), def.x),
+                    SafeFloat(j[1].get<float>(), def.y),
+                    SafeFloat(j[2].get<float>(), def.z),
+                    SafeFloat(j[3].get<float>(), def.w));
     }
     return def;
 }
 
 Quat JsonToQuat(const Json& j, const Quat& def) {
-    if (j.is_array() && j.size() >= 4) {
-        return glm::normalize(Quat(j[0].get<float>(), j[1].get<float>(), j[2].get<float>(), j[3].get<float>()));
+    if (j.is_array() && j.size() >= 4 && j[0].is_number() && j[1].is_number() && j[2].is_number() && j[3].is_number()) {
+        Quat q(SafeFloat(j[0].get<float>(), def.w),
+               SafeFloat(j[1].get<float>(), def.x),
+               SafeFloat(j[2].get<float>(), def.y),
+               SafeFloat(j[3].get<float>(), def.z));
+        const float l2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+        return (l2 > 1e-12f) ? (q * (1.0f / std::sqrt(l2))) : def;
     }
     return def;
 }
@@ -90,42 +107,45 @@ Json SerializeMaterial(const PbrMaterialData& m) {
         {"windStrength", m.windStrength},
         {"windFrequency", m.windFrequency},
         {"waterWaveScale", m.waterWaveScale},
-        {"waterWaveSpeed", m.waterWaveSpeed}
+        {"waterWaveSpeed", m.waterWaveSpeed},
+        {"voxelDynamicLighting", m.voxelDynamicLighting}
     };
 }
 
 void DeserializeMaterial(const Json& j, PbrMaterialData& m) {
-    if (j.contains("name")) m.name = j["name"].get<std::string>();
+    if (!j.is_object()) return;
+    if (j.contains("name") && j["name"].is_string()) m.name = j["name"].get<std::string>();
     if (j.contains("baseColorFactor")) m.baseColorFactor = JsonToVec4(j["baseColorFactor"], m.baseColorFactor);
-    if (j.contains("metallicFactor")) m.metallicFactor = j["metallicFactor"].get<float>();
-    if (j.contains("roughnessFactor")) m.roughnessFactor = j["roughnessFactor"].get<float>();
+    if (j.contains("metallicFactor") && j["metallicFactor"].is_number()) m.metallicFactor = SafeFloat(j["metallicFactor"].get<float>(), m.metallicFactor);
+    if (j.contains("roughnessFactor") && j["roughnessFactor"].is_number()) m.roughnessFactor = SafeFloat(j["roughnessFactor"].get<float>(), m.roughnessFactor);
     if (j.contains("emissiveFactor")) m.emissiveFactor = JsonToVec3(j["emissiveFactor"], m.emissiveFactor);
-    if (j.contains("normalScale")) m.normalScale = j["normalScale"].get<float>();
-    if (j.contains("occlusionStrength")) m.occlusionStrength = j["occlusionStrength"].get<float>();
-    if (j.contains("alphaCutoff")) m.alphaCutoff = j["alphaCutoff"].get<float>();
-    if (j.contains("alphaMode")) m.alphaMode = static_cast<AlphaMode>(j["alphaMode"].get<int>());
-    if (j.contains("doubleSided")) m.doubleSided = j["doubleSided"].get<bool>();
-    if (j.contains("nearestFilter")) m.nearestFilter = j["nearestFilter"].get<bool>();
+    if (j.contains("normalScale") && j["normalScale"].is_number()) m.normalScale = SafeFloat(j["normalScale"].get<float>(), m.normalScale);
+    if (j.contains("occlusionStrength") && j["occlusionStrength"].is_number()) m.occlusionStrength = SafeFloat(j["occlusionStrength"].get<float>(), m.occlusionStrength);
+    if (j.contains("alphaCutoff") && j["alphaCutoff"].is_number()) m.alphaCutoff = SafeFloat(j["alphaCutoff"].get<float>(), m.alphaCutoff);
+    if (j.contains("alphaMode") && j["alphaMode"].is_number_integer()) m.alphaMode = static_cast<AlphaMode>(j["alphaMode"].get<int>());
+    if (j.contains("doubleSided") && j["doubleSided"].is_boolean()) m.doubleSided = j["doubleSided"].get<bool>();
+    if (j.contains("nearestFilter") && j["nearestFilter"].is_boolean()) m.nearestFilter = j["nearestFilter"].get<bool>();
     if (j.contains("uvScale")) m.uvScale = JsonToVec2(j["uvScale"], m.uvScale);
     if (j.contains("uvOffset")) m.uvOffset = JsonToVec2(j["uvOffset"], m.uvOffset);
-    if (j.contains("baseColorTexture")) m.baseColorTexture = j["baseColorTexture"].get<std::string>();
-    if (j.contains("normalTexture")) m.normalTexture = j["normalTexture"].get<std::string>();
-    if (j.contains("metallicRoughnessTexture")) m.metallicRoughnessTexture = j["metallicRoughnessTexture"].get<std::string>();
-    if (j.contains("occlusionTexture")) m.occlusionTexture = j["occlusionTexture"].get<std::string>();
-    if (j.contains("emissiveTexture")) m.emissiveTexture = j["emissiveTexture"].get<std::string>();
-    if (j.contains("shadingModel")) m.shadingModel = static_cast<ShadingModel>(j["shadingModel"].get<int>());
+    if (j.contains("baseColorTexture") && j["baseColorTexture"].is_string()) m.baseColorTexture = j["baseColorTexture"].get<std::string>();
+    if (j.contains("normalTexture") && j["normalTexture"].is_string()) m.normalTexture = j["normalTexture"].get<std::string>();
+    if (j.contains("metallicRoughnessTexture") && j["metallicRoughnessTexture"].is_string()) m.metallicRoughnessTexture = j["metallicRoughnessTexture"].get<std::string>();
+    if (j.contains("occlusionTexture") && j["occlusionTexture"].is_string()) m.occlusionTexture = j["occlusionTexture"].get<std::string>();
+    if (j.contains("emissiveTexture") && j["emissiveTexture"].is_string()) m.emissiveTexture = j["emissiveTexture"].get<std::string>();
+    if (j.contains("shadingModel") && j["shadingModel"].is_number_integer()) m.shadingModel = static_cast<ShadingModel>(j["shadingModel"].get<int>());
     if (j.contains("toonShadowColor")) m.toonShadowColor = JsonToVec3(j["toonShadowColor"], m.toonShadowColor);
-    if (j.contains("toonShadowThreshold")) m.toonShadowThreshold = j["toonShadowThreshold"].get<float>();
-    if (j.contains("toonShadowSmoothness")) m.toonShadowSmoothness = j["toonShadowSmoothness"].get<float>();
+    if (j.contains("toonShadowThreshold") && j["toonShadowThreshold"].is_number()) m.toonShadowThreshold = SafeFloat(j["toonShadowThreshold"].get<float>(), m.toonShadowThreshold);
+    if (j.contains("toonShadowSmoothness") && j["toonShadowSmoothness"].is_number()) m.toonShadowSmoothness = SafeFloat(j["toonShadowSmoothness"].get<float>(), m.toonShadowSmoothness);
     if (j.contains("rimColor")) m.rimColor = JsonToVec3(j["rimColor"], m.rimColor);
-    if (j.contains("rimPower")) m.rimPower = j["rimPower"].get<float>();
-    if (j.contains("rimIntensity")) m.rimIntensity = j["rimIntensity"].get<float>();
-    if (j.contains("outlineWidth")) m.outlineWidth = j["outlineWidth"].get<float>();
+    if (j.contains("rimPower") && j["rimPower"].is_number()) m.rimPower = SafeFloat(j["rimPower"].get<float>(), m.rimPower);
+    if (j.contains("rimIntensity") && j["rimIntensity"].is_number()) m.rimIntensity = SafeFloat(j["rimIntensity"].get<float>(), m.rimIntensity);
+    if (j.contains("outlineWidth") && j["outlineWidth"].is_number()) m.outlineWidth = SafeFloat(j["outlineWidth"].get<float>(), m.outlineWidth);
     if (j.contains("outlineColor")) m.outlineColor = JsonToVec4(j["outlineColor"], m.outlineColor);
-    if (j.contains("windStrength")) m.windStrength = j["windStrength"].get<float>();
-    if (j.contains("windFrequency")) m.windFrequency = j["windFrequency"].get<float>();
-    if (j.contains("waterWaveScale")) m.waterWaveScale = j["waterWaveScale"].get<float>();
-    if (j.contains("waterWaveSpeed")) m.waterWaveSpeed = j["waterWaveSpeed"].get<float>();
+    if (j.contains("windStrength") && j["windStrength"].is_number()) m.windStrength = SafeFloat(j["windStrength"].get<float>(), m.windStrength);
+    if (j.contains("windFrequency") && j["windFrequency"].is_number()) m.windFrequency = SafeFloat(j["windFrequency"].get<float>(), m.windFrequency);
+    if (j.contains("waterWaveScale") && j["waterWaveScale"].is_number()) m.waterWaveScale = SafeFloat(j["waterWaveScale"].get<float>(), m.waterWaveScale);
+    if (j.contains("waterWaveSpeed") && j["waterWaveSpeed"].is_number()) m.waterWaveSpeed = SafeFloat(j["waterWaveSpeed"].get<float>(), m.waterWaveSpeed);
+    if (j.contains("voxelDynamicLighting") && j["voxelDynamicLighting"].is_boolean()) m.voxelDynamicLighting = j["voxelDynamicLighting"].get<bool>();
 }
 
 void CollectSubtree(const World& world, Entity e, std::vector<Entity>& out) {
@@ -143,7 +163,9 @@ struct PrefabTemplate {
     std::vector<int> parentIndices;
     std::vector<int> boneAttachTargetIndices;
     std::vector<int> camRigTargetIndices;
+    std::vector<int> skeletonLinkTargetIndices;
     int rootIndex = 0;
+    std::size_t sourceBytes = 0;
     bool hasMtime = false;
     fs::file_time_type mtime{};
 };
@@ -156,6 +178,125 @@ std::mutex& PrefabCacheMutex() {
 std::unordered_map<std::string, std::shared_ptr<const PrefabTemplate>>& PrefabCacheMap() {
     static std::unordered_map<std::string, std::shared_ptr<const PrefabTemplate>> s_cache;
     return s_cache;
+}
+
+std::shared_ptr<const PrefabTemplate> GetOrBuildPrefabTemplate(
+    const std::string& path,
+    std::size_t* outEstimatedBytes = nullptr
+) {
+    const std::string resolved = FileSystem::ResolveAssetPath(path);
+    std::error_code ec;
+    const auto diskMtime = fs::last_write_time(fs::u8path(resolved), ec);
+    const bool hasDiskMtime = !ec;
+
+    {
+        std::lock_guard<std::mutex> lock(PrefabCacheMutex());
+        auto& cache = PrefabCacheMap();
+        if (auto it = cache.find(resolved); it != cache.end() && it->second) {
+            if (!hasDiskMtime || (it->second->hasMtime && it->second->mtime == diskMtime)) {
+                if (outEstimatedBytes) *outEstimatedBytes = it->second->sourceBytes;
+                return it->second;
+            }
+        }
+    }
+
+    std::string text;
+    if (!FileSystem::ReadTextFile(resolved, text)) {
+        VIPTERRA_LOG_ERROR("Prefab", "Failed to read prefab: ", resolved);
+        return nullptr;
+    }
+
+    Json doc;
+    try {
+        doc = Json::parse(text);
+    } catch (const std::exception& ex) {
+        VIPTERRA_LOG_ERROR("Prefab", "Failed to parse prefab JSON: ", ex.what());
+        return nullptr;
+    }
+
+    if (!doc.contains("entities") || !doc["entities"].is_array() || doc["entities"].empty()) {
+        return nullptr;
+    }
+
+    auto built = std::make_shared<PrefabTemplate>();
+    built->hasMtime = hasDiskMtime;
+    built->mtime = diskMtime;
+    built->sourceBytes = text.size();
+
+    const std::string origRootUuid = doc.value("rootUuid", "");
+    std::unordered_map<std::string, int> oldUuidToIdx;
+    std::vector<std::string> parentUuids;
+    oldUuidToIdx.reserve(doc["entities"].size());
+    built->entities.reserve(doc["entities"].size());
+    parentUuids.reserve(doc["entities"].size());
+
+    bool foundRoot = false;
+    for (const auto& ej : doc["entities"]) {
+        const std::string oldUuid = ej.value("uuid", "");
+        const std::string name = ej.value("name", "PrefabEntity");
+        const int curIdx = static_cast<int>(built->entities.size());
+        if (!foundRoot && ((!origRootUuid.empty() && oldUuid == origRootUuid) || origRootUuid.empty())) {
+            built->rootIndex = curIdx;
+            foundRoot = true;
+        }
+
+        Entity e = built->protoWorld.CreateEntity(name);
+        built->entities.push_back(e);
+        if (!oldUuid.empty()) {
+            oldUuidToIdx[oldUuid] = curIdx;
+        }
+
+        if (ej.contains("components") && ej["components"].is_object()) {
+            for (const auto& [compName, compVal] : ej["components"].items()) {
+                Json copy = compVal;
+                if (compName == "Tag") {
+                    copy.erase("uuid");
+                }
+                ApplyComponentJsonNoBump(built->protoWorld, e, compName, copy);
+            }
+        }
+        parentUuids.push_back(ej.value("parentUuid", ""));
+    }
+
+    built->parentIndices.assign(built->entities.size(), -1);
+    built->boneAttachTargetIndices.assign(built->entities.size(), -1);
+    built->camRigTargetIndices.assign(built->entities.size(), -1);
+    built->skeletonLinkTargetIndices.assign(built->entities.size(), -1);
+    for (std::size_t i = 0; i < built->entities.size(); ++i) {
+        if (!parentUuids[i].empty()) {
+            if (auto it = oldUuidToIdx.find(parentUuids[i]); it != oldUuidToIdx.end()) {
+                built->parentIndices[i] = it->second;
+            }
+        }
+        if (const auto* ba = built->protoWorld.GetComponent<BoneAttachmentComponent>(built->entities[i])) {
+            if (ba->targetUuid.IsValid()) {
+                if (auto it = oldUuidToIdx.find(ba->targetUuid.ToHexString()); it != oldUuidToIdx.end()) {
+                    built->boneAttachTargetIndices[i] = it->second;
+                }
+            }
+        }
+        if (const auto* rig = built->protoWorld.GetComponent<CameraRigComponent>(built->entities[i])) {
+            if (rig->targetUuid.IsValid()) {
+                if (auto it = oldUuidToIdx.find(rig->targetUuid.ToHexString()); it != oldUuidToIdx.end()) {
+                    built->camRigTargetIndices[i] = it->second;
+                }
+            }
+        }
+        if (const auto* sl = built->protoWorld.GetComponent<SkeletonLinkComponent>(built->entities[i])) {
+            if (sl->animatorUuid.IsValid()) {
+                if (auto it = oldUuidToIdx.find(sl->animatorUuid.ToHexString()); it != oldUuidToIdx.end()) {
+                    built->skeletonLinkTargetIndices[i] = it->second;
+                }
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(PrefabCacheMutex());
+        PrefabCacheMap()[resolved] = built;
+    }
+    if (outEstimatedBytes) *outEstimatedBytes = built->sourceBytes;
+    return built;
 }
 
 } // namespace
@@ -271,7 +412,8 @@ Json SceneSerializer::SerializeComponentJson(const World& world, Entity entity, 
                 {"spatial3D", c->spatial3D},
                 {"playOnStart", c->playOnStart},
                 {"bus", static_cast<int>(c->bus)},
-                {"rolloff", static_cast<int>(c->rolloff)}
+                {"rolloff", static_cast<int>(c->rolloff)},
+                {"rolloffFactor", c->rolloffFactor}
             };
         }
     } else if (componentName == "AudioListener") {
@@ -304,7 +446,12 @@ Json SceneSerializer::SerializeComponentJson(const World& world, Entity entity, 
                 {"lookAtWorldTarget", Vec3ToJson(c->lookAtWorldTarget)},
                 {"lookAtBoneName", c->lookAtBoneName},
                 {"lookAtWeight", c->lookAtWeight},
-                {"lookAtMaxAngleDeg", c->lookAtMaxAngleDeg}
+                {"lookAtMaxAngleDeg", c->lookAtMaxAngleDeg},
+                {"extractRootMotion", c->extractRootMotion},
+                {"rootMotionBoneName", c->rootMotionBoneName},
+                {"enableFootIk", c->enableFootIk},
+                {"leftFootBone", c->leftFootBone},
+                {"rightFootBone", c->rightFootBone}
             };
         }
     } else if (componentName == "BoneAttachment") {
@@ -395,10 +542,15 @@ Json SceneSerializer::SerializeComponentJson(const World& world, Entity entity, 
         if (const auto* c = world.GetComponent<TerrainComponent>(entity)) {
             Json lPaths = Json::array();
             for (const auto& p : c->layerAlbedoPaths) lPaths.push_back(p);
+            Json nPaths = Json::array();
+            for (const auto& p : c->layerNormalPaths) nPaths.push_back(p);
+            Json lodDists = Json::array();
+            for (float d : c->lodDistances) lodDists.push_back(d);
             Json out = {
                 {"heightmapPath", c->heightmapPath},
                 {"splatmapPath", c->splatmapPath},
                 {"layerAlbedoPaths", std::move(lPaths)},
+                {"layerNormalPaths", std::move(nPaths)},
                 {"layerUvScales", Vec4ToJson(c->layerUvScales)},
                 {"layerRoughness", Vec4ToJson(c->layerRoughness)},
                 {"sizeX", c->sizeX},
@@ -406,7 +558,13 @@ Json SceneSerializer::SerializeComponentJson(const World& world, Entity entity, 
                 {"maxHeight", c->maxHeight},
                 {"sampleCount", c->sampleCount},
                 {"castShadows", c->castShadows},
-                {"receiveShadows", c->receiveShadows}
+                {"receiveShadows", c->receiveShadows},
+                {"isTiled", c->isTiled},
+                {"tileX", c->tileX},
+                {"tileZ", c->tileZ},
+                {"maxLodLevels", c->maxLodLevels},
+                {"skirtDepth", c->skirtDepth},
+                {"lodDistances", std::move(lodDists)}
             };
             if (c->heightmapPath.empty() && !c->heights.empty()) {
                 out["heights"] = c->heights;
@@ -552,6 +710,7 @@ Json SceneSerializer::SerializeComponentJson(const World& world, Entity entity, 
 static Result ApplyComponentJsonNoBump(World& world, Entity entity, const std::string& componentName, const Json& j) {
     if (!world.IsAlive(entity)) return Result::Fail("实体不存在");
     if (!j.is_object()) return Result::Fail("组件 JSON 数据必须是对象");
+    try {
 
     if (componentName == "Tag") {
         auto& c = world.GetOrAddComponent<TagComponent>(entity);
@@ -646,6 +805,7 @@ static Result ApplyComponentJsonNoBump(World& world, Entity entity, const std::s
         if (j.contains("playOnStart")) c.playOnStart = j["playOnStart"].get<bool>();
         if (j.contains("bus")) c.bus = static_cast<AudioBus>(j["bus"].get<int>());
         if (j.contains("rolloff")) c.rolloff = static_cast<AudioRolloff>(j["rolloff"].get<int>());
+        if (j.contains("rolloffFactor")) c.rolloffFactor = j["rolloffFactor"].get<float>();
     } else if (componentName == "AudioListener") {
         auto& c = world.GetOrAddComponent<AudioListenerComponent>(entity);
         if (j.contains("isPrimary")) c.isPrimary = j["isPrimary"].get<bool>();
@@ -673,13 +833,24 @@ static Result ApplyComponentJsonNoBump(World& world, Entity entity, const std::s
         if (j.contains("lookAtEnabled")) c.lookAtEnabled = j["lookAtEnabled"].get<bool>();
         if (j.contains("lookAtWorldTarget")) c.lookAtWorldTarget = JsonToVec3(j["lookAtWorldTarget"], c.lookAtWorldTarget);
         if (j.contains("lookAtBoneName")) c.lookAtBoneName = j["lookAtBoneName"].get<std::string>();
-        if (j.contains("lookAtWeight")) c.lookAtWeight = j["lookAtWeight"].get<float>();
-        if (j.contains("lookAtMaxAngleDeg")) c.lookAtMaxAngleDeg = j["lookAtMaxAngleDeg"].get<float>();
+        if (j.contains("lookAtWeight")) c.lookAtWeight = SafeFloat(j["lookAtWeight"].get<float>(), c.lookAtWeight);
+        if (j.contains("lookAtMaxAngleDeg")) c.lookAtMaxAngleDeg = SafeFloat(j["lookAtMaxAngleDeg"].get<float>(), c.lookAtMaxAngleDeg);
+        if (j.contains("extractRootMotion") && j["extractRootMotion"].is_boolean()) c.extractRootMotion = j["extractRootMotion"].get<bool>();
+        if (j.contains("rootMotionBoneName") && j["rootMotionBoneName"].is_string()) c.rootMotionBoneName = j["rootMotionBoneName"].get<std::string>();
+        if (j.contains("enableFootIk") && j["enableFootIk"].is_boolean()) c.enableFootIk = j["enableFootIk"].get<bool>();
+        if (j.contains("leftFootBone") && j["leftFootBone"].is_string()) c.leftFootBone = j["leftFootBone"].get<std::string>();
+        if (j.contains("rightFootBone") && j["rightFootBone"].is_string()) c.rightFootBone = j["rightFootBone"].get<std::string>();
     } else if (componentName == "BoneAttachment") {
         auto& c = world.GetOrAddComponent<BoneAttachmentComponent>(entity);
-        if (j.contains("targetUuid")) {
+        if (j.contains("targetUuid") && j["targetUuid"].is_string()) {
             const std::string us = j["targetUuid"].get<std::string>();
-            if (!us.empty()) c.targetUuid = Uuid::FromHexString(us);
+            if (us.empty()) {
+                c.targetUuid = Uuid{};
+                c.targetEntity = Entity::Null();
+            } else {
+                c.targetUuid = Uuid::FromHexString(us);
+                c.targetEntity = c.targetUuid.IsValid() ? world.FindEntityByUuid(c.targetUuid) : Entity::Null();
+            }
         }
         if (j.contains("boneName")) c.boneName = j["boneName"].get<std::string>();
         if (j.contains("localPosition")) c.localPosition = JsonToVec3(j["localPosition"], c.localPosition);
@@ -687,9 +858,15 @@ static Result ApplyComponentJsonNoBump(World& world, Entity entity, const std::s
         if (j.contains("localScale")) c.localScale = JsonToVec3(j["localScale"], c.localScale);
     } else if (componentName == "SkeletonLink") {
         auto& c = world.GetOrAddComponent<SkeletonLinkComponent>(entity);
-        if (j.contains("animatorUuid")) {
+        if (j.contains("animatorUuid") && j["animatorUuid"].is_string()) {
             const std::string us = j["animatorUuid"].get<std::string>();
-            if (!us.empty()) c.animatorUuid = Uuid::FromHexString(us);
+            if (us.empty()) {
+                c.animatorUuid = Uuid{};
+                c.animatorEntity = Entity::Null();
+            } else {
+                c.animatorUuid = Uuid::FromHexString(us);
+                c.animatorEntity = c.animatorUuid.IsValid() ? world.FindEntityByUuid(c.animatorUuid) : Entity::Null();
+            }
         }
     } else if (componentName == "LodGroup") {
         auto& c = world.GetOrAddComponent<LodGroupComponent>(entity);
@@ -760,6 +937,10 @@ static Result ApplyComponentJsonNoBump(World& world, Entity entity, const std::s
             const std::size_t n = std::min<std::size_t>(4u, j["layerAlbedoPaths"].size());
             for (std::size_t i = 0; i < n; ++i) c.layerAlbedoPaths[i] = j["layerAlbedoPaths"][i].get<std::string>();
         }
+        if (j.contains("layerNormalPaths") && j["layerNormalPaths"].is_array()) {
+            const std::size_t n = std::min<std::size_t>(4u, j["layerNormalPaths"].size());
+            for (std::size_t i = 0; i < n; ++i) c.layerNormalPaths[i] = j["layerNormalPaths"][i].get<std::string>();
+        }
         if (j.contains("layerUvScales")) c.layerUvScales = JsonToVec4(j["layerUvScales"], c.layerUvScales);
         if (j.contains("layerRoughness")) c.layerRoughness = JsonToVec4(j["layerRoughness"], c.layerRoughness);
         if (j.contains("sizeX")) c.sizeX = j["sizeX"].get<float>();
@@ -768,6 +949,15 @@ static Result ApplyComponentJsonNoBump(World& world, Entity entity, const std::s
         if (j.contains("sampleCount")) c.sampleCount = j["sampleCount"].get<std::uint32_t>();
         if (j.contains("castShadows")) c.castShadows = j["castShadows"].get<bool>();
         if (j.contains("receiveShadows")) c.receiveShadows = j["receiveShadows"].get<bool>();
+        if (j.contains("isTiled")) c.isTiled = j["isTiled"].get<bool>();
+        if (j.contains("tileX")) c.tileX = j["tileX"].get<int>();
+        if (j.contains("tileZ")) c.tileZ = j["tileZ"].get<int>();
+        if (j.contains("maxLodLevels")) c.maxLodLevels = std::clamp(j["maxLodLevels"].get<int>(), 1, 4);
+        if (j.contains("skirtDepth")) c.skirtDepth = j["skirtDepth"].get<float>();
+        if (j.contains("lodDistances") && j["lodDistances"].is_array()) {
+            const std::size_t n = std::min<std::size_t>(4u, j["lodDistances"].size());
+            for (std::size_t i = 0; i < n; ++i) c.lodDistances[i] = j["lodDistances"][i].get<float>();
+        }
         if (j.contains("heights") && j["heights"].is_array()) c.heights = j["heights"].get<std::vector<float>>();
         c.dirty = true;
     } else if (componentName == "ParticleEmitter") {
@@ -829,9 +1019,15 @@ static Result ApplyComponentJsonNoBump(World& world, Entity entity, const std::s
     } else if (componentName == "CameraRig") {
         auto& c = world.GetOrAddComponent<CameraRigComponent>(entity);
         if (j.contains("mode")) c.mode = static_cast<CameraRigMode>(j["mode"].get<int>());
-        if (j.contains("targetUuid")) {
+        if (j.contains("targetUuid") && j["targetUuid"].is_string()) {
             const std::string us = j["targetUuid"].get<std::string>();
-            if (!us.empty()) c.targetUuid = Uuid::FromHexString(us);
+            if (us.empty()) {
+                c.targetUuid = Uuid{};
+                c.targetEntity = Entity::Null();
+            } else {
+                c.targetUuid = Uuid::FromHexString(us);
+                c.targetEntity = c.targetUuid.IsValid() ? world.FindEntityByUuid(c.targetUuid) : Entity::Null();
+            }
         }
         if (j.contains("pivotOffset")) c.pivotOffset = JsonToVec3(j["pivotOffset"], c.pivotOffset);
         if (j.contains("armLength")) c.armLength = j["armLength"].get<float>();
@@ -899,6 +1095,9 @@ static Result ApplyComponentJsonNoBump(World& world, Entity entity, const std::s
     }
 
     return Result::Ok();
+    } catch (const std::exception& ex) {
+        return Result::Fail(std::string("反序列化组件 ") + componentName + " 失败: " + ex.what());
+    }
 }
 
 Result SceneSerializer::ApplyComponentJson(World& world, Entity entity, const std::string& componentName, const Json& j) {
@@ -1085,7 +1284,8 @@ Result SceneSerializer::SavePrefab(const World& world, Entity rootEntity, const 
     std::vector<Entity> subtree;
     CollectSubtree(world, rootEntity, subtree);
 
-    const std::string rootUuid = world.GetComponent<TagComponent>(rootEntity)->uuid.ToHexString();
+    const auto* rootTag = world.GetComponent<TagComponent>(rootEntity);
+    const std::string rootUuid = rootTag ? rootTag->uuid.ToHexString() : Uuid::Generate().ToHexString();
     Json doc;
     doc["format"] = "vipterra.prefab";
     doc["version"] = 1;
@@ -1121,6 +1321,19 @@ void SceneSerializer::ClearPrefabCache() {
     PrefabCacheMap().clear();
 }
 
+bool SceneSerializer::PrewarmPrefabCache(
+    const std::string& prefabPath,
+    std::size_t* outEstimatedBytes,
+    std::uint32_t* outEntityCount
+) {
+    if (outEstimatedBytes) *outEstimatedBytes = 0;
+    if (outEntityCount) *outEntityCount = 1u;
+    const auto tmpl = GetOrBuildPrefabTemplate(prefabPath, outEstimatedBytes);
+    if (!tmpl || tmpl->entities.empty()) return false;
+    if (outEntityCount) *outEntityCount = static_cast<std::uint32_t>(tmpl->entities.size());
+    return true;
+}
+
 Entity SceneSerializer::InstantiatePrefab(
     World& world,
     const std::string& path,
@@ -1129,112 +1342,7 @@ Entity SceneSerializer::InstantiatePrefab(
     const std::string& nameOverride,
     bool updateTransforms
 ) {
-    const std::string resolved = FileSystem::ResolveAssetPath(path);
-    std::error_code ec;
-    const auto diskMtime = fs::last_write_time(fs::u8path(resolved), ec);
-    const bool hasDiskMtime = !ec;
-
-    std::shared_ptr<const PrefabTemplate> tmpl;
-    {
-        std::lock_guard<std::mutex> lock(PrefabCacheMutex());
-        auto& cache = PrefabCacheMap();
-        if (auto it = cache.find(resolved); it != cache.end() && it->second) {
-            if (!hasDiskMtime || (it->second->hasMtime && it->second->mtime == diskMtime)) {
-                tmpl = it->second;
-            }
-        }
-    }
-
-    if (!tmpl) {
-        std::string text;
-        if (!FileSystem::ReadTextFile(resolved, text)) {
-            VIPTERRA_LOG_ERROR("Prefab", "Failed to read prefab: ", resolved);
-            return Entity::Null();
-        }
-
-        Json doc;
-        try {
-            doc = Json::parse(text);
-        } catch (const std::exception& ex) {
-            VIPTERRA_LOG_ERROR("Prefab", "Failed to parse prefab JSON: ", ex.what());
-            return Entity::Null();
-        }
-
-        if (!doc.contains("entities") || !doc["entities"].is_array() || doc["entities"].empty()) {
-            return Entity::Null();
-        }
-
-        auto built = std::make_shared<PrefabTemplate>();
-        built->hasMtime = hasDiskMtime;
-        built->mtime = diskMtime;
-
-        const std::string origRootUuid = doc.value("rootUuid", "");
-        std::unordered_map<std::string, int> oldUuidToIdx;
-        std::vector<std::string> parentUuids;
-        oldUuidToIdx.reserve(doc["entities"].size());
-        built->entities.reserve(doc["entities"].size());
-        parentUuids.reserve(doc["entities"].size());
-
-        bool foundRoot = false;
-        for (const auto& ej : doc["entities"]) {
-            const std::string oldUuid = ej.value("uuid", "");
-            const std::string name = ej.value("name", "PrefabEntity");
-            const int curIdx = static_cast<int>(built->entities.size());
-            if (!foundRoot && ((!origRootUuid.empty() && oldUuid == origRootUuid) || origRootUuid.empty())) {
-                built->rootIndex = curIdx;
-                foundRoot = true;
-            }
-
-            Entity e = built->protoWorld.CreateEntity(name);
-            built->entities.push_back(e);
-            if (!oldUuid.empty()) {
-                oldUuidToIdx[oldUuid] = curIdx;
-            }
-
-            if (ej.contains("components") && ej["components"].is_object()) {
-                for (const auto& [compName, compVal] : ej["components"].items()) {
-                    Json copy = compVal;
-                    if (compName == "Tag") {
-                        copy.erase("uuid");
-                    }
-                    ApplyComponentJsonNoBump(built->protoWorld, e, compName, copy);
-                }
-            }
-            parentUuids.push_back(ej.value("parentUuid", ""));
-        }
-
-        built->parentIndices.assign(built->entities.size(), -1);
-        built->boneAttachTargetIndices.assign(built->entities.size(), -1);
-        built->camRigTargetIndices.assign(built->entities.size(), -1);
-        for (std::size_t i = 0; i < built->entities.size(); ++i) {
-            if (!parentUuids[i].empty()) {
-                if (auto it = oldUuidToIdx.find(parentUuids[i]); it != oldUuidToIdx.end()) {
-                    built->parentIndices[i] = it->second;
-                }
-            }
-            if (const auto* ba = built->protoWorld.GetComponent<BoneAttachmentComponent>(built->entities[i])) {
-                if (ba->targetUuid.IsValid()) {
-                    if (auto it = oldUuidToIdx.find(ba->targetUuid.ToHexString()); it != oldUuidToIdx.end()) {
-                        built->boneAttachTargetIndices[i] = it->second;
-                    }
-                }
-            }
-            if (const auto* rig = built->protoWorld.GetComponent<CameraRigComponent>(built->entities[i])) {
-                if (rig->targetUuid.IsValid()) {
-                    if (auto it = oldUuidToIdx.find(rig->targetUuid.ToHexString()); it != oldUuidToIdx.end()) {
-                        built->camRigTargetIndices[i] = it->second;
-                    }
-                }
-            }
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(PrefabCacheMutex());
-            PrefabCacheMap()[resolved] = built;
-        }
-        tmpl = built;
-    }
-
+    std::shared_ptr<const PrefabTemplate> tmpl = GetOrBuildPrefabTemplate(path);
     if (!tmpl || tmpl->entities.empty()) return Entity::Null();
 
     // 使用 CopyEntityFrom 零 JSON 克隆实体节点并生成全新不重复 UUID
@@ -1279,6 +1387,15 @@ Entity SceneSerializer::InstantiatePrefab(
                 }
             }
         }
+        const int slIdx = tmpl->skeletonLinkTargetIndices[i];
+        if (slIdx >= 0 && static_cast<std::size_t>(slIdx) < created.size()) {
+            if (auto* sl = world.GetComponent<SkeletonLinkComponent>(created[i])) {
+                sl->animatorEntity = created[static_cast<std::size_t>(slIdx)];
+                if (const auto* tTag = world.GetComponent<TagComponent>(sl->animatorEntity)) {
+                    sl->animatorUuid = tTag->uuid;
+                }
+            }
+        }
     }
 
     const Entity newRoot = created[static_cast<std::size_t>(tmpl->rootIndex)];
@@ -1286,7 +1403,7 @@ Entity SceneSerializer::InstantiatePrefab(
         auto* tf = world.GetComponent<TransformComponent>(newRoot);
         if (positionOverride.has_value()) tf->position = *positionOverride;
         if (rotationOverride.has_value()) tf->rotation = *rotationOverride;
-        tf->dirty = true;
+        tf->InvalidateLocalCache();
         if (updateTransforms) {
             TransformSystem::UpdateSubtree(world, newRoot);
         }

@@ -31,6 +31,7 @@ VIPTERRA 采用 **`engine/`（引擎本体）与 `games/`（游戏项目）并�
 | `vipterra_runtime` | 可执行文件 | **纯发布态运行时**（`VIPTERRA_ENABLE_EDITOR=0`, `VIPTERRA_SHIPPING=1`），可直接对外分发 | **否** |
 | `vipterra_runtime_dev` | 可执行文件 | 开发态运行时（`VIPTERRA_ENABLE_EDITOR=1`），内嵌编辑器，按 `F1` 开关 | 是 |
 | `vipterra_cook` | 可执行文件 | 离线资产烘焙与区域存档诊断工具（`cook-tex` / `cook-mesh` / `inspect-region` / `migrate-region`） | **否** |
+| `vipterra_pack` | 可执行文件 | 单文件发布打包器（`--runtime` + `--project` → 一个双击即玩的自包含 exe，支持 `--inspect` 校验） | **否** |
 | `vipterra_unit_tests` | 可执行文件 | 覆盖核心模块（数学噪声、ECS、骨骼动画、体素、地形/角色/载具/弹道、UI/粒子/UDP 网络等）的 `doctest` 单元测试 | 测试链接 |
 | `vipterra_integration_tests` | 可执行文件 | 全功能端到端集成测试（Blender 蒙皮与挂点 + 地形 + 体素 + 角色/载具 + 弹道/毒圈 + 雾/Bloom/粒子/HUD + UDP 网络 + 中文编辑器 UI + 游戏导出与纯发布冒烟校验） | 测试链接 |
 | `vipterra_benchmarks` | 可执行文件 | CPU 与 Headless GPU 5 次重复性能基准与回归门禁工具（支持 `--cpu-only`、`--check-thresholds`、`--compare-baseline`） | 否 |
@@ -112,7 +113,7 @@ ctest --test-dir build -C Release --output-on-failure
 - `AddComponent<T>` / `HasComponent<T>` / `GetComponent<T>` / `GetOrAddComponent<T>` / `RemoveComponent<T>`
 - `Each<Ts...>(fn)` / `View<Ts...>()`
 
-### 4.2 全部 19 类核心组件（`engine/core/include/vipterra/ecs/Components.h`）
+### 4.2 全部 27 类核心组件（`engine/core/include/vipterra/ecs/Components.h`）
 
 | 组件类型名 | JSON 键名 | 核心字段 |
 | --- | --- | --- |
@@ -234,7 +235,7 @@ ctest --test-dir build -C Release --output-on-failure
 ## 8. 中文编辑器 UI、DPI 适配与内置 3D 变换 Gizmo
 
 - **跨平台中文字体与 Headless 支持**：自动按 DPI 缩放字号并加载项目自定义字体或操作系统自带中文无衬线字体（Windows `msyh.ttc` 等），且支持无窗口模式下离线渲染完整编辑器 Dockspace 画面。
-- **全功能检视器（Inspector）与渲染面板**：支持全部 19 类组件属性实时编辑、`+ 添加组件`（含 `Animator`、`BoneAttachment`、`LodGroup`、`CharacterController`、`Vehicle`、`Terrain`、`ParticleEmitter`）、体积雾/Bloom/暗角实时调参。
+- **全功能检视器（Inspector）与渲染面板**：支持全部 27 类组件属性实时编辑、`+ 添加组件`（含 `Animator`、`BoneAttachment`、`LodGroup`、`CharacterController`、`Vehicle`、`Terrain`、`ParticleEmitter`）、体积雾/Bloom/暗角实时调参。
 - **快捷键**：`W` 平移 / `E` 旋转 / `R` 缩放、`Ctrl+Z` / `Ctrl+Y` 撤销重做、右键 + `WASD/QE` + `Shift` 漫游、`F1` 切换 `vipterra_runtime_dev` 内嵌编辑器。
 
 ---
@@ -248,7 +249,7 @@ ctest --test-dir build -C Release --output-on-failure
 | 项目管理 | `project.create_game`, `project.export_game` | 在 `games/<name>` 创建空白工程脚手架，或打包不含编辑器的纯发布游戏 |
 | 场景管理 | `scene.new`, `scene.load`, `scene.save`, `scene.summary` | 新建/加载/保存 `.vscene` 及查询渲染统计 |
 | 实体操作 | `entity.create`, `entity.destroy`, `entity.find`, `entity.list`, `entity.inspect`, `entity.set_parent` | 全生命周期实体与层级控制 |
-| 组件操作 | `component.add`, `component.set`, `component.get`, `component.remove` | 读写全部 19 类组件 JSON 属性 |
+| 组件操作 | `component.add`, `component.set`, `component.get`, `component.remove` | 读写全部 27 类组件 JSON 属性 |
 | 资产与渲染 | `asset.import_gltf`, `asset.load_hdri`, `renderer.set_settings`, `renderer.capture_screenshot` | 导入模型、烘焙 IBL、配置 PBR/雾/Bloom 与截帧 |
 | 动画控制 | `anim.play`, `anim.crossfade` | 播放目标实体骨骼动画或平滑过渡 |
 | 体素与地形 | `voxel.generate_chunk`, `voxel.set_block`, `voxel.get_block`, `voxel.raycast`, `terrain.sample_height` | 区块生成、方块读写与 3D DDA 拾取 / 地形采样 |
@@ -256,8 +257,6 @@ ctest --test-dir build -C Release --output-on-failure
 | 视角与 Gizmo | `camera.set_editor_view`, `gizmo.set_mode`, `gizmo.select_entity`, `gizmo.apply_delta` | 编辑器视角定位、Gizmo 切换与可撤销增量变换 |
 | 撤销重做 | `undo.undo`, `undo.redo` | 操作历史回退/前进 |
 | 预制体与脚本 | `prefab.save`, `prefab.instantiate`, `script.attach`, `script.reload`, `script.exec` | 预制体保存/实例化与 Lua 脚本挂载/热重载/即时执行 |
-| 类别 | 命令名 | 功能说明 |
-| --- | --- | --- |
 | 开放世界与体素扩展 | `voxel.set_block_state`, `voxel.step_tick`, `voxel.set_dimension` | 设置带 16 位 meta 的方块状态、推进一步体素模拟刻（流体/红石/计划刻/随机刻）、切换主世界/下界/末地维度 |
 | 天空、寻路与 ARPG | `renderer.set_sky_atmosphere`, `nav.find_voxel_path`, `combat.register_reaction`, `combat.apply_damage`, `quest.update_objective`, `save.write_slot` | 配置程序化大气天空与天光倍率、体素 3D A* 寻路、注册元素/标签反应与伤害结算、推进任务目标与原子存档写入 |
 | 仿真控制 | `sim.play`, `sim.pause`, `sim.stop`, `sim.step` | 启停仿真或确定性推进 N 帧 |
@@ -265,6 +264,8 @@ ctest --test-dir build -C Release --output-on-failure
 ---
 
 ## 10. 独立发布游戏导出流程
+
+### 10.1 文件夹式导出（编辑器）
 
 1. 确保已编译纯发布态目标 `vipterra_runtime`。
 2. 在编辑器顶部工具栏点击 **“导出发布游戏”**，或通过 AI 命令 `project.export_game` 调用。
@@ -275,3 +276,13 @@ ctest --test-dir build -C Release --output-on-failure
    - `engine/shaders/`：内置运行时 GLSL 着色器
    - `export_manifest.json`：审计清单（明确标注 `"editorIncluded": false, "shippingBuild": true`）
 4. 双击可执行文件或传入 `--smoke-test-frames 5` 即可验证完全脱离编辑器独立运行。
+
+### 10.2 单文件 exe 整合包（推荐对外分发）
+
+1. 编译 `MiniCraftHost`（`VIPTERRA_ENABLE_EDITOR=0`、`VIPTERRA_SHIPPING=1` 的无控制台 GUI 发布宿主）与 `vipterra_pack`。
+2. 执行 `vipterra_pack --runtime <MiniCraftHost.exe> --project <游戏目录> --output <MiniCraft.exe> --game-name MiniCraft --game-version 0.1.0`。
+3. 输出的 `MiniCraft.exe` 在正常 PE 文件末尾携带“资源数据 + JSON 索引 + 发布包尾标”。它内嵌全部 `assets/`、游戏清单与 `engine/shaders/`，目标机器无需附带资源目录、着色器目录或 VC++ 运行库。
+4. 首次双击时，发布版运行时按 FNV-1a 逐文件校验并释放资源到 `%LOCALAPPDATA%\VIPTERRA\<游戏名>\`，随后仅从该隔离目录解析资源；之后启动复用校验通过的文件。玩家存档位于同目录的 `saves/`，重复启动或覆盖升级 exe 不会删除存档。
+5. `vipterra_pack --inspect <MiniCraft.exe>` 可只读校验包尾标、索引校验和、资源范围和内容摘要；`MiniCraft.exe --smoke-test-frames 20` 可无窗口冒烟并返回退出码。
+
+MiniCraft 的一键构建脚本为 `games/MiniCraft/package-release.ps1`，完整说明见 `docs/MiniCraft单文件发布说明.md`。

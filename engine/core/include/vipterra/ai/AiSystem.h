@@ -50,6 +50,8 @@ struct BtRuntimeState {
                 s.cursor = 0u;
                 s.readyAtTime = -1.0;
                 s.fallbackRemaining = 0.0f;
+                s.counter = 0u;
+                s.timer = 0.0f;
                 return;
             }
         }
@@ -261,6 +263,7 @@ struct AiScheduleEntry {
 class AiSystem {
 public:
     void RegisterSchedule(const std::string& role, std::vector<AiScheduleEntry> entries);
+    void AppendScheduleEntry(const std::string& role, AiScheduleEntry entry);
     std::string QueryScheduleActivity(const std::string& role, float timeOfDay01) const;
 
     void AttachBehaviorTree(Entity entity, std::shared_ptr<BtNode> root);

@@ -39,6 +39,11 @@ vec3 ReconstructViewPos(vec2 uv, float depth) {
     return viewPos.xyz / max(abs(viewPos.w), 1e-5);
 }
 
+vec3 SafeNormalize(vec3 v, vec3 fallback) {
+    float len2 = dot(v, v);
+    return (len2 > 1e-20) ? (v * inversesqrt(len2)) : fallback;
+}
+
 void main() {
     float depth = texture(sampler2D(uDepthTex, uClampSampler), inUV).r;
     if (depth >= 0.99999) {
@@ -47,12 +52,18 @@ void main() {
     }
 
     vec3 fragPos = ReconstructViewPos(inUV, depth);
-    vec3 normal = normalize(texture(sampler2D(uNormalTex, uClampSampler), inUV).xyz * 2.0 - 1.0);
-    vec3 randomVec = normalize(texture(sampler2D(uNoiseTex, uRepeatSampler), inUV * ubo.noiseScale.xy).xyz);
+    vec3 normal = SafeNormalize(texture(sampler2D(uNormalTex, uClampSampler), inUV).xyz * 2.0 - 1.0, vec3(0.0, 0.0, 1.0));
+    vec2 noiseXY = texture(sampler2D(uNoiseTex, uRepeatSampler), inUV * ubo.noiseScale.xy).xy * 2.0 - 1.0;
+    vec3 randomVec = SafeNormalize(vec3(noiseXY, 0.0), vec3(1.0, 0.0, 0.0));
 
-    // 使用 Gram-Schmidt 构建绕随机向量旋转的切线空间基矩阵 TBN
-    vec3 tangent = normalize(randomVec - normal * dot(randomVec, normal));
-    vec3 bitangent = cross(normal, tangent);
+    // 使用 Gram-Schmidt 构建绕随机向量旋转的切线空间基矩阵 TBN（共线时回退正交参考轴）
+    vec3 rawTangent = randomVec - normal * dot(randomVec, normal);
+    if (dot(rawTangent, rawTangent) <= 1e-8) {
+        vec3 fallbackAxis = (abs(normal.z) < 0.95) ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+        rawTangent = fallbackAxis - normal * dot(fallbackAxis, normal);
+    }
+    vec3 tangent = SafeNormalize(rawTangent, vec3(1.0, 0.0, 0.0));
+    vec3 bitangent = SafeNormalize(cross(normal, tangent), vec3(0.0, 1.0, 0.0));
     mat3 TBN = mat3(tangent, bitangent, normal);
 
     float radius = ubo.params.x;

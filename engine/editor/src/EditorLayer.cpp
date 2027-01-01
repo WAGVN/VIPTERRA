@@ -87,8 +87,8 @@ bool EditorLayer::LoadChineseFont(ImGuiIO& io, float fontSizePx, const std::stri
         return false;
     }
     const auto fileSizePos = ifs.tellg();
-    if (fileSizePos <= 0) {
-        VIPTERRA_LOG_WARN("EditorLayer", "Empty CJK font file: ", fontPath);
+    if (fileSizePos <= 100) {
+        VIPTERRA_LOG_WARN("EditorLayer", "Invalid/truncated CJK font file: ", fontPath);
         io.Fonts->AddFontDefault();
         io.Fonts->Build();
         return false;
@@ -106,13 +106,16 @@ bool EditorLayer::LoadChineseFont(ImGuiIO& io, float fontSizePx, const std::stri
         return false;
     }
 
-    // 组合完整中文字符集（含 ASCII、全角/半角中文标点、简体/繁体汉字及常用符号 °）
-    ImFontGlyphRangesBuilder builder;
-    builder.AddRanges(io.Fonts->GetGlyphRangesDefault());
-    builder.AddRanges(io.Fonts->GetGlyphRangesChineseFull());
-    builder.AddText("°±×÷•—…【】《》“”‘’（）、，。：；？！");
-    ImVector<ImWchar> ranges;
-    builder.BuildRanges(&ranges);
+    // 组合完整中文字符集并持久缓存，防止后续图集重建时引用悬空字形表
+    static const std::vector<ImWchar> s_cjkRanges = [&]() {
+        ImFontGlyphRangesBuilder builder;
+        builder.AddRanges(io.Fonts->GetGlyphRangesDefault());
+        builder.AddRanges(io.Fonts->GetGlyphRangesChineseFull());
+        builder.AddText("°±×÷•—…【】《》“”‘’（）、，。：；？！");
+        ImVector<ImWchar> tmp;
+        builder.BuildRanges(&tmp);
+        return std::vector<ImWchar>(tmp.Data, tmp.Data + tmp.Size);
+    }();
 
     ImFontConfig cfg;
     cfg.FontDataOwnedByAtlas = true;
@@ -121,18 +124,23 @@ bool EditorLayer::LoadChineseFont(ImGuiIO& io, float fontSizePx, const std::stri
     cfg.PixelSnapH = true;
     cfg.FontNo = 0;
 
-    ImFont* font = io.Fonts->AddFontFromMemoryTTF(ownedData, static_cast<int>(fileSize), fontSizePx, &cfg, ranges.Data);
+    ImFont* font = io.Fonts->AddFontFromMemoryTTF(ownedData, static_cast<int>(fileSize), fontSizePx, &cfg, s_cjkRanges.data());
     if (!font) {
         VIPTERRA_LOG_ERROR("EditorLayer", "ImGui failed to parse CJK font: ", fontPath);
+        io.Fonts->Clear();
+        io.FontDefault = nullptr;
         io.Fonts->AddFontDefault();
         io.Fonts->Build();
         return false;
     }
 
     io.FontDefault = font;
-    // 立即烘焙图集，确保局部 ranges 离开作用域前完成所有字形光栅化
     if (!io.Fonts->Build()) {
         VIPTERRA_LOG_ERROR("EditorLayer", "Failed to build CJK font atlas");
+        io.Fonts->Clear();
+        io.FontDefault = nullptr;
+        io.Fonts->AddFontDefault();
+        io.Fonts->Build();
         return false;
     }
 
@@ -183,6 +191,8 @@ bool EditorLayer::OnAttach(EngineApp& app) {
     refs.editorCamPos = &m_editorCamPos;
     refs.editorCamYaw = &m_editorCamYaw;
     refs.editorCamPitch = &m_editorCamPitch;
+    refs.isPlaying = &m_isPlaying;
+    refs.isPaused = &m_isPaused;
     m_commands.RegisterDefaults(refs);
 
     if (m_httpPortToStart > 0) {
@@ -234,6 +244,17 @@ bool EditorLayer::OnAttach(EngineApp& app) {
     }
     if (!m_imguiBackend.Initialize(m_app->GetVulkan().GetDevice(), m_app->GetVulkan().GetSwapChainFormat())) {
         VIPTERRA_LOG_ERROR("EditorLayer", "ImGuiNvrhiBackend initialization failed");
+        if (m_usingGlfw) {
+            ImGui_ImplGlfw_Shutdown();
+            m_usingGlfw = false;
+        }
+        if (m_imguiContext) {
+            ImGui::DestroyContext(m_imguiContext);
+            m_imguiContext = nullptr;
+        }
+        m_aiBridge.StopHttpServer();
+        m_loadedFontPath.clear();
+        m_app = nullptr;
         return false;
     }
 
@@ -303,11 +324,17 @@ void EditorLayer::OnUpdate(float deltaTime) {
     }
 
     if (!m_isPlaying && m_visible) {
-        if (input.IsKeyPressed(KeyCode::W) && !input.IsMouseDown(MouseButton::Right)) m_gizmo.SetMode(GizmoMode::Translate);
-        if (input.IsKeyPressed(KeyCode::E) && !input.IsMouseDown(MouseButton::Right)) m_gizmo.SetMode(GizmoMode::Rotate);
-        if (input.IsKeyPressed(KeyCode::R) && !input.IsMouseDown(MouseButton::Right)) m_gizmo.SetMode(GizmoMode::Scale);
-        if (input.IsKeyDown(KeyCode::LeftCtrl) && input.IsKeyPressed(KeyCode::Z)) m_undoStack.Undo();
-        if (input.IsKeyDown(KeyCode::LeftCtrl) && input.IsKeyPressed(KeyCode::Y)) m_undoStack.Redo();
+        if (m_imguiContext) {
+            ImGui::SetCurrentContext(m_imguiContext);
+        }
+        const bool wantTextInput = (ImGui::GetCurrentContext() != nullptr) && ImGui::GetIO().WantTextInput;
+        if (!wantTextInput) {
+            if (input.IsKeyPressed(KeyCode::W) && !input.IsMouseDown(MouseButton::Right)) m_gizmo.SetMode(GizmoMode::Translate);
+            if (input.IsKeyPressed(KeyCode::E) && !input.IsMouseDown(MouseButton::Right)) m_gizmo.SetMode(GizmoMode::Rotate);
+            if (input.IsKeyPressed(KeyCode::R) && !input.IsMouseDown(MouseButton::Right)) m_gizmo.SetMode(GizmoMode::Scale);
+            if (input.IsKeyDown(KeyCode::LeftCtrl) && input.IsKeyPressed(KeyCode::Z)) m_undoStack.Undo();
+            if (input.IsKeyDown(KeyCode::LeftCtrl) && input.IsKeyPressed(KeyCode::Y)) m_undoStack.Redo();
+        }
     }
 
     UpdateEditorCamera(deltaTime);
@@ -352,26 +379,58 @@ void EditorLayer::OnBeforeSceneRender(CameraViewOverride& outCameraOverride, Deb
         if (m_app->GetWorld().IsAlive(m_selectedEntity)) {
             auto* tf = m_app->GetWorld().GetComponent<TransformComponent>(m_selectedEntity);
             if (tf) {
-                if (m_viewportHovered && m_viewportSize.x > 4.0f && m_viewportSize.y > 4.0f) {
+                Mat4 parentWorld(1.0f);
+                const Entity parentEnt = m_app->GetWorld().GetParent(m_selectedEntity);
+                if (m_app->GetWorld().IsAlive(parentEnt)) {
+                    if (const auto* pTf = m_app->GetWorld().GetComponent<TransformComponent>(parentEnt)) {
+                        parentWorld = pTf->worldMatrix;
+                    }
+                }
+                if ((m_viewportHovered || m_gizmo.IsDragging()) && m_viewportSize.x > 4.0f && m_viewportSize.y > 4.0f) {
                     const ImVec2 mp = ImGui::GetMousePos();
                     const Vec2 uv((mp.x - m_viewportMin.x) / m_viewportSize.x, (mp.y - m_viewportMin.y) / m_viewportSize.y);
                     const Ray ray = TransformGizmo::BuildPickingRay(uv, outCameraOverride.view, outCameraOverride.proj);
                     const bool down = ImGui::IsMouseDown(ImGuiMouseButton_Left);
                     const bool pressed = ImGui::IsMouseClicked(ImGuiMouseButton_Left);
                     const bool released = ImGui::IsMouseReleased(ImGuiMouseButton_Left);
-                    const bool finished = m_gizmo.UpdateInteraction(ray, down, pressed, released, *tf, outCameraOverride.position, &m_gizmoStartSnapshot);
-                    if (finished) {
-                        const TransformComponent before = m_gizmoStartSnapshot;
-                        const TransformComponent after = *tf;
+                    const bool finished = m_gizmo.UpdateInteraction(ray, down, pressed, released, *tf, outCameraOverride.position, &m_gizmoStartSnapshot, parentWorld);
+                    if (m_gizmo.IsDragging() || finished) {
+                        TransformSystem::UpdateSubtree(m_app->GetWorld(), m_selectedEntity);
+                        tf = m_app->GetWorld().GetComponent<TransformComponent>(m_selectedEntity);
+                    }
+                    if (finished && tf) {
+                        const Vec3 bPos = m_gizmoStartSnapshot.position;
+                        const Quat bRot = m_gizmoStartSnapshot.rotation;
+                        const Vec3 bScale = m_gizmoStartSnapshot.scale;
+                        const Vec3 aPos = tf->position;
+                        const Quat aRot = tf->rotation;
+                        const Vec3 aScale = tf->scale;
                         const Entity target = m_selectedEntity;
+                        const auto* tag = m_app->GetWorld().GetComponent<TagComponent>(target);
+                        const Uuid targetUuid = tag ? tag->uuid : Uuid{};
+                        auto applySnap = [this, target, targetUuid](const Vec3& p, const Quat& r, const Vec3& s) {
+                            if (!m_app) return;
+                            auto& w = m_app->GetWorld();
+                            Entity e = targetUuid.IsValid() ? w.FindEntityByUuid(targetUuid) : target;
+                            if (!w.IsAlive(e)) return;
+                            if (auto* t = w.GetComponent<TransformComponent>(e)) {
+                                t->position = p;
+                                t->rotation = r;
+                                t->scale = s;
+                                t->InvalidateLocalCache();
+                                TransformSystem::UpdateSubtree(w, e);
+                            }
+                        };
                         m_undoStack.Push({
                             "Gizmo 变换",
-                            [this, target, before]() { if (m_app && m_app->GetWorld().IsAlive(target)) *m_app->GetWorld().GetComponent<TransformComponent>(target) = before; },
-                            [this, target, after]()  { if (m_app && m_app->GetWorld().IsAlive(target)) *m_app->GetWorld().GetComponent<TransformComponent>(target) = after; }
+                            [applySnap, bPos, bRot, bScale]() { applySnap(bPos, bRot, bScale); },
+                            [applySnap, aPos, aRot, aScale]() { applySnap(aPos, aRot, aScale); }
                         });
                     }
                 }
-                m_gizmo.Draw(outDebugDraw, *tf, outCameraOverride.position);
+                if (tf) {
+                    m_gizmo.Draw(outDebugDraw, *tf, outCameraOverride.position, parentWorld);
+                }
             }
         }
     } else {
@@ -468,6 +527,10 @@ void EditorLayer::DrawToolbar() {
             m_isPlaying = false;
             m_isPaused = false;
             m_app->RestorePlayModeSnapshot();
+            m_undoStack.Clear();
+            if (!m_app->GetWorld().IsAlive(m_selectedEntity)) {
+                m_selectedEntity = Entity::Null();
+            }
         }
     }
     ImGui::SameLine();
@@ -625,19 +688,27 @@ void EditorLayer::DrawInspectorPanel() {
 
     if (auto* tf = world.GetComponent<TransformComponent>(m_selectedEntity)) {
         if (ImGui::CollapsingHeader("空间变换 (Transform)", ImGuiTreeNodeFlags_DefaultOpen)) {
-            if (ImGui::DragFloat3("位置", &tf->position.x, 0.05f)) tf->dirty = true;
+            bool tfChanged = false;
+            if (ImGui::DragFloat3("位置", &tf->position.x, 0.05f)) tfChanged = true;
             Vec3 euler = tf->GetEulerDegrees();
-            if (ImGui::DragFloat3("旋转(°)", &euler.x, 0.5f)) tf->SetEulerDegrees(euler);
-            if (ImGui::DragFloat3("缩放", &tf->scale.x, 0.05f, 0.01f, 100.0f)) tf->dirty = true;
+            if (ImGui::DragFloat3("旋转(°)", &euler.x, 0.5f)) {
+                tf->SetEulerDegrees(euler);
+                tfChanged = true;
+            }
+            if (ImGui::DragFloat3("缩放", &tf->scale.x, 0.05f, 0.01f, 100.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp)) tfChanged = true;
+            if (tfChanged) {
+                tf->InvalidateLocalCache();
+                TransformSystem::UpdateSubtree(world, m_selectedEntity);
+            }
         }
     }
 
     if (auto* cam = world.GetComponent<CameraComponent>(m_selectedEntity)) {
         if (ImGui::CollapsingHeader("相机 (Camera)", ImGuiTreeNodeFlags_DefaultOpen)) {
             ImGui::Checkbox("主相机", &cam->isPrimary);
-            ImGui::SliderFloat("视野角 (FOV)", &cam->fovDegrees, 15.0f, 120.0f);
-            ImGui::DragFloat("近裁剪面", &cam->nearPlane, 0.01f, 0.01f, 10.0f);
-            ImGui::DragFloat("远裁剪面", &cam->farPlane, 1.0f, 10.0f, 5000.0f);
+            ImGui::SliderFloat("视野角 (FOV)", &cam->fovDegrees, 15.0f, 120.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::DragFloat("近裁剪面", &cam->nearPlane, 0.01f, 0.01f, 10.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::DragFloat("远裁剪面", &cam->farPlane, 1.0f, 10.0f, 5000.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
         }
     }
 
@@ -647,8 +718,8 @@ void EditorLayer::DrawInspectorPanel() {
             ImGui::Checkbox("投射阴影", &mr->castShadows);
             ImGui::Checkbox("接收阴影", &mr->receiveShadows);
             ImGui::ColorEdit4("基础色", &mr->material.baseColorFactor.x);
-            ImGui::SliderFloat("金属度", &mr->material.metallicFactor, 0.0f, 1.0f);
-            ImGui::SliderFloat("粗糙度", &mr->material.roughnessFactor, 0.04f, 1.0f);
+            ImGui::SliderFloat("金属度", &mr->material.metallicFactor, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SliderFloat("粗糙度", &mr->material.roughnessFactor, 0.04f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
             ImGui::ColorEdit3("自发光", &mr->material.emissiveFactor.x);
         }
     }
@@ -659,8 +730,8 @@ void EditorLayer::DrawInspectorPanel() {
             const char* types[] = { "方向光", "点光源", "聚光灯" };
             if (ImGui::Combo("类型", &ltype, types, 3)) lt->type = static_cast<LightType>(ltype);
             ImGui::ColorEdit3("颜色", &lt->color.x);
-            ImGui::DragFloat("强度", &lt->intensity, 0.1f, 0.0f, 100.0f);
-            ImGui::DragFloat("范围", &lt->range, 0.5f, 0.5f, 200.0f);
+            ImGui::DragFloat("强度", &lt->intensity, 0.1f, 0.0f, 100.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::DragFloat("范围", &lt->range, 0.5f, 0.5f, 200.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
             ImGui::Checkbox("软阴影", &lt->castShadows);
         }
     }
@@ -668,9 +739,9 @@ void EditorLayer::DrawInspectorPanel() {
     if (auto* env = world.GetComponent<EnvironmentComponent>(m_selectedEntity)) {
         if (ImGui::CollapsingHeader("环境与 IBL (Environment)")) {
             ImGui::Text("HDRI: %s", env->hdriPath.c_str());
-            ImGui::SliderFloat("环境光强度", &env->intensity, 0.0f, 3.0f);
-            ImGui::SliderFloat("天空盒曝光", &env->skyboxExposure, 0.0f, 3.0f);
-            ImGui::SliderFloat("环境旋转(°)", &env->rotationYawDeg, -180.0f, 180.0f);
+            ImGui::SliderFloat("环境光强度", &env->intensity, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SliderFloat("天空盒曝光", &env->skyboxExposure, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SliderFloat("环境旋转(°)", &env->rotationYawDeg, -180.0f, 180.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
             ImGui::Checkbox("显示天空盒", &env->drawSkybox);
         }
     }
@@ -680,9 +751,9 @@ void EditorLayer::DrawInspectorPanel() {
             int mt = static_cast<int>(rb->motionType);
             const char* items[] = { "静态 (Static)", "动态 (Dynamic)", "运动学 (Kinematic)" };
             if (ImGui::Combo("运动类型", &mt, items, 3)) rb->motionType = static_cast<BodyMotionType>(mt);
-            ImGui::DragFloat("质量", &rb->mass, 0.1f, 0.01f, 1000.0f);
-            ImGui::SliderFloat("摩擦系数", &rb->friction, 0.0f, 2.0f);
-            ImGui::SliderFloat("恢复弹性", &rb->restitution, 0.0f, 1.0f);
+            ImGui::DragFloat("质量", &rb->mass, 0.1f, 0.01f, 1000.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SliderFloat("摩擦系数", &rb->friction, 0.0f, 2.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SliderFloat("恢复弹性", &rb->restitution, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
             ImGui::Checkbox("启用重力", &rb->useGravity);
             ImGui::Checkbox("连续碰撞检测 (CCD)", &rb->enableCCD);
         }
@@ -694,15 +765,15 @@ void EditorLayer::DrawInspectorPanel() {
             const char* shapes[] = { "盒体 (Box)", "球体 (Sphere)", "胶囊体 (Capsule)", "圆柱 (Cylinder)", "网格 (Mesh)", "高度场 (HeightField)" };
             if (ImGui::Combo("形状", &st, shapes, 6)) col->shapeType = static_cast<ColliderShapeType>(st);
             if (col->shapeType == ColliderShapeType::Box) {
-                ImGui::DragFloat3("半尺寸", &col->boxHalfExtents.x, 0.05f, 0.01f, 100.0f);
+                ImGui::DragFloat3("半尺寸", &col->boxHalfExtents.x, 0.05f, 0.01f, 100.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
             } else if (col->shapeType == ColliderShapeType::Sphere) {
-                ImGui::DragFloat("半径", &col->sphereRadius, 0.05f, 0.01f, 100.0f);
+                ImGui::DragFloat("半径", &col->sphereRadius, 0.05f, 0.01f, 100.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
             } else if (col->shapeType == ColliderShapeType::Capsule) {
-                ImGui::DragFloat("胶囊半径", &col->capsuleRadius, 0.05f, 0.01f, 50.0f);
-                ImGui::DragFloat("胶囊半高", &col->capsuleHalfHeight, 0.05f, 0.01f, 50.0f);
+                ImGui::DragFloat("胶囊半径", &col->capsuleRadius, 0.05f, 0.01f, 50.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+                ImGui::DragFloat("胶囊半高", &col->capsuleHalfHeight, 0.05f, 0.01f, 50.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
             } else if (col->shapeType == ColliderShapeType::Cylinder) {
-                ImGui::DragFloat("圆柱半径", &col->cylinderRadius, 0.05f, 0.01f, 50.0f);
-                ImGui::DragFloat("圆柱半高", &col->cylinderHalfHeight, 0.05f, 0.01f, 50.0f);
+                ImGui::DragFloat("圆柱半径", &col->cylinderRadius, 0.05f, 0.01f, 50.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+                ImGui::DragFloat("圆柱半高", &col->cylinderHalfHeight, 0.05f, 0.01f, 50.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
             }
             ImGui::Checkbox("触发器区域", &col->isTrigger);
             char hbBuf[64]{};
@@ -722,8 +793,8 @@ void EditorLayer::DrawInspectorPanel() {
             if (ImGui::InputText("当前动画片段", clipBuf, sizeof(clipBuf))) anim->currentClip = clipBuf;
             ImGui::Checkbox("播放动画", &anim->playing);
             ImGui::Checkbox("循环播放", &anim->loop);
-            ImGui::SliderFloat("播放倍速", &anim->playbackSpeed, 0.0f, 3.0f);
-            ImGui::SliderFloat("上半身混合权重", &anim->upperBodyWeight, 0.0f, 1.0f);
+            ImGui::SliderFloat("播放倍速", &anim->playbackSpeed, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SliderFloat("上半身混合权重", &anim->upperBodyWeight, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
             ImGui::Text("骨骼数: %zu", anim->boneNames.size());
         }
     }
@@ -745,26 +816,26 @@ void EditorLayer::DrawInspectorPanel() {
             if (ImGui::Combo("当前姿态", &st, stances, 3)) {
                 m_app->GetPhysics().SetCharacterStance(world, m_selectedEntity, static_cast<CharacterStance>(st));
             }
-            ImGui::SliderFloat("爬台阶上限", &cc->maxStepHeight, 0.05f, 0.8f);
-            ImGui::SliderFloat("最大爬坡角(°)", &cc->maxSlopeAngleDeg, 15.0f, 75.0f);
+            ImGui::SliderFloat("爬台阶上限", &cc->maxStepHeight, 0.05f, 0.8f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SliderFloat("最大爬坡角(°)", &cc->maxSlopeAngleDeg, 15.0f, 75.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
             ImGui::Text("着地状态: %s", cc->isGrounded ? "是" : "否");
         }
     }
 
     if (auto* vc = world.GetComponent<VehicleComponent>(m_selectedEntity)) {
         if (ImGui::CollapsingHeader("四轮载具 (Vehicle)")) {
-            ImGui::DragFloat("车重 (kg)", &vc->chassisMass, 10.0f, 200.0f, 8000.0f);
-            ImGui::DragFloat("最大扭矩 (Nm)", &vc->maxEngineTorque, 10.0f, 50.0f, 3000.0f);
-            ImGui::SliderFloat("转向角(°)", &vc->maxSteerAngleDeg, 10.0f, 50.0f);
+            ImGui::DragFloat("车重 (kg)", &vc->chassisMass, 10.0f, 200.0f, 8000.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::DragFloat("最大扭矩 (Nm)", &vc->maxEngineTorque, 10.0f, 50.0f, 3000.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SliderFloat("转向角(°)", &vc->maxSteerAngleDeg, 10.0f, 50.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
             ImGui::Text("车速: %.1f km/h | 转速: %.0f RPM | 挡位: %d", vc->speedKmh, vc->engineRpm, vc->currentGear);
         }
     }
 
     if (auto* tc = world.GetComponent<TerrainComponent>(m_selectedEntity)) {
         if (ImGui::CollapsingHeader("高度图地形 (Terrain)")) {
-            ImGui::DragFloat("横向尺寸 X", &tc->sizeX, 1.0f, 16.0f, 4096.0f);
-            ImGui::DragFloat("纵向尺寸 Z", &tc->sizeZ, 1.0f, 16.0f, 4096.0f);
-            ImGui::DragFloat("最大海拔", &tc->maxHeight, 0.5f, 1.0f, 512.0f);
+            ImGui::DragFloat("横向尺寸 X", &tc->sizeX, 1.0f, 16.0f, 4096.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::DragFloat("纵向尺寸 Z", &tc->sizeZ, 1.0f, 16.0f, 4096.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::DragFloat("最大海拔", &tc->maxHeight, 0.5f, 1.0f, 512.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
             if (ImGui::Button("重建地形网格")) tc->dirty = true;
         }
     }
@@ -783,8 +854,8 @@ void EditorLayer::DrawInspectorPanel() {
     if (auto* as = world.GetComponent<AudioSourceComponent>(m_selectedEntity)) {
         if (ImGui::CollapsingHeader("音频源 (AudioSource)")) {
             ImGui::Text("音频文件: %s", as->clipPath.c_str());
-            ImGui::SliderFloat("音量", &as->volume, 0.0f, 2.0f);
-            ImGui::SliderFloat("音调", &as->pitch, 0.25f, 2.0f);
+            ImGui::SliderFloat("音量", &as->volume, 0.0f, 2.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SliderFloat("音调", &as->pitch, 0.25f, 2.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
             ImGui::Checkbox("循环播放", &as->loop);
             ImGui::Checkbox("3D 空间化", &as->spatial3D);
         }

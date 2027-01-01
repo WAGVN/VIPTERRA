@@ -4,6 +4,7 @@
  */
 
 #include <doctest/doctest.h>
+#include "../TestSupport.h"
 
 #include "vipterra/asset/AssetManager.h"
 #include "vipterra/ecs/TransformSystem.h"
@@ -42,7 +43,7 @@ TEST_CASE("Renderer - 4 级 CSM、正午光防 NaN、二次元 Toon/描边、程
     VulkanContextConfig vkc;
     vkc.headless = true;
     vkc.enableValidation = true;
-    REQUIRE(vk.Initialize(nullptr, vkc));
+    VIPTERRA_REQUIRE_VULKAN(vk.Initialize(nullptr, vkc));
 
     AssetManager assets;
     SceneRenderer renderer;
@@ -129,6 +130,8 @@ TEST_CASE("Renderer - 4 级 CSM、正午光防 NaN、二次元 Toon/描边、程
     ui.DrawRadialFill(Vec2(320.0f, 135.0f), 16.0f, 24.0f, 0.75f, -1.57f, Vec4(0.95f, 0.85f, 0.2f, 0.95f));
     ui.DrawCircleOutline(Vec2(320.0f, 135.0f), 25.0f, 2.0f, Vec4(1.0f, 1.0f, 1.0f, 0.9f));
 
+    camTf = world.GetComponent<TransformComponent>(cam);
+    REQUIRE(camTf != nullptr);
     const Mat4 view = glm::inverse(camTf->GetLocalMatrix());
     const Mat4 proj = SceneRenderer::BuildVulkanPerspective(60.0f, 480.0f / 270.0f, 0.1f, 500.0f);
     Vec2 heroScreen(0.0f);

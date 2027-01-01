@@ -866,3 +866,57 @@ TEST_CASE("VOX-ASYNC-STREAM: 后台异步流式生成与单帧限流同步无掉
 
     physics.Shutdown();
 }
+
+TEST_CASE("VoxelWorld Regression: light carve weak emitter preservation, corner dirtying, redstone facing & negative Raycast") {
+    VoxelWorld voxels;
+    AssetManager assets;
+    voxels.BuildDefaultAtlas(assets);
+    voxels.GetOrCreateChunk(0, 0);
+    voxels.GetOrCreateChunk(-1, -1);
+
+    // 1. 强/弱相邻光源拆墙雕刻：拆除相邻不透明方块后较弱光源照度应完整保留而非清零
+    // 区块内放置主发光块 (12, lvl=15) 与相邻荧光块/火把 (18, lvl=14) 隔墙相望
+    voxels.SetBlock(6, 10, 8, 12);
+    voxels.SetBlock(8, 10, 8, 3);
+    voxels.SetBlock(10, 10, 8, 18); // 火把（blockLight=14）
+    voxels.RecomputeAllLighting();
+    CHECK(voxels.GetBlockLight(10, 10, 8) == 14);
+    CHECK(voxels.GetBlockLight(9, 10, 8) == 13);
+    // 拆除隔墙后再移除强光源，火把周围衰减光应扩散并保留自身与邻格照明
+    voxels.SetBlock(8, 10, 8, 0);
+    voxels.SetBlock(6, 10, 8, 0);
+    CHECK(voxels.GetBlockLight(10, 10, 8) == 14);
+    CHECK(voxels.GetBlockLight(9, 10, 8) == 13);
+
+    // 2. 区块角点 (0, 10, 0) 修改应同时标脏对角邻接区块 (-1, -1) 以重建平滑 AO 网格
+    voxels.GetChunk(-1, -1)->meshDirty = false;
+    voxels.SetBlock(0, 10, 0, 3);
+    CHECK(voxels.GetChunk(-1, -1)->meshDirty);
+
+    // 3. 红石中继器朝向过滤与连通性：朝向 +X(3) 的中继器只向前 (+X) 传输，不向侧方泄露
+    voxels.SetBlock(2, 2, 8, 22);     // 电源 (15)
+    voxels.SetBlockState(3, 2, 8, 21, 0); // 线
+    voxels.SetBlockState(4, 2, 8, 23, 3); // 中继器朝向 +X (meta=3)
+    voxels.SetBlockState(5, 2, 8, 21, 0); // 前方输出线
+    voxels.SetBlockState(4, 2, 7, 21, 0); // 侧方粉线（不应被中继器直接驱动）
+    voxels.UpdateRedstoneNetwork(2, 2, 8);
+    CHECK(voxels.GetRedstonePower(5, 2, 8) == 15);
+    CHECK(voxels.GetRedstonePower(4, 2, 7) == 0);
+
+    // 4. StampStructure 镜像 + 旋转及负坐标与 FlatLayer 射线拾取
+    VoxelWorld src;
+    src.BuildDefaultAtlas(assets);
+    src.GetOrCreateChunk(0, 0);
+    src.SetBlockState(1, 2, 1, 17, 0); // 楼梯朝向 0
+    src.SetBlockState(2, 2, 1, 3, 0);
+    const VoxelStructure st = src.CaptureStructure(IVec3(1, 2, 1), IVec3(2, 2, 1), "MirrorRot");
+    voxels.StampStructure(IVec3(-6, 4, -6), st, 1, true, false, true);
+    CHECK(voxels.GetBlock(-6, 4, -6) != 0);
+
+    // 负坐标上的雪层 FlatLayer (ID 24, meta=2) 射线命中不误判
+    voxels.SetBlockState(-4, 8, -4, 24, 2);
+    const VoxelRaycastHit flatHit = voxels.Raycast(Vec3(-3.5f, 11.0f, -3.5f), Vec3(0.0f, -1.0f, 0.0f), 8.0f);
+    CHECK(flatHit.hit);
+    CHECK(flatHit.blockPos == IVec3(-4, 8, -4));
+    CHECK(flatHit.blockId == 24);
+}

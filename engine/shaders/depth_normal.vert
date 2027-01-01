@@ -32,6 +32,7 @@ layout(set = 0, binding = 0) uniform DepthNormalSceneUBO {
     mat4 view;
     mat4 proj;
     mat4 viewProj;
+    vec4 timeParams; // x = elapsedTime, y = skyLightMultiplier, z = windDirX, w = windDirZ
 } scene;
 
 layout(std430, set = 0, binding = 1) readonly buffer ObjectSSBO {
@@ -61,17 +62,27 @@ vec3 SafeNormalize(vec3 v) {
 
 void main() {
     ObjectGpu obj = objects[pc.x];
+    vec4 localPos = vec4(inPos, 1.0);
     mat4 worldMat = obj.model;
     float wSum = inWeights.x + inWeights.y + inWeights.z + inWeights.w;
     if (pc.y != 0xFFFFFFFFu && wSum > 0.001) {
         uint base = pc.y;
-        mat4 skinMat = inWeights.x * bones[base + min(inJoints.x, 127u)]
-                     + inWeights.y * bones[base + min(inJoints.y, 127u)]
-                     + inWeights.z * bones[base + min(inJoints.z, 127u)]
-                     + inWeights.w * bones[base + min(inJoints.w, 127u)];
+        uint maxBone = (pc.w > 0u) ? (pc.w - 1u) : 127u;
+        mat4 skinMat = mat4(0.0);
+        if (inWeights.x > 0.0) skinMat += inWeights.x * bones[base + min(inJoints.x, maxBone)];
+        if (inWeights.y > 0.0) skinMat += inWeights.y * bones[base + min(inJoints.y, maxBone)];
+        if (inWeights.z > 0.0) skinMat += inWeights.z * bones[base + min(inJoints.z, maxBone)];
+        if (inWeights.w > 0.0) skinMat += inWeights.w * bones[base + min(inJoints.w, maxBone)];
+        localPos = skinMat * localPos;
         worldMat = obj.model * skinMat;
     }
-    vec4 worldPos = worldMat * vec4(inPos, 1.0);
+    vec4 worldPos = obj.model * localPos;
+    if (obj.styleParams.w > 0.001) {
+        float hFactor = clamp(localPos.y, 0.0, 4.0);
+        float phase = scene.timeParams.x * obj.toonShadowParams.w + worldPos.x * 0.73 + worldPos.z * 0.51;
+        float sway = sin(phase) * obj.styleParams.w * hFactor;
+        worldPos.xz += scene.timeParams.zw * sway;
+    }
     outViewNormal = SafeNormalize(Adjugate3(mat3(scene.view * worldMat)) * inNormal);
     gl_Position = scene.viewProj * worldPos;
 }

@@ -38,6 +38,8 @@ struct TiledTerrainConfig {
 
 class TerrainSystem {
 public:
+    ~TerrainSystem();
+
     /// 扫描世界中的 TerrainComponent，将标记 dirty 的地形重建为多级 LOD 渲染网格并同步到 Jolt HeightField
     void Update(
         World& world,
@@ -61,6 +63,7 @@ public:
     bool IsAsyncPhysicsEnabled() const noexcept { return m_asyncPhysics; }
     bool HasPendingPhysicsJobs() const noexcept { return !m_pendingPhysics.empty(); }
     void WaitPendingPhysicsJobs(World& world, PhysicsWorld* physics);
+    void CancelAndDrainPhysicsJobs();
 
     /// 精确双线性采样地形世界高度（基于实体、组件或全场景多 Tile 地形）
     static float SampleHeight(const World& world, Entity terrainEntity, float worldX, float worldZ);
@@ -83,6 +86,7 @@ private:
 
     bool m_asyncPhysics = false;
     std::unordered_map<std::uint64_t, PendingHeightFieldJob> m_pendingPhysics;
+    std::vector<std::future<std::shared_ptr<void>>> m_retiredPhysicsJobs;
 };
 
 } // namespace vipterra

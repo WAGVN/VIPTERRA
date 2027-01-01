@@ -191,7 +191,11 @@ struct TransformComponent {
 
     /// 直接按旋转矩阵三列乘以缩放+平移构造局部矩阵，消除多余矩阵乘法
     Mat4 GetLocalMatrix() const {
-        const Mat3 rot = glm::toMat3(glm::normalize(rotation));
+        const float rotLen2 = glm::dot(rotation, rotation);
+        const Quat safeRot = (rotLen2 > 1e-12f)
+            ? (rotation * (1.0f / std::sqrt(rotLen2)))
+            : Quat(1.0f, 0.0f, 0.0f, 0.0f);
+        const Mat3 rot = glm::toMat3(safeRot);
         Mat4 m(1.0f);
         m[0] = Vec4(rot[0] * scale.x, 0.0f);
         m[1] = Vec4(rot[1] * scale.y, 0.0f);
@@ -343,6 +347,7 @@ struct AudioSourceComponent {
     bool playOnStart = false;
     AudioBus bus = AudioBus::SFX;
     AudioRolloff rolloff = AudioRolloff::Inverse;
+    float rolloffFactor = 1.0f;
 
     // 运行期状态与指令（由 AudioEngine 消费）
     bool isPlaying = false;

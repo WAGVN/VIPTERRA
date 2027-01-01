@@ -30,6 +30,7 @@ struct ParticleDrawBatch {
 struct ParticleDrawRange {
     std::string texturePath;
     bool additive = true;
+    bool isRibbonTrail = false;
     std::uint32_t firstVertex = 0;
     std::uint32_t vertexCount = 0;
 };
@@ -77,7 +78,7 @@ private:
 
     struct EmitterPool {
         float spawnAccumulator = 0.0f;
-        std::uint32_t rngState = 0x9E3779B9u;
+        std::uint32_t rngState = 0u;
         std::vector<ParticleInstance> particles;
     };
 

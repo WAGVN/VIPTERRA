@@ -16,6 +16,7 @@
 #include "vipterra/ecs/World.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <future>
@@ -49,13 +50,13 @@ public:
     /// 注册/获取 RGBA8 纹理图像（优先查内嵌纹理缓存，其次按磁盘路径加载）
     void RegisterTexture(const std::string& key, ImageDataRGBA8 image);
     void UnregisterTexture(const std::string& key);
-    std::shared_ptr<const ImageDataRGBA8> GetTexture(const std::string& key, bool srgb = true);
+    std::shared_ptr<const ImageDataRGBA8> GetTexture(const std::string& key, bool srgb = true, bool isNormalMap = false);
 
     /// 加载并缓存 HDRI 环境贴图
     std::shared_ptr<const ImageDataRGBA32F> GetHdri(const std::string& path);
 
     /// 异步预取资源（提交至全局 JobSystem）
-    std::shared_future<std::shared_ptr<const ImageDataRGBA8>> PrefetchTextureAsync(const std::string& key, bool srgb = true);
+    std::shared_future<std::shared_ptr<const ImageDataRGBA8>> PrefetchTextureAsync(const std::string& key, bool srgb = true, bool isNormalMap = false);
     std::shared_future<std::shared_ptr<GltfAsset>> PrefetchGltfAsync(const std::string& path);
     std::shared_future<std::shared_ptr<const ImageDataRGBA32F>> PrefetchHdriAsync(const std::string& path);
 
@@ -98,10 +99,16 @@ private:
     std::unordered_map<std::string, std::shared_future<std::shared_ptr<const ImageDataRGBA8>>> m_inFlightTex;
     std::unordered_map<std::string, std::shared_future<std::shared_ptr<const ImageDataRGBA32F>>> m_inFlightHdri;
 
+    mutable std::mutex m_lruMutex;
     mutable std::unordered_map<std::string, std::uint64_t> m_lruTicks;
     std::atomic<std::uint64_t> m_accessClock{1};
     std::shared_ptr<std::atomic<bool>> m_aliveFlag = std::make_shared<std::atomic<bool>>(true);
     std::atomic<std::uint64_t> m_generation{1};
+
+    std::mutex m_shutdownMutex;
+    std::condition_variable m_shutdownCv;
+    bool m_shuttingDown = false;
+    int m_inFlightPrefetches = 0;
 };
 
 } // namespace vipterra

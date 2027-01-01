@@ -43,8 +43,11 @@ void DebugDraw::AddSphereWireframe(const Vec3& center, float radius, const Vec4&
 
 void DebugDraw::AddCircle(const Vec3& center, const Vec3& axisU, const Vec3& axisV, float radius, const Vec4& color, int segments, bool overlay) {
     if (segments < 6) segments = 6;
-    const Vec3 u = glm::normalize(axisU) * radius;
-    const Vec3 v = glm::normalize(axisV) * radius;
+    const float uLen2 = glm::dot(axisU, axisU);
+    const float vLen2 = glm::dot(axisV, axisV);
+    if (uLen2 < 1e-12f || vLen2 < 1e-12f || std::fabs(radius) < 1e-6f) return;
+    const Vec3 u = (axisU / std::sqrt(uLen2)) * radius;
+    const Vec3 v = (axisV / std::sqrt(vLen2)) * radius;
     Vec3 prev = center + u;
     for (int i = 1; i <= segments; ++i) {
         const float angle = (static_cast<float>(i) / static_cast<float>(segments)) * glm::two_pi<float>();
@@ -55,10 +58,15 @@ void DebugDraw::AddCircle(const Vec3& center, const Vec3& axisU, const Vec3& axi
 }
 
 void DebugDraw::AddConeTip(const Vec3& base, const Vec3& dir, float length, float radius, const Vec4& color, int segments, bool overlay) {
-    const Vec3 d = glm::normalize(dir);
+    if (segments < 3) segments = 3;
+    const float dLen2 = glm::dot(dir, dir);
+    if (dLen2 < 1e-12f) return;
+    const Vec3 d = dir / std::sqrt(dLen2);
     const Vec3 ref = (std::fabs(d.y) < 0.99f) ? Vec3(0, 1, 0) : Vec3(1, 0, 0);
-    const Vec3 u = glm::normalize(glm::cross(d, ref)) * radius;
-    const Vec3 v = glm::normalize(glm::cross(d, u)) * radius;
+    const Vec3 uDir = glm::normalize(glm::cross(d, ref));
+    const Vec3 vDir = glm::normalize(glm::cross(d, uDir));
+    const Vec3 u = uDir * radius;
+    const Vec3 v = vDir * radius;
     const Vec3 tip = base + d * length;
 
     Vec3 prev = base + u;
@@ -72,11 +80,12 @@ void DebugDraw::AddConeTip(const Vec3& base, const Vec3& dir, float length, floa
 }
 
 void DebugDraw::AddGrid(float halfSize, float step) {
+    if (halfSize <= 0.0f || step <= 1e-4f) return;
     const Vec4 minorColor(0.28f, 0.30f, 0.34f, 0.7f);
     const Vec4 majorColorX(0.75f, 0.25f, 0.25f, 0.9f);
     const Vec4 majorColorZ(0.25f, 0.35f, 0.85f, 0.9f);
 
-    const int count = static_cast<int>(halfSize / step);
+    const int count = std::min(1024, static_cast<int>(halfSize / step));
     for (int i = -count; i <= count; ++i) {
         const float coord = static_cast<float>(i) * step;
         if (i == 0) {

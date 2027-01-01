@@ -37,6 +37,7 @@ bool EngineApp::Initialize(const EngineConfig& config) {
     winCfg.vsync = config.project.vsync;
     if (!m_window.Initialize(winCfg)) {
         VIPTERRA_LOG_ERROR("EngineApp", "Window initialization failed");
+        ShutdownInternal();
         return false;
     }
 
@@ -48,7 +49,7 @@ bool EngineApp::Initialize(const EngineConfig& config) {
     vkCfg.appName = config.project.name;
     if (!m_vulkan.Initialize(&m_window, vkCfg)) {
         VIPTERRA_LOG_ERROR("EngineApp", "Vulkan RHI initialization failed");
-        Shutdown();
+        ShutdownInternal();
         return false;
     }
 
@@ -57,7 +58,7 @@ bool EngineApp::Initialize(const EngineConfig& config) {
     const std::uint32_t rh = static_cast<std::uint32_t>(std::max(1, m_window.GetHeight()));
     if (!m_renderer.Initialize(&m_vulkan, &m_assets, rw, rh)) {
         VIPTERRA_LOG_ERROR("EngineApp", "SceneRenderer initialization failed");
-        Shutdown();
+        ShutdownInternal();
         return false;
     }
     m_renderer.GetSettings() = config.project.renderDefaults;
@@ -65,7 +66,7 @@ bool EngineApp::Initialize(const EngineConfig& config) {
     // 4. 3D 物理引擎
     if (!m_physics.Initialize(&m_eventBus, &m_assets)) {
         VIPTERRA_LOG_ERROR("EngineApp", "PhysicsWorld initialization failed");
-        Shutdown();
+        ShutdownInternal();
         return false;
     }
 
@@ -101,7 +102,7 @@ bool EngineApp::Initialize(const EngineConfig& config) {
     sctx.localization = &m_localization;
     if (!m_scripts.Initialize(sctx)) {
         VIPTERRA_LOG_ERROR("EngineApp", "ScriptEngine initialization failed");
-        Shutdown();
+        ShutdownInternal();
         return false;
     }
 
@@ -152,7 +153,7 @@ bool EngineApp::Initialize(const EngineConfig& config) {
     // 8. 挂载可选编辑器覆盖层
     if (m_overlay && !m_overlay->OnAttach(*this)) {
         VIPTERRA_LOG_ERROR("EngineApp", "Editor overlay attachment failed");
-        Shutdown();
+        ShutdownInternal();
         return false;
     }
 
@@ -211,6 +212,7 @@ void EngineApp::ShiftWorldOrigin(const Vec3& shiftDelta) {
     targets.particles = &m_particles;
     targets.renderer = &m_renderer;
     m_streamer.ShiftWorldOrigin(m_world, shiftDelta, &m_physics, &targets);
+    m_audio.ShiftOrigin(shiftDelta);
 }
 
 bool EngineApp::TickFrame(float fixedDtOverride) {
@@ -225,9 +227,10 @@ bool EngineApp::TickFrame(float fixedDtOverride) {
         return false;
     }
 
-    // 窗口最小化时跳过渲染与交换链操作，避免零尺寸表面错误
+    // 窗口最小化时跳过渲染与交换链操作，避免零尺寸表面错误，并轻度休眠避免 CPU 100% 空转
     if (!m_vulkan.IsHeadless() && m_window.IsMinimized()) {
         FrameProfiler::Instance().EndFrame();
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
         return true;
     }
 
@@ -311,6 +314,14 @@ bool EngineApp::TickFrame(float fixedDtOverride) {
         {
             VIPTERRA_PROFILE_SCOPE(ProfileBucket::Terrain);
             m_terrain.Update(m_world, m_assets, &m_renderer, &m_physics);
+            Vec3 terrainCamPos(0.0f);
+            const Entity camEnt = m_world.GetPrimaryCamera();
+            if (m_world.IsAlive(camEnt)) {
+                if (const auto* ctf = m_world.GetComponent<TransformComponent>(camEnt)) {
+                    terrainCamPos = ctf->GetWorldPosition();
+                }
+            }
+            m_terrain.UpdateLod(m_world, terrainCamPos, &m_renderer);
         }
         // 物理固定步长推进 + 弹道求解 + 按实际固定步数派发脚本回调
         int fixedSteps = 0;
@@ -373,6 +384,8 @@ bool EngineApp::TickFrame(float fixedDtOverride) {
             VIPTERRA_PROFILE_SCOPE(ProfileBucket::Camera);
             m_camera.Update(m_world, &m_physics, &m_voxels, dt);
         }
+        // 同步动画骨骼挂点、CameraRig 与 AudioListener 世界矩阵，消除音频与渲染滞后 1 帧问题
+        TransformSystem::UpdateAll(m_world);
         {
             VIPTERRA_PROFILE_SCOPE(ProfileBucket::Audio);
             m_audio.UpdateMusicFade(dt);
@@ -381,6 +394,14 @@ bool EngineApp::TickFrame(float fixedDtOverride) {
     } else {
         m_terrain.Update(m_world, m_assets, &m_renderer, nullptr);
         TransformSystem::UpdateAll(m_world);
+        Vec3 terrainCamPos(0.0f);
+        const Entity camEnt = m_world.GetPrimaryCamera();
+        if (m_world.IsAlive(camEnt)) {
+            if (const auto* ctf = m_world.GetComponent<TransformComponent>(camEnt)) {
+                terrainCamPos = ctf->GetWorldPosition();
+            }
+        }
+        m_terrain.UpdateLod(m_world, terrainCamPos, &m_renderer);
     }
 
     std::uint32_t imageIndex = 0;
@@ -404,22 +425,20 @@ bool EngineApp::TickFrame(float fixedDtOverride) {
     const bool directRenderToBb = !m_vulkan.IsHeadless() && (!m_overlay || m_overlay->ShouldRenderDirectlyToBackBuffer());
     nvrhi::TextureHandle backBuffer = directRenderToBb ? m_vulkan.GetCurrentBackBuffer() : nullptr;
 
-    {
-        VIPTERRA_PROFILE_SCOPE(ProfileBucket::RenderSubmit);
-        m_renderer.RenderScene(
-            m_world,
-            camOverride.enabled ? &camOverride : nullptr,
-            &debugDraw,
-            &m_particles,
-            &m_uiCanvas,
-            false,
-            directRenderToBb ? backBuffer.Get() : nullptr
-        );
-    }
+    m_renderer.RenderScene(
+        m_world,
+        camOverride.enabled ? &camOverride : nullptr,
+        &debugDraw,
+        &m_particles,
+        &m_uiCanvas,
+        false,
+        directRenderToBb ? backBuffer.Get() : nullptr
+    );
 
     {
         VIPTERRA_PROFILE_SCOPE(ProfileBucket::Present);
-        if (!m_vulkan.IsHeadless() && !directRenderToBb) {
+        const bool presentedDirect = directRenderToBb && m_renderer.WasDirectBackBufferPresented();
+        if (!m_vulkan.IsHeadless() && !presentedDirect) {
             nvrhi::TextureHandle overlayBb = m_vulkan.GetCurrentBackBuffer();
             if (m_overlay) {
                 m_overlay->OnRenderUI(overlayBb);
@@ -431,7 +450,7 @@ bool EngineApp::TickFrame(float fixedDtOverride) {
         bool endOk = false;
         {
             VIPTERRA_PROFILE_SCOPE(ProfileBucket::GpuWait);
-            endOk = m_vulkan.EndFrame(directRenderToBb);
+            endOk = m_vulkan.EndFrame(presentedDirect);
         }
         if (!endOk && !m_vulkan.IsHeadless()) {
             const std::uint32_t w = static_cast<std::uint32_t>(std::max(1, m_window.GetWidth()));
@@ -492,13 +511,17 @@ int EngineApp::Run() {
 
 void EngineApp::Shutdown() {
     if (!m_initialized) return;
+    ShutdownInternal();
+    VIPTERRA_LOG_INFO("EngineApp", "VIPTERRA engine shut down safely");
+}
 
+void EngineApp::ShutdownInternal() {
     if (m_overlay) {
         m_overlay->OnDetach();
         m_overlay = nullptr;
     }
 
-    // 严格按初始化逆序释放全部子系统（先刷盘流式持久化状态）
+    // 严格按初始化逆序释放全部子系统（先刷盘流式持久化状态，并在销毁物理前排空地形异步碰撞作业）
     m_streamer.FlushPersistence(&m_world);
     m_voxels.FlushPersistence();
     m_scripts.Shutdown();
@@ -508,21 +531,25 @@ void EngineApp::Shutdown() {
     m_combat.ClearReactions();
     m_ai.Clear();
     m_streamer.Clear(&m_world);
+    m_navigation.Clear();
     m_network.Disconnect();
     m_particles.Clear();
     m_ballistics.Clear();
     m_voxels.ClearAllDimensions(&m_world);
+    m_terrain.CancelAndDrainPhysicsJobs();
     m_audio.Shutdown();
     m_physics.Shutdown();
     m_renderer.ClearBackBufferCache();
     m_renderer.Shutdown();
     m_assets.Clear();
+    m_uiCanvas.BeginFrame(1.0f, 1.0f);
+    m_eventBus.Clear();
+    m_playSnapshot.reset();
     m_world.Clear();
     m_vulkan.Shutdown();
     m_window.Shutdown();
 
     m_initialized = false;
-    VIPTERRA_LOG_INFO("EngineApp", "VIPTERRA engine shut down safely");
 }
 
 } // namespace vipterra

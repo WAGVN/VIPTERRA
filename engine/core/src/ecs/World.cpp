@@ -14,6 +14,23 @@ namespace vipterra {
 
 namespace {
 const std::vector<Entity> kEmptyChildren;
+
+std::size_t CountTrailingZeroBits64(std::uint64_t mask) noexcept {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    unsigned long bitIndex = 0;
+    _BitScanForward64(&bitIndex, mask);
+    return static_cast<std::size_t>(bitIndex);
+#elif defined(__GNUC__) || defined(__clang__)
+    return static_cast<std::size_t>(__builtin_ctzll(mask));
+#else
+    std::size_t idx = 0;
+    while ((mask & 1ULL) == 0ULL) {
+        mask >>= 1;
+        ++idx;
+    }
+    return idx;
+#endif
+}
 } // namespace
 
 World::World() {
@@ -106,13 +123,7 @@ void World::DestroyEntity(Entity entity, bool recursive) {
     // 3. 按 componentMask 置位仅从该实体实际拥有的组件池移除
     std::uint64_t mask = m_slots[entity.index].componentMask;
     while (mask != 0) {
-#if defined(_MSC_VER)
-        unsigned long bitIndex = 0;
-        _BitScanForward64(&bitIndex, mask);
-        const std::size_t typeId = static_cast<std::size_t>(bitIndex);
-#else
-        const std::size_t typeId = static_cast<std::size_t>(__builtin_ctzll(mask));
-#endif
+        const std::size_t typeId = CountTrailingZeroBits64(mask);
         if (typeId < m_pools.size() && m_pools[typeId]) {
             m_pools[typeId]->Remove(entity);
         }
@@ -141,6 +152,7 @@ void World::DestroyEntity(Entity entity, bool recursive) {
     slot.alivePos = SlotRecord::kInvalidAlivePos;
     slot.componentMask = 0;
     ++slot.generation;
+    if (slot.generation == 0u) slot.generation = 1u;
     m_freeIndices.push_back(entity.index);
 
     BumpVersion();
@@ -186,7 +198,6 @@ Entity World::FindEntityByUuid(Uuid uuid) const {
     const auto& tags = tagPool->Data();
     for (std::size_t i = 0; i < entities.size(); ++i) {
         if (IsAlive(entities[i]) && tags[i].uuid == uuid) {
-            m_uuidIndex[uuid] = entities[i];
             return entities[i];
         }
     }
@@ -310,11 +321,16 @@ World::WorldSnapshot World::CreateSnapshot() const {
 }
 
 void World::RestoreSnapshot(const WorldSnapshot& snapshot) {
+    std::vector<std::uint64_t> prevVersions(m_pools.size(), 0u);
+    for (std::size_t i = 0; i < m_pools.size(); ++i) {
+        if (m_pools[i]) prevVersions[i] = m_pools[i]->StructureVersion();
+    }
+
     m_slots = snapshot.slots;
     m_freeIndices = snapshot.freeIndices;
     m_aliveEntities = snapshot.aliveEntities;
     m_uuidIndex = snapshot.uuidIndex;
-    m_version = snapshot.version + 1;
+    m_version = std::max(m_version, snapshot.version) + 1u;
 
     m_pools.clear();
     m_activePools.clear();
@@ -323,6 +339,9 @@ void World::RestoreSnapshot(const WorldSnapshot& snapshot) {
     for (std::size_t i = 0; i < snapshot.pools.size(); ++i) {
         if (snapshot.pools[i]) {
             m_pools[i] = snapshot.pools[i]->Clone();
+            if (i < prevVersions.size()) {
+                m_pools[i]->EnsureStructureVersionAbove(prevVersions[i]);
+            }
             IComponentPool* raw = m_pools[i].get();
             m_activePools.emplace_back(i, raw);
             if (i >= 64) {
@@ -334,11 +353,16 @@ void World::RestoreSnapshot(const WorldSnapshot& snapshot) {
 }
 
 void World::RestoreSnapshotMove(WorldSnapshot&& snapshot) {
+    std::vector<std::uint64_t> prevVersions(m_pools.size(), 0u);
+    for (std::size_t i = 0; i < m_pools.size(); ++i) {
+        if (m_pools[i]) prevVersions[i] = m_pools[i]->StructureVersion();
+    }
+
     m_slots = std::move(snapshot.slots);
     m_freeIndices = std::move(snapshot.freeIndices);
     m_aliveEntities = std::move(snapshot.aliveEntities);
     m_uuidIndex = std::move(snapshot.uuidIndex);
-    m_version = snapshot.version + 1;
+    m_version = std::max(m_version, snapshot.version) + 1u;
 
     m_pools.clear();
     m_activePools.clear();
@@ -347,6 +371,9 @@ void World::RestoreSnapshotMove(WorldSnapshot&& snapshot) {
     for (std::size_t i = 0; i < snapshot.pools.size(); ++i) {
         if (snapshot.pools[i]) {
             m_pools[i] = std::move(snapshot.pools[i]);
+            if (i < prevVersions.size()) {
+                m_pools[i]->EnsureStructureVersionAbove(prevVersions[i]);
+            }
             IComponentPool* raw = m_pools[i].get();
             m_activePools.emplace_back(i, raw);
             if (i >= 64) {
@@ -386,13 +413,7 @@ void World::CopyEntityFrom(const World& srcWorld, Entity src, Entity dst, bool p
 
     std::uint64_t mask = srcWorld.m_slots[src.index].componentMask;
     while (mask != 0) {
-#if defined(_MSC_VER)
-        unsigned long bitIndex = 0;
-        _BitScanForward64(&bitIndex, mask);
-        const std::size_t typeId = static_cast<std::size_t>(bitIndex);
-#else
-        const std::size_t typeId = static_cast<std::size_t>(__builtin_ctzll(mask));
-#endif
+        const std::size_t typeId = CountTrailingZeroBits64(mask);
         if (typeId < srcWorld.m_pools.size() && srcWorld.m_pools[typeId]) {
             copyPoolEntry(typeId, srcWorld.m_pools[typeId].get());
         }

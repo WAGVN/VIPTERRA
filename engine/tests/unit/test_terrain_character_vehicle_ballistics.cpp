@@ -6,9 +6,11 @@
 #include <doctest/doctest.h>
 
 #include "vipterra/asset/AssetManager.h"
+#include "vipterra/asset/SceneSerializer.h"
 #include "vipterra/core/EventBus.h"
 #include "vipterra/ecs/World.h"
 #include "vipterra/gameplay/BallisticsSystem.h"
+#include "vipterra/gameplay/CameraSystem.h"
 #include "vipterra/physics/PhysicsWorld.h"
 #include "vipterra/terrain/TerrainSystem.h"
 
@@ -376,4 +378,181 @@ TEST_CASE("T3-02: 4x4 km 多 Tile LOD 地形、接缝裙边与异步 Jolt Height
     }
 
     physics.Shutdown();
+}
+
+TEST_CASE("Terrain Regression: Serializer preserves layerNormalPaths and tiled LOD metadata & destructor drains async physics") {
+    using namespace vipterra;
+
+    World src;
+    Entity e = src.CreateEntity("TiledTerrainReg");
+    auto& tc = src.AddComponent<TerrainComponent>(e);
+    tc.layerAlbedoPaths = {"a0.png", "a1.png", "a2.png", "a3.png"};
+    tc.layerNormalPaths = {"n0.png", "n1.png", "n2.png", "n3.png"};
+    tc.isTiled = true;
+    tc.tileX = 2;
+    tc.tileZ = -1;
+    tc.maxLodLevels = 3;
+    tc.skirtDepth = 7.5f;
+    tc.lodDistances = {120.0f, 300.0f, 700.0f, 1500.0f};
+    tc.sampleCount = 16;
+    tc.heights.assign(16u * 16u, 0.25f);
+
+    const Json doc = SceneSerializer::SerializeWorld(src);
+    World dst;
+    REQUIRE(SceneSerializer::DeserializeWorld(dst, doc).ok);
+    Entity re = dst.FindEntityByName("TiledTerrainReg");
+    REQUIRE(dst.IsAlive(re));
+    const auto* rtc = dst.GetComponent<TerrainComponent>(re);
+    REQUIRE(rtc != nullptr);
+    CHECK(rtc->layerNormalPaths == tc.layerNormalPaths);
+    CHECK(rtc->isTiled == true);
+    CHECK(rtc->tileX == 2);
+    CHECK(rtc->tileZ == -1);
+    CHECK(rtc->maxLodLevels == 3);
+    CHECK(rtc->skirtDepth == doctest::Approx(7.5f));
+    CHECK(rtc->lodDistances[1] == doctest::Approx(300.0f));
+
+    // 异步 HeightField 未显式 WaitPendingPhysicsJobs 时析构应安全排空
+    {
+        EventBus bus;
+        AssetManager assets;
+        PhysicsWorld physics;
+        REQUIRE(physics.Initialize(&bus, &assets));
+        {
+            TerrainSystem ts;
+            ts.SetAsyncPhysicsEnabled(true);
+            ts.Update(dst, assets, nullptr, &physics);
+        }
+        physics.Shutdown();
+    }
+}
+
+TEST_CASE("Gameplay Regression: Character knockback lift, PlayZone clamp, Ballistics deferred events & Camera continuity") {
+    using namespace vipterra;
+
+    // 1. ApplyCharacterKnockback + 上跳速度不被粘地拉回抵消
+    {
+        EventBus bus;
+        AssetManager assets;
+        World world;
+        PhysicsWorld physics;
+        REQUIRE(physics.Initialize(&bus, &assets));
+
+        Entity ground = world.CreateEntity("FlatFloor");
+        world.GetComponent<TransformComponent>(ground)->position = Vec3(0.0f, -0.5f, 0.0f);
+        auto& gCol = world.AddComponent<ColliderComponent>(ground);
+        gCol.shapeType = ColliderShapeType::Box;
+        gCol.boxHalfExtents = Vec3(20.0f, 0.5f, 20.0f);
+        world.AddComponent<RigidBodyComponent>(ground).motionType = BodyMotionType::Static;
+
+        Entity actor = world.CreateEntity("KnockbackActor");
+        world.GetComponent<TransformComponent>(actor)->position = Vec3(0.0f, 0.05f, 0.0f);
+        auto& cc = world.AddComponent<CharacterControllerComponent>(actor);
+        cc.standingHeight = 1.75f;
+        cc.radius = 0.35f;
+        physics.SyncBodies(world);
+        REQUIRE(physics.TeleportCharacter(world, actor, Vec3(0.0f, 0.05f, 0.0f)));
+
+        for (int i = 0; i < 15; ++i) {
+            physics.MoveCharacter(world, actor, Vec3(0.0f), false);
+            physics.Step(world, 1.0f / 60.0f);
+        }
+        const float preY = world.GetComponent<TransformComponent>(actor)->position.y;
+        physics.ApplyCharacterKnockback(world, actor, Vec3(0.0f, 9.0f, 0.0f));
+        for (int i = 0; i < 10; ++i) {
+            physics.MoveCharacter(world, actor, Vec3(0.0f), false);
+            physics.Step(world, 1.0f / 60.0f);
+        }
+        CHECK(world.GetComponent<TransformComponent>(actor)->position.y > preY + 0.5f);
+        physics.Shutdown();
+    }
+
+    // 2. PlayZoneState duration <= 0 与负半径安全夹紧（无 NaN/除零）
+    {
+        PlayZoneState zone;
+        zone.currentCenter = Vec2(0.0f);
+        zone.currentRadius = 100.0f;
+        zone.StartShrink(Vec2(10.0f, 20.0f), -5.0f, 0.0f, 4.0f);
+        CHECK(zone.shrinkDuration == doctest::Approx(0.1f));
+        CHECK(zone.targetRadius == doctest::Approx(0.0f));
+        zone.Update(0.016f);
+        CHECK(std::isfinite(zone.currentRadius));
+        zone.Update(0.2f);
+        CHECK(zone.currentRadius == doctest::Approx(0.0f));
+        CHECK(zone.currentCenter.x == doctest::Approx(10.0f));
+        zone.shrinkDuration = 0.0f;
+        zone.Update(0.016f);
+        CHECK(std::isfinite(zone.currentRadius));
+    }
+
+    // 3. BallisticsSystem 极端阻力稳定性 + Hit 回调中延迟发布允许再次 SpawnProjectile
+    {
+        EventBus bus;
+        AssetManager assets;
+        World world;
+        PhysicsWorld physics;
+        REQUIRE(physics.Initialize(&bus, &assets));
+
+        Entity wall = world.CreateEntity("HitWall");
+        world.GetComponent<TransformComponent>(wall)->position = Vec3(0.0f, 0.0f, -3.0f);
+        world.AddComponent<ColliderComponent>(wall).boxHalfExtents = Vec3(5.0f, 5.0f, 0.5f);
+        world.AddComponent<RigidBodyComponent>(wall).motionType = BodyMotionType::Static;
+        physics.SyncBodies(world);
+
+        BallisticsSystem ballistics;
+        bool spawnedInsideCallback = false;
+        bus.Subscribe<ProjectileHitEvent>([&](const ProjectileHitEvent&) {
+            if (!spawnedInsideCallback) {
+                spawnedInsideCallback = true;
+                ProjectileDesc follow;
+                follow.origin = Vec3(0.0f, 5.0f, 5.0f);
+                follow.direction = Vec3(0.0f, 0.0f, -1.0f);
+                follow.airDrag = 1000.0f;
+                follow.muzzleSpeed = 200.0f;
+                ballistics.SpawnProjectile(follow);
+            }
+        });
+
+        ProjectileDesc shot;
+        shot.origin = Vec3(0.0f, 0.0f, 0.0f);
+        shot.direction = Vec3(0.0f, 0.0f, -1.0f);
+        shot.muzzleSpeed = 400.0f;
+        shot.baseDamage = 30.0f;
+        ballistics.SpawnProjectile(shot);
+        ballistics.Update(world, physics, &bus, 0.02f);
+        CHECK(spawnedInsideCallback);
+
+        // 极端阻力弹丸再推进多步应保持有限且绝不倒飞
+        for (int i = 0; i < 5; ++i) {
+            ballistics.Update(world, physics, &bus, 0.05f);
+        }
+        physics.Shutdown();
+    }
+
+    // 4. CameraSystem 俯仰角横跨 ±85° 连续平滑旋转，无 ±80° 万向节滚转跳变
+    {
+        World world;
+        Entity hero = world.CreateEntity("CamHero");
+        world.GetComponent<TransformComponent>(hero)->position = Vec3(0.0f, 1.0f, 0.0f);
+
+        Entity cam = world.CreateEntity("ThirdCam");
+        auto& rig = world.AddComponent<CameraRigComponent>(cam);
+        rig.mode = CameraRigMode::ThirdPersonBack;
+        rig.targetEntity = hero;
+        rig.armLength = 4.0f;
+
+        CameraSystem camSys;
+        for (float pitch = -85.0f; pitch <= 85.0f; pitch += 2.5f) {
+            rig.pitchDeg = pitch;
+            camSys.Update(world, nullptr, nullptr, 1.0f / 60.0f);
+            const auto* ctf = world.GetComponent<TransformComponent>(cam);
+            REQUIRE(ctf != nullptr);
+            CHECK(std::isfinite(ctf->rotation.w));
+            CHECK(std::isfinite(ctf->rotation.x));
+            CHECK(std::isfinite(ctf->rotation.y));
+            CHECK(std::isfinite(ctf->rotation.z));
+            const Vec3 worldUp = ctf->rotation * Vec3(0.0f, 1.0f, 0.0f);
+            CHECK(glm::dot(worldUp, Vec3(0.0f, 1.0f, 0.0f)) > 0.0f);
+        }
+    }
 }

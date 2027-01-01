@@ -202,10 +202,11 @@ bool VulkanContext::CreateInstance(const VulkanContextConfig& config) {
     std::vector<VkLayerProperties> availLayers(availLayerCount);
     DVK(vkEnumerateInstanceLayerProperties)(&availLayerCount, availLayers.data());
 
+    std::vector<std::string> ownedGlfwExts;
     std::vector<const char*> exts;
     if (!m_headless) {
-        const auto glfwExts = Window::GetRequiredVulkanInstanceExtensions();
-        for (const char* e : glfwExts) exts.push_back(e);
+        ownedGlfwExts = Window::GetRequiredVulkanInstanceExtensions();
+        for (const auto& e : ownedGlfwExts) exts.push_back(e.c_str());
     }
 
 #if defined(__APPLE__)
@@ -280,6 +281,25 @@ bool VulkanContext::PickPhysicalDevice() {
     for (VkPhysicalDevice gpu : gpus) {
         VkPhysicalDeviceProperties props{};
         DVK(vkGetPhysicalDeviceProperties)(gpu, &props);
+        if (props.apiVersion < VK_API_VERSION_1_2) continue;
+
+        VkPhysicalDeviceVulkan12Features vk12Feat{};
+        vk12Feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        VkPhysicalDeviceFeatures2 feat2{};
+        feat2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        feat2.pNext = &vk12Feat;
+        if (DVK(vkGetPhysicalDeviceFeatures2)) {
+            DVK(vkGetPhysicalDeviceFeatures2)(gpu, &feat2);
+            if (!vk12Feat.timelineSemaphore) continue;
+        }
+
+        if (!m_headless) {
+            std::uint32_t extCount = 0;
+            DVK(vkEnumerateDeviceExtensionProperties)(gpu, nullptr, &extCount, nullptr);
+            std::vector<VkExtensionProperties> availExts(extCount);
+            DVK(vkEnumerateDeviceExtensionProperties)(gpu, nullptr, &extCount, availExts.data());
+            if (!HasExtension(availExts, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) continue;
+        }
 
         std::uint32_t qCount = 0;
         DVK(vkGetPhysicalDeviceQueueFamilyProperties)(gpu, &qCount, nullptr);
@@ -288,7 +308,10 @@ bool VulkanContext::PickPhysicalDevice() {
 
         int chosenFamily = -1;
         for (std::uint32_t i = 0; i < qCount; ++i) {
-            if (!(queues[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) continue;
+            if ((queues[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) !=
+                (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
+                continue;
+            }
             if (!m_headless) {
                 VkBool32 presentSupport = VK_FALSE;
                 DVK(vkGetPhysicalDeviceSurfaceSupportKHR)(gpu, i, m_surface, &presentSupport);
@@ -391,21 +414,39 @@ bool VulkanContext::CreateSwapChain(std::uint32_t width, std::uint32_t height, b
 
     std::uint32_t fmtCount = 0;
     DVK(vkGetPhysicalDeviceSurfaceFormatsKHR)(m_physicalDevice, m_surface, &fmtCount, nullptr);
+    if (fmtCount == 0) {
+        VIPTERRA_LOG_ERROR("Vulkan", "No surface formats available for swapchain");
+        return false;
+    }
     std::vector<VkSurfaceFormatKHR> formats(fmtCount);
     DVK(vkGetPhysicalDeviceSurfaceFormatsKHR)(m_physicalDevice, m_surface, &fmtCount, formats.data());
 
-    // 优先选择 BGRA8_UNORM / RGBA8_UNORM，由引擎 ToneMapping 着色器统一执行 sRGB 编码
+    // 优先选择 BGRA8_UNORM / RGBA8_UNORM，其次选任意 VkFormatToNvrhi 支持的格式
+    auto isSupportedFormat = [](VkFormat fmt) {
+        return fmt == VK_FORMAT_B8G8R8A8_UNORM || fmt == VK_FORMAT_B8G8R8A8_SRGB ||
+               fmt == VK_FORMAT_R8G8B8A8_UNORM || fmt == VK_FORMAT_R8G8B8A8_SRGB;
+    };
     VkSurfaceFormatKHR chosen = formats[0];
+    bool foundSupported = false;
     for (const auto& f : formats) {
         if ((f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) &&
             f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
             chosen = f;
+            foundSupported = true;
             break;
+        }
+        if (!foundSupported && isSupportedFormat(f.format)) {
+            chosen = f;
+            foundSupported = true;
         }
     }
 
     std::uint32_t modeCount = 0;
     DVK(vkGetPhysicalDeviceSurfacePresentModesKHR)(m_physicalDevice, m_surface, &modeCount, nullptr);
+    if (modeCount == 0) {
+        VIPTERRA_LOG_ERROR("Vulkan", "No present modes available for swapchain");
+        return false;
+    }
     std::vector<VkPresentModeKHR> modes(modeCount);
     DVK(vkGetPhysicalDeviceSurfacePresentModesKHR)(m_physicalDevice, m_surface, &modeCount, modes.data());
 
@@ -424,10 +465,32 @@ bool VulkanContext::CreateSwapChain(std::uint32_t width, std::uint32_t height, b
         extent.width  = std::clamp(width,  caps.minImageExtent.width,  caps.maxImageExtent.width);
         extent.height = std::clamp(height, caps.minImageExtent.height, caps.maxImageExtent.height);
     }
+    if (extent.width == 0 || extent.height == 0) {
+        return false;
+    }
 
     std::uint32_t imageCount = caps.minImageCount + 1;
     if (caps.maxImageCount > 0 && imageCount > caps.maxImageCount) {
         imageCount = caps.maxImageCount;
+    }
+
+    VkImageUsageFlags imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) {
+        imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    }
+
+    VkCompositeAlphaFlagBitsKHR compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    const VkCompositeAlphaFlagBitsKHR alphaCandidates[] = {
+        VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+        VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+        VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+        VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR
+    };
+    for (auto cand : alphaCandidates) {
+        if (caps.supportedCompositeAlpha & cand) {
+            compositeAlpha = cand;
+            break;
+        }
     }
 
     VkSwapchainCreateInfoKHR sci{};
@@ -438,10 +501,10 @@ bool VulkanContext::CreateSwapChain(std::uint32_t width, std::uint32_t height, b
     sci.imageColorSpace = chosen.colorSpace;
     sci.imageExtent = extent;
     sci.imageArrayLayers = 1;
-    sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    sci.imageUsage = imageUsage;
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     sci.preTransform = caps.currentTransform;
-    sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    sci.compositeAlpha = compositeAlpha;
     sci.presentMode = presentMode;
     sci.clipped = VK_TRUE;
 
@@ -483,6 +546,7 @@ bool VulkanContext::CreateSwapChain(std::uint32_t width, std::uint32_t height, b
     for (std::uint32_t i = 0; i < actualCount; ++i) {
         if (DVK(vkCreateSemaphore)(m_device, &semInfo, nullptr, &m_presentSemaphores[i]) != VK_SUCCESS) {
             VIPTERRA_LOG_ERROR("Vulkan", "Failed to create swapchain present semaphore");
+            DestroySwapChain();
             return false;
         }
     }
@@ -508,6 +572,11 @@ void VulkanContext::DestroySwapChain() {
 
 bool VulkanContext::ResizeSwapChain(std::uint32_t width, std::uint32_t height) {
     if (m_headless || width == 0 || height == 0) return true;
+    VkSurfaceCapabilitiesKHR caps{};
+    DVK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR)(m_physicalDevice, m_surface, &caps);
+    if (caps.currentExtent.width == 0 || caps.currentExtent.height == 0) {
+        return true;
+    }
     WaitIdle();
     for (std::uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
         if (m_frameQueryPending[i] && m_nvrhiDevice && m_frameQueries[i]) {
@@ -568,7 +637,7 @@ bool VulkanContext::EndFrame(bool presentAlreadySignaled) {
         }
         return true;
     }
-    if (m_swapChain == VK_NULL_HANDLE) return false;
+    if (m_swapChain == VK_NULL_HANDLE || m_currentImageIndex >= m_presentSemaphores.size()) return false;
 
     const std::uint32_t slot = m_frameIndex % kMaxFramesInFlight;
     const VkSemaphore presentSem = m_presentSemaphores[m_currentImageIndex];
@@ -622,6 +691,13 @@ bool VulkanContext::ReadbackTextureRGBA8(nvrhi::ITexture* texture, ImageDataRGBA
 
     const auto& desc = texture->getDesc();
     if (desc.width == 0 || desc.height == 0) return false;
+    if (desc.format != nvrhi::Format::RGBA8_UNORM &&
+        desc.format != nvrhi::Format::SRGBA8_UNORM &&
+        desc.format != nvrhi::Format::BGRA8_UNORM &&
+        desc.format != nvrhi::Format::SBGRA8_UNORM) {
+        VIPTERRA_LOG_ERROR("Vulkan", "ReadbackTextureRGBA8 supports only 8-bit 4-channel RGBA/BGRA formats");
+        return false;
+    }
 
     nvrhi::TextureDesc stagingDesc = desc;
     stagingDesc.debugName = "ReadbackStaging";
@@ -640,10 +716,15 @@ bool VulkanContext::ReadbackTextureRGBA8(nvrhi::ITexture* texture, ImageDataRGBA
     cmd->close();
     m_nvrhiDevice->executeCommandList(cmd);
     m_nvrhiDevice->waitForIdle();
+    m_nvrhiDevice->runGarbageCollection();
 
     std::size_t rowPitch = 0;
     const void* mapped = m_nvrhiDevice->mapStagingTexture(staging, nvrhi::TextureSlice{}, nvrhi::CpuAccessMode::Read, &rowPitch);
     if (!mapped) return false;
+    if (rowPitch < static_cast<std::size_t>(desc.width) * 4u) {
+        m_nvrhiDevice->unmapStagingTexture(staging);
+        return false;
+    }
 
     outImage.width = static_cast<int>(desc.width);
     outImage.height = static_cast<int>(desc.height);

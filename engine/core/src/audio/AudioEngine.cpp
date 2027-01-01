@@ -10,6 +10,16 @@
 
 #include <miniaudio.h>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -20,6 +30,36 @@
 
 namespace vipterra {
 
+namespace {
+
+Vec3 SafeNormalizeOr(const Vec3& v, const Vec3& fallback) noexcept {
+    const float len2 = glm::length2(v);
+    if (len2 <= 1e-12f) return fallback;
+    return v * (1.0f / std::sqrt(len2));
+}
+
+ma_result InitSoundFromUtf8File(
+    ma_engine* engine,
+    const std::string& utf8Path,
+    ma_uint32 flags,
+    ma_sound* outSound
+) {
+#ifdef _WIN32
+    if (!utf8Path.empty()) {
+        const int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8Path.c_str(), -1, nullptr, 0);
+        if (wlen > 0) {
+            std::wstring wpath(static_cast<std::size_t>(wlen), L'\0');
+            if (MultiByteToWideChar(CP_UTF8, 0, utf8Path.c_str(), -1, wpath.data(), wlen) > 0) {
+                return ma_sound_init_from_file_w(engine, wpath.c_str(), flags, nullptr, nullptr, outSound);
+            }
+        }
+    }
+#endif
+    return ma_sound_init_from_file(engine, utf8Path.c_str(), flags, nullptr, nullptr, outSound);
+}
+
+} // namespace
+
 struct AudioEngine::Impl {
     ma_engine engine{};
 
@@ -27,6 +67,25 @@ struct AudioEngine::Impl {
         ma_sound sound{};
         std::string clipPath;
         bool initialized = false;
+        std::shared_ptr<ActiveSound> templateRef;
+
+        ActiveSound() = default;
+        ActiveSound(const ActiveSound&) = delete;
+        ActiveSound& operator=(const ActiveSound&) = delete;
+        ActiveSound(ActiveSound&&) = delete;
+        ActiveSound& operator=(ActiveSound&&) = delete;
+
+        void Uninit() noexcept {
+            if (initialized) {
+                ma_sound_uninit(&sound);
+                initialized = false;
+            }
+            templateRef.reset();
+        }
+
+        ~ActiveSound() {
+            Uninit();
+        }
     };
 
     struct EntitySlot {
@@ -45,11 +104,12 @@ struct AudioEngine::Impl {
         bool loop = false;
         float minDist = -1.0f;
         float maxDist = -1.0f;
+        float rolloffFactor = -1.0f;
         AudioRolloff rolloff = AudioRolloff::Inverse;
     };
 
     struct ClipCacheEntry {
-        std::unique_ptr<ActiveSound> tmpl;
+        std::shared_ptr<ActiveSound> tmpl;
         std::uint64_t lastUsedTick = 0;
     };
 
@@ -60,6 +120,7 @@ struct AudioEngine::Impl {
     Vec3 listenerPos{0.0f};
     Vec3 listenerFwd{0.0f, 0.0f, -1.0f};
     Vec3 listenerUp{0.0f, 1.0f, 0.0f};
+    float listenerMasterGain = 1.0f;
 
     std::mutex clipCacheMutex;
     std::unordered_map<std::string, ClipCacheEntry> clipCache;
@@ -82,38 +143,38 @@ struct AudioEngine::Impl {
     MusicSlot musicTracks[2];
     int activeMusicSlot = 0;
 
+    std::shared_ptr<std::atomic<bool>> aliveFlag = std::make_shared<std::atomic<bool>>(true);
     std::atomic<bool> shuttingDown{false};
     std::mutex pendingPreloadMutex;
     std::vector<std::future<void>> pendingPreloads;
 
-    ActiveSound* AcquireOneShotTemplate(const std::string& clipPath) {
+    std::shared_ptr<ActiveSound> AcquireOneShotTemplate(const std::string& clipPath) {
         if (clipPath.empty()) return nullptr;
         {
             std::lock_guard<std::mutex> lock(clipCacheMutex);
             auto it = clipCache.find(clipPath);
             if (it != clipCache.end() && it->second.tmpl && it->second.tmpl->initialized) {
                 it->second.lastUsedTick = clipUseTick++;
-                return it->second.tmpl.get();
+                return it->second.tmpl;
             }
         }
 
         const std::string resolved = FileSystem::ResolveAssetPath(clipPath);
         if (!FileSystem::Exists(resolved)) return nullptr;
 
-        auto tmpl = std::make_unique<ActiveSound>();
+        auto tmpl = std::make_shared<ActiveSound>();
         tmpl->clipPath = resolved;
-        if (ma_sound_init_from_file(&engine, resolved.c_str(),
-                                    MA_SOUND_FLAG_DECODE | MA_SOUND_FLAG_NO_SPATIALIZATION,
-                                    nullptr, nullptr, &tmpl->sound) != MA_SUCCESS) {
+        if (InitSoundFromUtf8File(
+                &engine, resolved,
+                MA_SOUND_FLAG_DECODE | MA_SOUND_FLAG_NO_SPATIALIZATION | MA_SOUND_FLAG_NO_DEFAULT_ATTACHMENT,
+                &tmpl->sound) != MA_SUCCESS) {
             return nullptr;
         }
         tmpl->initialized = true;
 
         std::lock_guard<std::mutex> lock(clipCacheMutex);
         if (auto it = clipCache.find(clipPath); it != clipCache.end() && it->second.tmpl && it->second.tmpl->initialized) {
-            ma_sound_uninit(&tmpl->sound);
-            it->second.lastUsedTick = clipUseTick++;
-            return it->second.tmpl.get();
+            return it->second.tmpl; // tmpl 退出作用域由析构安全释放，不持锁外释放他方引用
         }
 
         while (clipCache.size() >= kMaxClipCacheSize) {
@@ -124,9 +185,7 @@ struct AudioEngine::Impl {
                 }
             }
             if (victim != clipCache.end()) {
-                if (victim->second.tmpl && victim->second.tmpl->initialized) {
-                    ma_sound_uninit(&victim->second.tmpl->sound);
-                }
+                // 仅从缓存表移除；若仍有 one-shot 持有 shared_ptr，则延后至全部播放实例释放时安全 uninit
                 clipCache.erase(victim);
             } else {
                 break;
@@ -137,7 +196,7 @@ struct AudioEngine::Impl {
         entry.tmpl = std::move(tmpl);
         entry.lastUsedTick = clipUseTick++;
         auto [insIt, ok] = clipCache.emplace(clipPath, std::move(entry));
-        return insIt->second.tmpl.get();
+        return insIt->second.tmpl;
     }
 
     ActiveSound* AllocateOneShotSlot() {
@@ -197,6 +256,7 @@ bool AudioEngine::Initialize(bool preferNullDevice) {
         }
     }
 
+    m_impl->aliveFlag = std::make_shared<std::atomic<bool>>(true);
     m_impl->shuttingDown.store(false, std::memory_order_release);
     m_impl->oneShotPool.reserve(Impl::kMaxOneShotPoolSize);
     for (std::size_t i = 0; i < Impl::kInitialOneShotPoolSize; ++i) {
@@ -225,17 +285,44 @@ bool AudioEngine::PreloadClip(const std::string& clipPath, bool async) {
             ++it;
         }
     }
-    m_impl->pendingPreloads.push_back(JobSystem::Instance().Submit([this, clipPath]() {
-        if (m_impl->shuttingDown.load(std::memory_order_acquire)) return;
-        m_impl->AcquireOneShotTemplate(clipPath);
+    auto alive = m_impl->aliveFlag;
+    Impl* implPtr = m_impl.get();
+    m_impl->pendingPreloads.push_back(JobSystem::Instance().Submit([implPtr, alive, clipPath]() {
+        if (!alive->load(std::memory_order_acquire) || implPtr->shuttingDown.load(std::memory_order_acquire)) return;
+        implPtr->AcquireOneShotTemplate(clipPath);
     }));
     return true;
+}
+
+void AudioEngine::ShiftOrigin(const Vec3& shiftDelta) {
+    if (!m_initialized) return;
+    if (m_impl->listenerCached) {
+        m_impl->listenerPos += shiftDelta;
+        ma_engine_listener_set_position(
+            &m_impl->engine, 0,
+            m_impl->listenerPos.x, m_impl->listenerPos.y, m_impl->listenerPos.z
+        );
+    }
+    for (std::uint32_t slotIdx : m_impl->activeSlotIndices) {
+        if (slotIdx >= m_impl->entitySlots.size()) continue;
+        auto& slot = m_impl->entitySlots[slotIdx];
+        if (!slot.active || !slot.active->initialized || !slot.spatial) continue;
+        slot.pos += shiftDelta;
+        ma_sound_set_position(&slot.active->sound, slot.pos.x, slot.pos.y, slot.pos.z);
+    }
+    for (auto& oneShot : m_impl->oneShotPool) {
+        if (!oneShot || !oneShot->initialized) continue;
+        if (ma_sound_is_playing(&oneShot->sound) == MA_FALSE) continue;
+        if (ma_sound_is_spatialization_enabled(&oneShot->sound) == MA_FALSE) continue;
+        const ma_vec3f p = ma_sound_get_position(&oneShot->sound);
+        ma_sound_set_position(&oneShot->sound, p.x + shiftDelta.x, p.y + shiftDelta.y, p.z + shiftDelta.z);
+    }
 }
 
 void AudioEngine::Update(World& world) {
     if (!m_initialized) return;
 
-    // 1. 同步主 3D 听者位姿（直接遍历连续组件池，零 View 分配 + 脏比对）
+    // 1. 同步主 3D 听者位姿（从世界变换矩阵提取方向以兼容父子层级节点）
     if (const auto* listenerPool = world.GetPool<AudioListenerComponent>()) {
         const auto& lEntities = listenerPool->Entities();
         const auto& lData = listenerPool->Data();
@@ -243,8 +330,9 @@ void AudioEngine::Update(World& world) {
             if (!lData[i].isPrimary || !world.IsAlive(lEntities[i])) continue;
             if (const auto* tf = world.GetComponent<TransformComponent>(lEntities[i])) {
                 const Vec3 pos = tf->GetWorldPosition();
-                const Vec3 fwd = tf->GetForward();
-                const Vec3 up = tf->GetUp();
+                const Mat3 rotMat(tf->worldMatrix);
+                const Vec3 fwd = SafeNormalizeOr(rotMat * Vec3(0.0f, 0.0f, -1.0f), Vec3(0.0f, 0.0f, -1.0f));
+                const Vec3 up = SafeNormalizeOr(rotMat * Vec3(0.0f, 1.0f, 0.0f), Vec3(0.0f, 1.0f, 0.0f));
                 if (!m_impl->listenerCached ||
                     pos != m_impl->listenerPos ||
                     fwd != m_impl->listenerFwd ||
@@ -257,6 +345,11 @@ void AudioEngine::Update(World& world) {
                     m_impl->listenerUp = up;
                     m_impl->listenerCached = true;
                 }
+                const float newListenerGain = std::max(0.0f, lData[i].masterGain);
+                if (newListenerGain != m_impl->listenerMasterGain) {
+                    m_impl->listenerMasterGain = newListenerGain;
+                    ma_engine_set_volume(&m_impl->engine, std::max(0.0f, m_busVolumes[0] * m_impl->listenerMasterGain));
+                }
                 break;
             }
         }
@@ -268,8 +361,8 @@ void AudioEngine::Update(World& world) {
         const std::uint32_t slotIdx = activeIndices[i];
         auto& slot = m_impl->entitySlots[slotIdx];
         if (!world.IsAlive(slot.entity) || !world.HasComponent<AudioSourceComponent>(slot.entity)) {
-            if (slot.active && slot.active->initialized) {
-                ma_sound_uninit(&slot.active->sound);
+            if (slot.active) {
+                slot.active->Uninit();
             }
             slot = Impl::EntitySlot{};
             activeIndices[i] = activeIndices.back();
@@ -297,12 +390,26 @@ void AudioEngine::Update(World& world) {
         }
         auto& slot = m_impl->entitySlots[e.index];
         if (slot.entity != e) {
-            if (slot.active && slot.active->initialized) {
-                ma_sound_uninit(&slot.active->sound);
+            if (slot.active) {
+                slot.active->Uninit();
             }
             slot = Impl::EntitySlot{};
             slot.entity = e;
             activeIndices.push_back(e.index);
+        }
+
+        if (src.clipPath.empty()) {
+            if (slot.active) {
+                slot.active->Uninit();
+                slot.active.reset();
+            }
+            slot.rawClipPath.clear();
+            slot.loadFailed = false;
+            slot.failedRawPath.clear();
+            slot.paramsCached = false;
+            src.isPlaying = false;
+            src.requestPlay = src.requestPause = src.requestStop = false;
+            continue;
         }
 
         const bool pathChanged = (slot.rawClipPath != src.clipPath);
@@ -313,17 +420,17 @@ void AudioEngine::Update(World& world) {
         }
 
         const bool needReload = (!slot.active || !slot.active->initialized || pathChanged);
-        if (needReload && !src.clipPath.empty() && !(slot.loadFailed && slot.failedRawPath == src.clipPath)) {
+        if (needReload && !(slot.loadFailed && slot.failedRawPath == src.clipPath)) {
             const std::string resolvedClip = FileSystem::ResolveAssetPath(src.clipPath);
             if (FileSystem::Exists(resolvedClip)) {
-                if (slot.active && slot.active->initialized) {
-                    ma_sound_uninit(&slot.active->sound);
+                if (slot.active) {
+                    slot.active->Uninit();
                 }
                 slot.active = std::make_unique<Impl::ActiveSound>();
                 slot.active->clipPath = resolvedClip;
                 slot.rawClipPath = src.clipPath;
-                const ma_result res = ma_sound_init_from_file(
-                    &m_impl->engine, resolvedClip.c_str(), MA_SOUND_FLAG_DECODE, nullptr, nullptr, &slot.active->sound
+                const ma_result res = InitSoundFromUtf8File(
+                    &m_impl->engine, resolvedClip, MA_SOUND_FLAG_DECODE, &slot.active->sound
                 );
                 if (res == MA_SUCCESS) {
                     slot.active->initialized = true;
@@ -351,7 +458,8 @@ void AudioEngine::Update(World& world) {
 
         ma_sound* snd = &slot.active->sound;
         const Vec3 pos = tf->GetWorldPosition();
-        const float busGain = GetBusVolume(src.bus);
+        // ma_engine 已全局应用 AudioBus::Master，此处仅叠加子总线避免 Master 重复相乘
+        const float busGain = (src.bus == AudioBus::Master) ? 1.0f : GetBusVolume(src.bus);
         const float finalGain = std::max(0.0f, src.volume * busGain);
         const float finalPitch = std::max(0.05f, src.pitch);
         const float minD = std::max(0.01f, src.minDistance);
@@ -385,6 +493,11 @@ void AudioEngine::Update(World& world) {
             ma_sound_set_max_distance(snd, maxD);
             slot.maxDist = maxD;
         }
+        const float factor = std::max(0.0f, src.rolloffFactor);
+        if (!slot.paramsCached || slot.rolloffFactor != factor) {
+            ma_sound_set_rolloff(snd, factor);
+            slot.rolloffFactor = factor;
+        }
         if (!slot.paramsCached || slot.rolloff != src.rolloff) {
             ma_attenuation_model att = ma_attenuation_model_inverse;
             if (src.rolloff == AudioRolloff::Linear) att = ma_attenuation_model_linear;
@@ -404,6 +517,9 @@ void AudioEngine::Update(World& world) {
             src.requestPause = false;
         }
         if (src.requestPlay) {
+            if (ma_sound_at_end(snd) == MA_TRUE) {
+                ma_sound_seek_to_pcm_frame(snd, 0);
+            }
             ma_sound_start(snd);
             src.requestPlay = false;
         }
@@ -414,21 +530,19 @@ void AudioEngine::Update(World& world) {
 
 bool AudioEngine::PlayOneShot(const std::string& clipPath, float volume, const Vec3* worldPos) {
     if (!m_initialized || clipPath.empty()) return false;
-    Impl::ActiveSound* tmpl = m_impl->AcquireOneShotTemplate(clipPath);
+    std::shared_ptr<Impl::ActiveSound> tmpl = m_impl->AcquireOneShotTemplate(clipPath);
     if (!tmpl || !tmpl->initialized) return false;
 
     Impl::ActiveSound* slot = m_impl->AllocateOneShotSlot();
     if (!slot) return false;
-    if (slot->initialized) {
-        ma_sound_uninit(&slot->sound);
-        slot->initialized = false;
-    }
+    slot->Uninit();
 
     if (ma_sound_init_copy(&m_impl->engine, &tmpl->sound, 0, nullptr, &slot->sound) != MA_SUCCESS) {
         return false;
     }
     slot->initialized = true;
     slot->clipPath = tmpl->clipPath;
+    slot->templateRef = std::move(tmpl);
     ma_sound_set_volume(&slot->sound, std::max(0.0f, volume * GetBusVolume(AudioBus::SFX)));
     if (worldPos) {
         ma_sound_set_spatialization_enabled(&slot->sound, MA_TRUE);
@@ -450,24 +564,22 @@ bool AudioEngine::PlayOneShot3D(
     AudioRolloff rolloff
 ) {
     if (!m_initialized || clipPath.empty()) return false;
-    Impl::ActiveSound* tmpl = m_impl->AcquireOneShotTemplate(clipPath);
+    std::shared_ptr<Impl::ActiveSound> tmpl = m_impl->AcquireOneShotTemplate(clipPath);
     if (!tmpl || !tmpl->initialized) return false;
 
     Impl::ActiveSound* slot = m_impl->AllocateOneShotSlot();
     if (!slot) return false;
-    if (slot->initialized) {
-        ma_sound_uninit(&slot->sound);
-        slot->initialized = false;
-    }
+    slot->Uninit();
 
     if (ma_sound_init_copy(&m_impl->engine, &tmpl->sound, 0, nullptr, &slot->sound) != MA_SUCCESS) {
         return false;
     }
     slot->initialized = true;
     slot->clipPath = tmpl->clipPath;
+    slot->templateRef = std::move(tmpl);
     ma_sound_set_spatialization_enabled(&slot->sound, MA_TRUE);
     ma_sound_set_position(&slot->sound, worldPos.x, worldPos.y, worldPos.z);
-    ma_sound_set_volume(&slot->sound, std::max(0.0f, volume * GetBusVolume(bus)));
+    ma_sound_set_volume(&slot->sound, std::max(0.0f, volume * ((bus == AudioBus::Master) ? 1.0f : GetBusVolume(bus))));
     ma_sound_set_pitch(&slot->sound, std::max(0.05f, pitch));
     ma_sound_set_min_distance(&slot->sound, std::max(0.01f, minDistance));
     ma_sound_set_max_distance(&slot->sound, std::max(minDistance + 0.01f, maxDistance));
@@ -487,7 +599,7 @@ void AudioEngine::SetBusVolume(AudioBus bus, float volume) {
     if (idx >= m_busVolumes.size()) return;
     m_busVolumes[idx] = std::max(0.0f, volume);
     if (bus == AudioBus::Master && m_initialized) {
-        ma_engine_set_volume(&m_impl->engine, m_busVolumes[0]);
+        ma_engine_set_volume(&m_impl->engine, std::max(0.0f, m_busVolumes[0] * m_impl->listenerMasterGain));
     }
 }
 
@@ -500,23 +612,19 @@ void AudioEngine::StopAll() {
     if (!m_initialized) return;
     for (std::uint32_t slotIdx : m_impl->activeSlotIndices) {
         auto& slot = m_impl->entitySlots[slotIdx];
-        if (slot.active && slot.active->initialized) {
-            ma_sound_uninit(&slot.active->sound);
+        if (slot.active) {
+            slot.active->Uninit();
         }
         slot = Impl::EntitySlot{};
     }
     m_impl->activeSlotIndices.clear();
     for (auto& slotPtr : m_impl->oneShotPool) {
-        if (slotPtr && slotPtr->initialized) {
-            ma_sound_uninit(&slotPtr->sound);
-            slotPtr->initialized = false;
+        if (slotPtr) {
+            slotPtr->Uninit();
         }
     }
     for (auto& mt : m_impl->musicTracks) {
-        if (mt.sound.initialized) {
-            ma_sound_uninit(&mt.sound.sound);
-            mt.sound.initialized = false;
-        }
+        mt.sound.Uninit();
         mt.active = false;
         mt.currentGain = 0.0f;
         mt.targetGain = 0.0f;
@@ -530,18 +638,15 @@ bool AudioEngine::PlayMusic(const std::string& clipPath, float volume, float fad
     if (!FileSystem::Exists(resolved)) return false;
 
     for (auto& mt : m_impl->musicTracks) {
-        if (mt.sound.initialized) {
-            ma_sound_uninit(&mt.sound.sound);
-            mt.sound.initialized = false;
-        }
+        mt.sound.Uninit();
         mt.active = false;
     }
 
     auto& slot = m_impl->musicTracks[0];
     m_impl->activeMusicSlot = 0;
-    if (ma_sound_init_from_file(&m_impl->engine, resolved.c_str(),
+    if (InitSoundFromUtf8File(&m_impl->engine, resolved,
                                 MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_NO_SPATIALIZATION,
-                                nullptr, nullptr, &slot.sound.sound) != MA_SUCCESS) {
+                                &slot.sound.sound) != MA_SUCCESS) {
         return false;
     }
     slot.sound.initialized = true;
@@ -557,7 +662,11 @@ bool AudioEngine::PlayMusic(const std::string& clipPath, float volume, float fad
     }
     ma_sound_set_looping(&slot.sound.sound, loop ? MA_TRUE : MA_FALSE);
     ma_sound_set_volume(&slot.sound.sound, slot.currentGain * GetBusVolume(AudioBus::Music));
-    if (ma_sound_start(&slot.sound.sound) != MA_SUCCESS) return false;
+    if (ma_sound_start(&slot.sound.sound) != MA_SUCCESS) {
+        slot.sound.Uninit();
+        slot.active = false;
+        return false;
+    }
     m_currentMusicPath = clipPath;
     return true;
 }
@@ -572,18 +681,11 @@ bool AudioEngine::CrossFadeMusic(const std::string& nextClipPath, float fadeSec,
     auto& oldSlot = m_impl->musicTracks[oldIdx];
     auto& newSlot = m_impl->musicTracks[newIdx];
 
-    if (oldSlot.active && oldSlot.sound.initialized) {
-        oldSlot.targetGain = 0.0f;
-        oldSlot.fadeRate = (fadeSec > 0.01f) ? (std::max(0.1f, oldSlot.currentGain) / fadeSec) : 100.0f;
-    }
-
-    if (newSlot.sound.initialized) {
-        ma_sound_uninit(&newSlot.sound.sound);
-        newSlot.sound.initialized = false;
-    }
-    if (ma_sound_init_from_file(&m_impl->engine, resolved.c_str(),
+    newSlot.sound.Uninit();
+    newSlot.active = false;
+    if (InitSoundFromUtf8File(&m_impl->engine, resolved,
                                 MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_NO_SPATIALIZATION,
-                                nullptr, nullptr, &newSlot.sound.sound) != MA_SUCCESS) {
+                                &newSlot.sound.sound) != MA_SUCCESS) {
         return false;
     }
     newSlot.sound.initialized = true;
@@ -599,7 +701,16 @@ bool AudioEngine::CrossFadeMusic(const std::string& nextClipPath, float fadeSec,
     }
     ma_sound_set_looping(&newSlot.sound.sound, loop ? MA_TRUE : MA_FALSE);
     ma_sound_set_volume(&newSlot.sound.sound, newSlot.currentGain * GetBusVolume(AudioBus::Music));
-    if (ma_sound_start(&newSlot.sound.sound) != MA_SUCCESS) return false;
+    if (ma_sound_start(&newSlot.sound.sound) != MA_SUCCESS) {
+        newSlot.sound.Uninit();
+        newSlot.active = false;
+        return false;
+    }
+
+    if (oldSlot.active && oldSlot.sound.initialized) {
+        oldSlot.targetGain = 0.0f;
+        oldSlot.fadeRate = (fadeSec > 0.01f) ? (std::max(0.1f, oldSlot.currentGain) / fadeSec) : 100.0f;
+    }
 
     m_impl->activeMusicSlot = newIdx;
     m_currentMusicPath = nextClipPath;
@@ -612,8 +723,7 @@ void AudioEngine::StopMusic(float fadeOutSec) {
         if (mt.active && mt.sound.initialized) {
             if (fadeOutSec <= 0.01f) {
                 ma_sound_stop(&mt.sound.sound);
-                ma_sound_uninit(&mt.sound.sound);
-                mt.sound.initialized = false;
+                mt.sound.Uninit();
                 mt.active = false;
                 mt.currentGain = 0.0f;
             } else {
@@ -634,13 +744,13 @@ void AudioEngine::UpdateMusicFade(float deltaTime) {
             mt.currentGain = std::min(mt.targetGain, mt.currentGain + mt.fadeRate * deltaTime);
         } else if (mt.currentGain > mt.targetGain) {
             mt.currentGain = std::max(mt.targetGain, mt.currentGain - mt.fadeRate * deltaTime);
-            if (mt.currentGain <= 0.001f && mt.targetGain <= 0.001f) {
-                ma_sound_stop(&mt.sound.sound);
-                ma_sound_uninit(&mt.sound.sound);
-                mt.sound.initialized = false;
-                mt.active = false;
-                continue;
-            }
+        }
+        if (mt.targetGain <= 0.001f && mt.currentGain <= 0.001f) {
+            mt.currentGain = 0.0f;
+            ma_sound_stop(&mt.sound.sound);
+            mt.sound.Uninit();
+            mt.active = false;
+            continue;
         }
         ma_sound_set_volume(&mt.sound.sound, mt.currentGain * busGain);
     }
@@ -655,6 +765,9 @@ bool AudioEngine::IsMusicPlaying() const noexcept {
 void AudioEngine::Shutdown() {
     if (!m_initialized) return;
     m_impl->shuttingDown.store(true, std::memory_order_release);
+    if (m_impl->aliveFlag) {
+        m_impl->aliveFlag->store(false, std::memory_order_release);
+    }
     {
         std::vector<std::future<void>> pending;
         {
@@ -670,16 +783,19 @@ void AudioEngine::Shutdown() {
     StopAll();
     m_impl->oneShotPool.clear();
     m_impl->entitySlots.clear();
+    std::vector<std::shared_ptr<Impl::ActiveSound>> cachedToRelease;
     {
         std::lock_guard<std::mutex> lock(m_impl->clipCacheMutex);
+        cachedToRelease.reserve(m_impl->clipCache.size());
         for (auto& kv : m_impl->clipCache) {
-            if (kv.second.tmpl && kv.second.tmpl->initialized) {
-                ma_sound_uninit(&kv.second.tmpl->sound);
-                kv.second.tmpl->initialized = false;
-            }
+            cachedToRelease.push_back(std::move(kv.second.tmpl));
         }
         m_impl->clipCache.clear();
     }
+    for (auto& tmpl : cachedToRelease) {
+        if (tmpl) tmpl->Uninit();
+    }
+    cachedToRelease.clear();
     ma_engine_uninit(&m_impl->engine);
     m_initialized = false;
 }

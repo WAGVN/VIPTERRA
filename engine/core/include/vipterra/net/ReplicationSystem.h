@@ -72,14 +72,29 @@ public:
     void Clear();
 
 private:
+    struct SentSnapshot {
+        std::uint32_t tick = 0;
+        std::vector<std::pair<std::uint32_t, ReplicatedEntityState>> states;
+    };
+
     struct ClientRepState {
         std::uint32_t avatarNetId = 0;
-        std::unordered_map<std::uint32_t, ReplicatedEntityState> baselines;
+        std::unordered_map<std::uint32_t, ReplicatedEntityState> baselines; // 仅存放客户端已 ACK 的权威基线
         std::unordered_map<std::uint32_t, float> priorityAccum;
         std::unordered_set<std::uint32_t> activeAoi;
+        std::deque<SentSnapshot> sentSnapshots;
         std::size_t lastTickBytesSent = 0;
         std::uint32_t lastInputSeq = 0;
+        std::uint32_t lastAckedSnapshotTick = 0;
+        float inputDtBudgetUsed = 0.0f;
+        std::uint32_t inputsThisTick = 0;
     };
+
+    static void AckClientSnapshot(
+        ClientRepState& cli,
+        std::uint32_t ackedTick,
+        const std::unordered_map<std::uint32_t, ReplicatedEntityState>& entities
+    );
 
     ReplicationConfig m_cfg;
     double m_serverTime = 0.0;
@@ -94,7 +109,10 @@ private:
 class ReplicationClient {
 public:
     void Configure(const ReplicationConfig& cfg) noexcept { m_cfg = cfg; }
-    void SetLocalPosition(const Vec3& pos) noexcept { m_localState.position = pos; }
+    void SetLocalPosition(const Vec3& pos) noexcept {
+        m_localState.position = pos;
+        m_authoritativeLocalState.position = pos;
+    }
 
     /// 缓冲并本地预测一条输入指令，同时发送至服务端
     void SendInput(NetworkManager& net, const ClientInputCmd& cmd);
@@ -116,8 +134,11 @@ private:
     ReplicationConfig m_cfg;
     std::uint32_t m_localNetId = 0;
     ReplicatedEntityState m_localState;
+    ReplicatedEntityState m_authoritativeLocalState;
+    bool m_hasAuthoritativeLocal = false;
     std::deque<ClientInputCmd> m_unackedInputs;
     std::unordered_map<std::uint32_t, ReplicatedEntityState> m_remoteStates;
+    std::unordered_map<std::uint32_t, std::uint32_t> m_remoteLastTick;
     SnapshotInterpolator m_interpolator;
     std::uint32_t m_lastServerTick = 0;
     double m_lastServerTime = 0.0;

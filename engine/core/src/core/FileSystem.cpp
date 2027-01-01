@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 
 #if defined(_WIN32)
@@ -22,6 +23,10 @@
 namespace vipterra {
 
 namespace {
+std::mutex& RootStorageMutex() {
+    static std::mutex m;
+    return m;
+}
 std::string& EngineRootStorage() {
     static std::string s_root;
     return s_root;
@@ -30,9 +35,30 @@ std::string& ProjectRootStorage() {
     static std::string s_projRoot;
     return s_projRoot;
 }
+std::string CopyEngineRoot() {
+    std::lock_guard<std::mutex> lock(RootStorageMutex());
+    return EngineRootStorage();
+}
+std::string CopyProjectRoot() {
+    std::lock_guard<std::mutex> lock(RootStorageMutex());
+    return ProjectRootStorage();
+}
 std::atomic<std::uint64_t>& RootVersionStorage() {
     static std::atomic<std::uint64_t> s_ver{1};
     return s_ver;
+}
+std::atomic<bool>& StandaloneModeStorage() {
+    static std::atomic<bool> s_standalone{false};
+    return s_standalone;
+}
+
+bool IsSafeSubpath(const fs::path& rel) {
+    if (rel.is_absolute() || rel.has_root_name() || rel.has_root_path()) return false;
+    const fs::path norm = rel.lexically_normal();
+    for (const auto& part : norm) {
+        if (part == "..") return false;
+    }
+    return true;
 }
 } // namespace
 
@@ -47,6 +73,10 @@ bool FileSystem::ReadTextFile(const std::string& path, std::string& outText) {
     if (!ifs.is_open()) return false;
     std::ostringstream oss;
     oss << ifs.rdbuf();
+    if (ifs.bad()) {
+        outText.clear();
+        return false;
+    }
     outText = oss.str();
     return true;
 }
@@ -72,8 +102,12 @@ bool FileSystem::ReadBinaryFile(const std::string& path, std::vector<std::uint8_
     ifs.seekg(0, std::ios::beg);
     if (!outBytes.empty()) {
         ifs.read(reinterpret_cast<char*>(outBytes.data()), endPos);
+        if (ifs.gcount() != static_cast<std::streamsize>(endPos) || ifs.bad()) {
+            outBytes.clear();
+            return false;
+        }
     }
-    return ifs.good() || ifs.eof();
+    return true;
 }
 
 bool FileSystem::WriteBinaryFile(const std::string& path, const void* data, std::size_t sizeBytes) {
@@ -129,12 +163,17 @@ std::string FileSystem::GetExecutableDirectory() {
 }
 
 void FileSystem::SetEngineRoot(const std::string& dirPath) {
-    EngineRootStorage() = NormalizePath(dirPath);
+    {
+        std::lock_guard<std::mutex> lock(RootStorageMutex());
+        EngineRootStorage() = NormalizePath(dirPath);
+    }
     RootVersionStorage().fetch_add(1, std::memory_order_relaxed);
 }
 
 std::string FileSystem::GetEngineRoot() {
-    if (!EngineRootStorage().empty()) return EngineRootStorage();
+    const std::string stored = CopyEngineRoot();
+    if (!stored.empty()) return stored;
+    if (IsStandaloneMode()) return "engine";
     std::error_code ec;
     const std::string exeDir = GetExecutableDirectory();
     if (!exeDir.empty()) {
@@ -151,7 +190,10 @@ std::string FileSystem::GetEngineRoot() {
 }
 
 void FileSystem::SetProjectRoot(const std::string& dirPath) {
-    ProjectRootStorage() = NormalizePath(dirPath);
+    {
+        std::lock_guard<std::mutex> lock(RootStorageMutex());
+        ProjectRootStorage() = NormalizePath(dirPath);
+    }
     RootVersionStorage().fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -159,8 +201,17 @@ std::uint64_t FileSystem::GetRootVersion() noexcept {
     return RootVersionStorage().load(std::memory_order_relaxed);
 }
 
+void FileSystem::SetStandaloneMode(bool enabled) noexcept {
+    StandaloneModeStorage().store(enabled, std::memory_order_relaxed);
+    RootVersionStorage().fetch_add(1, std::memory_order_relaxed);
+}
+
+bool FileSystem::IsStandaloneMode() noexcept {
+    return StandaloneModeStorage().load(std::memory_order_relaxed);
+}
+
 std::string FileSystem::GetProjectRoot() {
-    return ProjectRootStorage();
+    return CopyProjectRoot();
 }
 
 std::string FileSystem::ResolveEnginePath(const std::string& relativePath) {
@@ -170,23 +221,33 @@ std::string FileSystem::ResolveEnginePath(const std::string& relativePath) {
     if (rel.rfind(kPrefix, 0) == 0) {
         rel = rel.substr(std::char_traits<char>::length(kPrefix));
     }
+    const fs::path relPath = fs::u8path(rel);
+    if (!IsSafeSubpath(relPath)) return {};
+
+    const std::string engRoot = CopyEngineRoot();
+    if (IsStandaloneMode()) {
+        const fs::path root = engRoot.empty()
+            ? fs::u8path("engine")
+            : fs::u8path(engRoot);
+        return NormalizePath((root / relPath).lexically_normal().u8string());
+    }
 
     std::error_code ec;
     std::vector<fs::path> candidates;
-    if (!EngineRootStorage().empty()) {
-        candidates.push_back(fs::u8path(EngineRootStorage()) / fs::u8path(rel));
+    if (!engRoot.empty()) {
+        candidates.push_back(fs::u8path(engRoot) / relPath);
     }
     const std::string exeDir = GetExecutableDirectory();
     if (!exeDir.empty()) {
-        candidates.push_back(fs::u8path(exeDir) / "engine" / fs::u8path(rel));
-        candidates.push_back(fs::u8path(exeDir).parent_path() / "engine" / fs::u8path(rel));
+        candidates.push_back(fs::u8path(exeDir) / "engine" / relPath);
+        candidates.push_back(fs::u8path(exeDir).parent_path() / "engine" / relPath);
     }
-    candidates.push_back(fs::u8path("engine") / fs::u8path(rel));
+    candidates.push_back(fs::u8path("engine") / relPath);
 #ifdef VIPTERRA_ENGINE_DIR
-    candidates.push_back(fs::u8path(VIPTERRA_ENGINE_DIR) / fs::u8path(rel));
+    candidates.push_back(fs::u8path(VIPTERRA_ENGINE_DIR) / relPath);
 #endif
 #ifdef VIPTERRA_SOURCE_DIR
-    candidates.push_back(fs::u8path(VIPTERRA_SOURCE_DIR) / "engine" / fs::u8path(rel));
+    candidates.push_back(fs::u8path(VIPTERRA_SOURCE_DIR) / "engine" / relPath);
 #endif
 
     for (const auto& c : candidates) {
@@ -195,7 +256,7 @@ std::string FileSystem::ResolveEnginePath(const std::string& relativePath) {
             return NormalizePath(fs::absolute(c, ec).u8string());
         }
     }
-    return NormalizePath((fs::u8path(GetEngineRoot()) / fs::u8path(rel)).u8string());
+    return NormalizePath((fs::u8path(GetEngineRoot()) / relPath).u8string());
 }
 
 std::string FileSystem::ResolveAssetPath(const std::string& relativeOrAbsPath, const std::string& baseDir) {
@@ -213,15 +274,28 @@ std::string FileSystem::ResolveAssetPath(const std::string& relativeOrAbsPath, c
     }
 
     const fs::path input = fs::u8path(cleanPath);
+    if (isProjectScoped && !IsSafeSubpath(input)) {
+        return {};
+    }
+
+    const std::string projRoot = CopyProjectRoot();
     std::error_code ec;
+    if (IsStandaloneMode()) {
+        if (input.is_absolute()) return NormalizePath(input.lexically_normal().u8string());
+        const fs::path root = !baseDir.empty()
+            ? fs::u8path(baseDir)
+            : (!projRoot.empty() ? fs::u8path(projRoot) : fs::path());
+        if (!root.empty()) return NormalizePath((root / input).lexically_normal().u8string());
+        return NormalizePath(input.lexically_normal().u8string());
+    }
 
     // 1. 优先检查给定基准目录、当前活动游戏项目目录（避免被工作目录同名文件劫持）
     std::vector<fs::path> candidates;
     if (!baseDir.empty()) {
         candidates.push_back(fs::u8path(baseDir) / input);
     }
-    if (!ProjectRootStorage().empty()) {
-        candidates.push_back(fs::u8path(ProjectRootStorage()) / input);
+    if (!projRoot.empty()) {
+        candidates.push_back(fs::u8path(projRoot) / input);
     }
     if (!isProjectScoped) {
         candidates.push_back(input);
@@ -256,18 +330,29 @@ std::string FileSystem::ResolveAssetPath(const std::string& relativeOrAbsPath, c
 std::string FileSystem::ResolveWritePath(const std::string& relativeOrAbsPath) {
     if (relativeOrAbsPath.empty()) return {};
     const std::string cleanPath = NormalizePath(relativeOrAbsPath);
+    const std::string projRoot = CopyProjectRoot();
     constexpr const char* kProjPrefix = "project://";
     if (cleanPath.rfind(kProjPrefix, 0) == 0) {
         const std::string rel = cleanPath.substr(std::char_traits<char>::length(kProjPrefix));
-        if (!ProjectRootStorage().empty()) {
-            return NormalizePath((fs::u8path(ProjectRootStorage()) / fs::u8path(rel)).u8string());
+        const fs::path relPath = fs::u8path(rel);
+        if (!IsSafeSubpath(relPath)) return {};
+        if (!projRoot.empty()) {
+            return NormalizePath((fs::u8path(projRoot) / relPath).lexically_normal().u8string());
         }
         return rel;
     }
     constexpr const char* kEngPrefix = "engine://";
     if (cleanPath.rfind(kEngPrefix, 0) == 0) {
         const std::string rel = cleanPath.substr(std::char_traits<char>::length(kEngPrefix));
-        return NormalizePath((fs::u8path(GetEngineRoot()) / fs::u8path(rel)).u8string());
+        const fs::path relPath = fs::u8path(rel);
+        if (!IsSafeSubpath(relPath)) return {};
+        return NormalizePath((fs::u8path(GetEngineRoot()) / relPath).lexically_normal().u8string());
+    }
+    if (IsStandaloneMode() && !projRoot.empty()) {
+        const fs::path p = fs::u8path(cleanPath);
+        if (!p.is_absolute() && !p.has_root_name() && !p.has_root_path()) {
+            return NormalizePath((fs::u8path(projRoot) / p).lexically_normal().u8string());
+        }
     }
     return cleanPath;
 }

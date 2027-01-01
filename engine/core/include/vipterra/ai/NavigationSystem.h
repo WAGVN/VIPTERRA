@@ -155,7 +155,7 @@ public:
     );
 
     /// 取消实体未完成的路径请求
-    void CancelPathRequest(Entity agent);
+    void CancelPathRequest(Entity agent, World* world = nullptr);
 
     /// 每帧处理受预算限制的寻路队列、异步完成结果、RVO 人群避让并推进 NavAgentComponent 移动
     void Update(World& world, PhysicsWorld* physics, float deltaTime, int maxQueuedNodesPerFrame = 2048);
@@ -164,6 +164,7 @@ public:
     void ShiftOrigin(World& world, const Vec3& shiftDelta);
 
     void Clear();
+    ~NavigationSystem() { Clear(); }
 
 private:
     struct QueuedVoxelRequest {
@@ -174,14 +175,21 @@ private:
         VoxelPathParams params;
     };
 
+    struct AsyncVoxelResult {
+        std::vector<Vec3> waypoints;
+        glm::dvec3 capturedOriginOffset{0.0};
+    };
+
     struct AsyncVoxelJob {
         Entity agent = Entity::Null();
+        const VoxelWorld* voxels = nullptr;
         std::shared_ptr<std::atomic<bool>> cancelled;
-        std::future<std::vector<Vec3>> future;
+        std::future<AsyncVoxelResult> future;
     };
 
     std::deque<QueuedVoxelRequest> m_pendingRequests;
     std::unordered_map<std::uint64_t, AsyncVoxelJob> m_asyncJobs;
+    std::vector<std::future<AsyncVoxelResult>> m_cancelledFutures;
 };
 
 } // namespace vipterra

@@ -59,8 +59,8 @@ public:
 
     GLFWwindow* GetNativeHandle() const noexcept { return m_window; }
 
-    /// 查询 GLFW 创建 Vulkan Surface 所需的实例扩展列表
-    static std::vector<const char*> GetRequiredVulkanInstanceExtensions();
+    /// 查询 GLFW 创建 Vulkan Surface 所需的实例扩展列表（返回拷贝，避免 glfwTerminate 后悬空）
+    static std::vector<std::string> GetRequiredVulkanInstanceExtensions();
 
 private:
     GLFWwindow* m_window = nullptr;
@@ -70,6 +70,7 @@ private:
     int m_windowWidth = 1280;
     int m_windowHeight = 720;
     bool m_headless = false;
+    bool m_headlessShouldClose = false;
     bool m_resized = false;
     bool m_minimized = false;
     bool m_cursorLocked = false;

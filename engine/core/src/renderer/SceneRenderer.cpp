@@ -157,15 +157,17 @@ public:
             auto& cur = m_mips[m];
             for (int y = 0; y < cur.h; ++y) {
                 const int py0 = std::min(prev.h - 1, y * 2);
-                const int py1 = std::min(prev.h - 1, y * 2 + 1);
+                const int pyEnd = (y == cur.h - 1) ? (prev.h - 1) : std::min(prev.h - 1, y * 2 + 1);
                 for (int x = 0; x < cur.w; ++x) {
                     const int px0 = std::min(prev.w - 1, x * 2);
-                    const int px1 = std::min(prev.w - 1, x * 2 + 1);
-                    const float d00 = prev.depth[static_cast<std::size_t>(py0) * prev.w + px0];
-                    const float d10 = prev.depth[static_cast<std::size_t>(py0) * prev.w + px1];
-                    const float d01 = prev.depth[static_cast<std::size_t>(py1) * prev.w + px0];
-                    const float d11 = prev.depth[static_cast<std::size_t>(py1) * prev.w + px1];
-                    cur.depth[static_cast<std::size_t>(y) * cur.w + x] = std::max(std::max(d00, d10), std::max(d01, d11));
+                    const int pxEnd = (x == cur.w - 1) ? (prev.w - 1) : std::min(prev.w - 1, x * 2 + 1);
+                    float maxD = 0.0f;
+                    for (int py = py0; py <= pyEnd; ++py) {
+                        for (int px = px0; px <= pxEnd; ++px) {
+                            maxD = std::max(maxD, prev.depth[static_cast<std::size_t>(py) * prev.w + px]);
+                        }
+                    }
+                    cur.depth[static_cast<std::size_t>(y) * cur.w + x] = maxD;
                 }
             }
         }
@@ -237,12 +239,14 @@ private:
 
 struct ShadowSceneUboData {
     Mat4 cascadeViewProj[4]{Mat4(1.0f), Mat4(1.0f), Mat4(1.0f), Mat4(1.0f)};
+    Vec4 timeParams{0.0f};
 };
 
 struct DepthNormalSceneUboData {
     Mat4 view{1.0f};
     Mat4 proj{1.0f};
     Mat4 viewProj{1.0f};
+    Vec4 timeParams{0.0f};
 };
 
 struct SsaoUboData {
@@ -465,16 +469,17 @@ bool SceneRenderer::Initialize(VulkanContext* context, AssetManager* assets, std
         return false;
     }
 
-    // 预分配初始 ObjectSSBO / BoneSSBO / AutoInstance 缓冲（禁止传空指针给 StructuredBuffer_SRV）
-    if (!EnsureObjectSsboCapacity(kInitialObjectSsboCap)) return false;
-    if (!EnsureBoneSsboCapacity(kInitialBoneSsboCap)) return false;
-    if (!EnsureAutoInstanceBufferCapacity(kInitialAutoInstCap)) return false;
-
+    // 预分配 3 帧环 ObjectSSBO / BoneSSBO / AutoInstance 缓冲（禁止传空指针给 StructuredBuffer_SRV）
     ObjectGpuData dummyObj{};
     Mat4 identityBone(1.0f);
     EnsureUploadCmdOpen();
-    m_uploadCmd->writeBuffer(m_objectSsbo, &dummyObj, sizeof(dummyObj));
-    m_uploadCmd->writeBuffer(m_boneSsbo, &identityBone, sizeof(identityBone));
+    for (std::size_t s = 0; s < kFrameRingCount; ++s) {
+        if (!EnsureObjectSsboCapacity(s, kInitialObjectSsboCap)) return false;
+        if (!EnsureBoneSsboCapacity(s, kInitialBoneSsboCap)) return false;
+        if (!EnsureAutoInstanceBufferCapacity(s, kInitialAutoInstCap)) return false;
+        m_uploadCmd->writeBuffer(m_objectSsbo[s], &dummyObj, sizeof(dummyObj));
+        m_uploadCmd->writeBuffer(m_boneSsbo[s], &identityBone, sizeof(identityBone));
+    }
     FlushUploadCmd();
 
     m_initialized = true;
@@ -491,6 +496,9 @@ bool SceneRenderer::CreateSamplersAndDefaults() {
     auto repeatDesc = nvrhi::SamplerDesc().setAllFilters(true).setAllAddressModes(nvrhi::SamplerAddressMode::Wrap);
     repeatDesc.maxAnisotropy = 4.0f;
     m_linearRepeatSampler = m_device->createSampler(repeatDesc);
+
+    auto nearestClampDesc = nvrhi::SamplerDesc().setAllFilters(false).setAllAddressModes(nvrhi::SamplerAddressMode::Clamp);
+    m_nearestClampSampler = m_device->createSampler(nearestClampDesc);
 
     auto nearestDesc = nvrhi::SamplerDesc().setAllFilters(false).setAllAddressModes(nvrhi::SamplerAddressMode::Wrap);
     m_nearestRepeatSampler = m_device->createSampler(nearestDesc);
@@ -523,7 +531,7 @@ bool SceneRenderer::CreateSamplersAndDefaults() {
     m_blackTex = make1x1Tex(0xFF000000u, "DefaultBlack1x1");
     FlushUploadCmd();
 
-    return m_linearClampSampler && m_linearRepeatSampler && m_nearestRepeatSampler && m_shadowSampler &&
+    return m_linearClampSampler && m_linearRepeatSampler && m_nearestClampSampler && m_nearestRepeatSampler && m_shadowSampler &&
            m_whiteTex && m_flatNormalTex && m_blackTex;
 }
 
@@ -701,13 +709,15 @@ bool SceneRenderer::CreatePipelines() {
 
     // 预分配 Clustered Forward+ 缓冲（即使未启用也始终保持有效绑定，杜绝验证层报错）
     {
-        nvrhi::BufferDesc lbd;
-        lbd.byteSize = kMaxClusterLights * sizeof(LightGpu);
-        lbd.structStride = sizeof(LightGpu);
-        lbd.initialState = nvrhi::ResourceStates::ShaderResource;
-        lbd.keepInitialState = true;
-        lbd.debugName = "ClusterLightData";
-        m_clusterLightBuffer = m_device->createBuffer(lbd);
+        for (std::size_t s = 0; s < kFrameRingCount; ++s) {
+            nvrhi::BufferDesc lbd;
+            lbd.byteSize = kMaxClusterLights * sizeof(LightGpu);
+            lbd.structStride = sizeof(LightGpu);
+            lbd.initialState = nvrhi::ResourceStates::ShaderResource;
+            lbd.keepInitialState = true;
+            lbd.debugName = "ClusterLightData";
+            m_clusterLightBuffer[s] = m_device->createBuffer(lbd);
+        }
 
         nvrhi::BufferDesc gbd;
         gbd.byteSize = kClusterCount * sizeof(std::uint32_t) * 2u;
@@ -816,6 +826,7 @@ bool SceneRenderer::CreatePipelines() {
             .setBindingOffsets(ZeroVulkanBindingOffsets())
             .addItem(nvrhi::BindingLayoutItem::Sampler(0))
             .addItem(nvrhi::BindingLayoutItem::Texture_SRV(1))
+            .addItem(nvrhi::BindingLayoutItem::PushConstants(0, 16))
     );
 
     m_particleLayout = m_device->createBindingLayout(
@@ -894,6 +905,8 @@ bool SceneRenderer::CreatePipelines() {
         pso.renderState.depthStencilState.depthWriteEnable = true;
         pso.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::LessOrEqual;
         m_shadowPipeline = m_device->createGraphicsPipeline(pso, fbInfo);
+        pso.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
+        m_shadowDoubleSidedPipeline = m_device->createGraphicsPipeline(pso, fbInfo);
     }
 
     // Depth-Normal Pipeline
@@ -912,6 +925,8 @@ bool SceneRenderer::CreatePipelines() {
         pso.renderState.depthStencilState.depthWriteEnable = true;
         pso.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::LessOrEqual;
         m_depthNormalPipeline = m_device->createGraphicsPipeline(pso, fbInfo);
+        pso.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
+        m_depthNormalDoubleSidedPipeline = m_device->createGraphicsPipeline(pso, fbInfo);
     }
 
     // PBR (ShadingModel 0) 3 变体预创建
@@ -1337,7 +1352,9 @@ void SceneRenderer::InvalidateTexture(const std::string& key) {
 }
 
 bool SceneRenderer::UploadVtexTexture(const std::string& key, const VtexAsset& vtex) {
-    if (!m_initialized || !m_device || key.empty() || vtex.width == 0 || vtex.height == 0 || vtex.mips.empty()) {
+    if (!m_initialized || !m_device || key.empty() ||
+        vtex.width == 0 || vtex.height == 0 || vtex.width > 16384u || vtex.height > 16384u ||
+        vtex.mips.empty() || vtex.mips.size() > 16u || vtex.data.empty()) {
         return false;
     }
     nvrhi::Format fmt = nvrhi::Format::BC7_UNORM_SRGB;
@@ -1350,6 +1367,20 @@ bool SceneRenderer::UploadVtexTexture(const std::string& key, const VtexAsset& v
         case VtexFormat::BC7_UNORM_SRGB: fmt = nvrhi::Format::BC7_UNORM_SRGB; hwSrgb = true;  break;
     }
 
+    const auto fmtReq = nvrhi::FormatSupport::Texture | nvrhi::FormatSupport::ShaderSample;
+    if ((m_device->queryFormatSupport(fmt) & fmtReq) != fmtReq) {
+        VIPTERRA_LOG_WARN("SceneRenderer", "Unsupported VTEX GPU format for ", key);
+        return false;
+    }
+
+    for (const auto& mip : vtex.mips) {
+        if (mip.width == 0 || mip.height == 0 || mip.rowPitch == 0 || mip.byteSize == 0 ||
+            mip.offset > vtex.data.size() || mip.byteSize > vtex.data.size() - mip.offset) {
+            VIPTERRA_LOG_WARN("SceneRenderer", "Invalid VTEX mip slice bounds for ", key);
+            return false;
+        }
+    }
+
     InvalidateTexture(key);
 
     nvrhi::TextureDesc td;
@@ -1357,6 +1388,7 @@ bool SceneRenderer::UploadVtexTexture(const std::string& key, const VtexAsset& v
     td.height = vtex.height;
     td.mipLevels = static_cast<std::uint32_t>(vtex.mips.size());
     td.format = fmt;
+    td.isShaderResource = true;
     td.initialState = nvrhi::ResourceStates::ShaderResource;
     td.keepInitialState = true;
     td.debugName = key.c_str();
@@ -1367,7 +1399,6 @@ bool SceneRenderer::UploadVtexTexture(const std::string& key, const VtexAsset& v
     EnsureUploadCmdOpen();
     for (std::uint32_t m = 0; m < static_cast<std::uint32_t>(vtex.mips.size()); ++m) {
         const auto& mip = vtex.mips[m];
-        if (mip.offset + mip.byteSize > vtex.data.size()) return false;
         m_uploadCmd->writeTexture(tex, 0, m, vtex.data.data() + mip.offset, mip.rowPitch);
     }
     FlushUploadCmd();
@@ -1486,7 +1517,7 @@ void SceneRenderer::NotifyFrameTimeMs(float wallFrameMs) noexcept {
 void SceneRenderer::InvalidatePassBindingSets() {
     m_ssaoBs = nullptr;
     m_blurBs = nullptr;
-    m_pbrSceneBs = nullptr;
+    m_pbrSceneBs.fill(nullptr);
     m_skyboxBs = nullptr;
     m_bloomExtractBs = nullptr;
     m_bloomBlurHBs = nullptr;
@@ -1498,8 +1529,8 @@ void SceneRenderer::InvalidatePassBindingSets() {
     m_backBufferFbs.clear();
 }
 
-bool SceneRenderer::EnsureClusterCullPipeline() {
-    if (m_clusterCullPipeline && m_clusterCullBs) return true;
+bool SceneRenderer::EnsureClusterCullPipeline(std::size_t ringSlot) {
+    if (m_clusterCullPipeline && m_clusterCullBs[ringSlot]) return true;
     if (!m_clusterCullLayout) {
         m_clusterCullLayout = m_device->createBindingLayout(
             nvrhi::BindingLayoutDesc()
@@ -1520,17 +1551,18 @@ bool SceneRenderer::EnsureClusterCullPipeline() {
         cpd.bindingLayouts = {m_clusterCullLayout};
         m_clusterCullPipeline = m_device->createComputePipeline(cpd);
     }
-    if (!m_clusterCullBs && m_clusterCullLayout && m_clusterCullUbo && m_clusterLightBuffer && m_clusterGridBuffer && m_clusterIndexBuffer) {
-        m_clusterCullBs = m_device->createBindingSet(
+    if (!m_clusterCullBs[ringSlot] && m_clusterCullLayout && m_clusterCullUbo &&
+        m_clusterLightBuffer[ringSlot] && m_clusterGridBuffer && m_clusterIndexBuffer) {
+        m_clusterCullBs[ringSlot] = m_device->createBindingSet(
             nvrhi::BindingSetDesc()
                 .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, m_clusterCullUbo))
-                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, m_clusterLightBuffer))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, m_clusterLightBuffer[ringSlot]))
                 .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(2, m_clusterGridBuffer))
                 .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(3, m_clusterIndexBuffer)),
             m_clusterCullLayout
         );
     }
-    return m_clusterCullPipeline && m_clusterCullBs;
+    return m_clusterCullPipeline && m_clusterCullBs[ringSlot];
 }
 
 bool SceneRenderer::EnsureTaaPipeline() {
@@ -1595,13 +1627,13 @@ bool SceneRenderer::EnsureTaaPipeline() {
     return m_taaPipeline && m_taaBs[0] && m_taaBs[1];
 }
 
-bool SceneRenderer::EnsureIndirectArgsBuffer(std::size_t requiredDraws) {
-    if (requiredDraws <= m_indirectArgsCapacity && m_indirectArgsBuffer) return true;
-    std::size_t newCap = std::max<std::size_t>(256u, m_indirectArgsCapacity);
+bool SceneRenderer::EnsureIndirectArgsBuffer(std::size_t ringSlot, std::size_t requiredDraws) {
+    if (requiredDraws <= m_indirectArgsCapacity[ringSlot] && m_indirectArgsBuffer[ringSlot]) return true;
+    std::size_t newCap = std::max<std::size_t>(256u, m_indirectArgsCapacity[ringSlot]);
     while (newCap < requiredDraws) newCap *= 2u;
-    if (m_indirectArgsBuffer) {
+    if (m_indirectArgsBuffer[ringSlot]) {
         const std::uint64_t retireAt = m_renderFrameIndex + VulkanContext::kMaxFramesInFlight + 1u;
-        m_retiredBuffers.push_back({retireAt, std::move(m_indirectArgsBuffer)});
+        m_retiredBuffers.push_back({retireAt, std::move(m_indirectArgsBuffer[ringSlot])});
     }
     nvrhi::BufferDesc bd;
     bd.byteSize = newCap * sizeof(nvrhi::DrawIndexedIndirectArguments);
@@ -1609,19 +1641,19 @@ bool SceneRenderer::EnsureIndirectArgsBuffer(std::size_t requiredDraws) {
     bd.initialState = nvrhi::ResourceStates::IndirectArgument;
     bd.keepInitialState = true;
     bd.debugName = "SceneRenderer_IndirectArgs";
-    m_indirectArgsBuffer = m_device->createBuffer(bd);
-    m_indirectArgsCapacity = m_indirectArgsBuffer ? newCap : 0;
-    return m_indirectArgsBuffer != nullptr;
+    m_indirectArgsBuffer[ringSlot] = m_device->createBuffer(bd);
+    m_indirectArgsCapacity[ringSlot] = m_indirectArgsBuffer[ringSlot] ? newCap : 0;
+    return m_indirectArgsBuffer[ringSlot] != nullptr;
 }
 
-bool SceneRenderer::EnsureObjectSsboCapacity(std::size_t requiredCount) {
-    if (requiredCount <= m_objectSsboCapacity && m_objectSsbo) return true;
-    std::size_t newCap = std::max<std::size_t>(kInitialObjectSsboCap, m_objectSsboCapacity);
+bool SceneRenderer::EnsureObjectSsboCapacity(std::size_t ringSlot, std::size_t requiredCount) {
+    if (requiredCount <= m_objectSsboCapacity[ringSlot] && m_objectSsbo[ringSlot]) return true;
+    std::size_t newCap = std::max<std::size_t>(kInitialObjectSsboCap, m_objectSsboCapacity[ringSlot]);
     while (newCap < requiredCount) newCap *= 2u;
 
-    if (m_objectSsbo) {
+    if (m_objectSsbo[ringSlot]) {
         const std::uint64_t retireAt = m_renderFrameIndex + VulkanContext::kMaxFramesInFlight + 1u;
-        m_retiredBuffers.push_back({retireAt, std::move(m_objectSsbo)});
+        m_retiredBuffers.push_back({retireAt, std::move(m_objectSsbo[ringSlot])});
     }
 
     nvrhi::BufferDesc bd;
@@ -1630,25 +1662,25 @@ bool SceneRenderer::EnsureObjectSsboCapacity(std::size_t requiredCount) {
     bd.initialState = nvrhi::ResourceStates::ShaderResource;
     bd.keepInitialState = true;
     bd.debugName = "SceneRenderer_ObjectSSBO";
-    m_objectSsbo = m_device->createBuffer(bd);
-    m_objectSsboCapacity = m_objectSsbo ? newCap : 0;
-    m_lastObjectSsboCount = 0;
-    m_lastObjectSsboHash = 0;
+    m_objectSsbo[ringSlot] = m_device->createBuffer(bd);
+    m_objectSsboCapacity[ringSlot] = m_objectSsbo[ringSlot] ? newCap : 0;
+    m_lastObjectSsboCount[ringSlot] = 0;
+    m_lastObjectSsboHash[ringSlot] = 0;
 
-    m_shadowBs = nullptr;
-    m_depthNormalBs = nullptr;
-    m_pbrSceneBs = nullptr;
-    return m_objectSsbo != nullptr;
+    m_shadowBs[ringSlot] = nullptr;
+    m_depthNormalBs[ringSlot] = nullptr;
+    m_pbrSceneBs[ringSlot] = nullptr;
+    return m_objectSsbo[ringSlot] != nullptr;
 }
 
-bool SceneRenderer::EnsureBoneSsboCapacity(std::size_t requiredCount) {
-    if (requiredCount <= m_boneSsboCapacity && m_boneSsbo) return true;
-    std::size_t newCap = std::max<std::size_t>(kInitialBoneSsboCap, m_boneSsboCapacity);
+bool SceneRenderer::EnsureBoneSsboCapacity(std::size_t ringSlot, std::size_t requiredCount) {
+    if (requiredCount <= m_boneSsboCapacity[ringSlot] && m_boneSsbo[ringSlot]) return true;
+    std::size_t newCap = std::max<std::size_t>(kInitialBoneSsboCap, m_boneSsboCapacity[ringSlot]);
     while (newCap < requiredCount) newCap *= 2u;
 
-    if (m_boneSsbo) {
+    if (m_boneSsbo[ringSlot]) {
         const std::uint64_t retireAt = m_renderFrameIndex + VulkanContext::kMaxFramesInFlight + 1u;
-        m_retiredBuffers.push_back({retireAt, std::move(m_boneSsbo)});
+        m_retiredBuffers.push_back({retireAt, std::move(m_boneSsbo[ringSlot])});
     }
 
     nvrhi::BufferDesc bd;
@@ -1657,25 +1689,25 @@ bool SceneRenderer::EnsureBoneSsboCapacity(std::size_t requiredCount) {
     bd.initialState = nvrhi::ResourceStates::ShaderResource;
     bd.keepInitialState = true;
     bd.debugName = "SceneRenderer_BoneSSBO";
-    m_boneSsbo = m_device->createBuffer(bd);
-    m_boneSsboCapacity = m_boneSsbo ? newCap : 0;
-    m_lastBoneSsboCount = 0;
-    m_lastBoneSsboHash = 0;
+    m_boneSsbo[ringSlot] = m_device->createBuffer(bd);
+    m_boneSsboCapacity[ringSlot] = m_boneSsbo[ringSlot] ? newCap : 0;
+    m_lastBoneSsboCount[ringSlot] = 0;
+    m_lastBoneSsboHash[ringSlot] = 0;
 
-    m_shadowBs = nullptr;
-    m_depthNormalBs = nullptr;
-    m_pbrSceneBs = nullptr;
-    return m_boneSsbo != nullptr;
+    m_shadowBs[ringSlot] = nullptr;
+    m_depthNormalBs[ringSlot] = nullptr;
+    m_pbrSceneBs[ringSlot] = nullptr;
+    return m_boneSsbo[ringSlot] != nullptr;
 }
 
-bool SceneRenderer::EnsureAutoInstanceBufferCapacity(std::size_t requiredCount) {
-    if (requiredCount <= m_autoInstanceCapacity && m_autoInstanceBuffer) return true;
-    std::size_t newCap = std::max<std::size_t>(kInitialAutoInstCap, m_autoInstanceCapacity);
+bool SceneRenderer::EnsureAutoInstanceBufferCapacity(std::size_t ringSlot, std::size_t requiredCount) {
+    if (requiredCount <= m_autoInstanceCapacity[ringSlot] && m_autoInstanceBuffer[ringSlot]) return true;
+    std::size_t newCap = std::max<std::size_t>(kInitialAutoInstCap, m_autoInstanceCapacity[ringSlot]);
     while (newCap < requiredCount) newCap *= 2u;
 
-    if (m_autoInstanceBuffer) {
+    if (m_autoInstanceBuffer[ringSlot]) {
         const std::uint64_t retireAt = m_renderFrameIndex + VulkanContext::kMaxFramesInFlight + 1u;
-        m_retiredBuffers.push_back({retireAt, std::move(m_autoInstanceBuffer)});
+        m_retiredBuffers.push_back({retireAt, std::move(m_autoInstanceBuffer[ringSlot])});
     }
 
     nvrhi::BufferDesc bd;
@@ -1684,9 +1716,9 @@ bool SceneRenderer::EnsureAutoInstanceBufferCapacity(std::size_t requiredCount) 
     bd.initialState = nvrhi::ResourceStates::VertexBuffer;
     bd.keepInitialState = true;
     bd.debugName = "SceneRenderer_AutoInstanceVB";
-    m_autoInstanceBuffer = m_device->createBuffer(bd);
-    m_autoInstanceCapacity = m_autoInstanceBuffer ? newCap : 0;
-    return m_autoInstanceBuffer != nullptr;
+    m_autoInstanceBuffer[ringSlot] = m_device->createBuffer(bd);
+    m_autoInstanceCapacity[ringSlot] = m_autoInstanceBuffer[ringSlot] ? newCap : 0;
+    return m_autoInstanceBuffer[ringSlot] != nullptr;
 }
 
 bool SceneRenderer::CreateShadowTarget(std::uint32_t resolution) {
@@ -1909,7 +1941,7 @@ bool SceneRenderer::LoadHdriEnvironment(const std::string& hdriPath) {
         return false;
     }
     m_ibl = std::move(newIbl);
-    m_pbrSceneBs = nullptr;
+    m_pbrSceneBs.fill(nullptr);
     m_skyboxBs = nullptr;
     // GPU 烘焙完成后立即释放庞大的 CPU RGBA32F HDRI 内存
     m_assets->ReleaseHdri(hdriPath);
@@ -2083,7 +2115,7 @@ nvrhi::TextureHandle SceneRenderer::GetOrUploadTextureEx(
         return it->second.texture;
     }
 
-    const auto img = m_assets->GetTexture(key, hwSrgb);
+    const auto img = m_assets->GetTexture(key, hwSrgb, isNormalMap);
     if (!img || !img->IsValid()) return nullptr;
 
     // UI、体素图集及显式关闭 Mip 的像素风纹理禁止生成 Mipmap，防止跨块边界渗色
@@ -2112,7 +2144,8 @@ nvrhi::TextureHandle SceneRenderer::GetOrUploadTextureEx(
 
     std::size_t totalBytes = static_cast<std::size_t>(img->width) * static_cast<std::size_t>(img->height) * 4u;
     if (mipLevels > 1u) {
-        if (!isNormalMap && img->srgb == hwSrgb && img->prebuiltMips.size() == static_cast<std::size_t>(mipLevels - 1u)) {
+        if (img->isNormalMap == isNormalMap && img->srgb == hwSrgb &&
+            img->prebuiltMips.size() == static_cast<std::size_t>(mipLevels - 1u)) {
             for (std::uint32_t mip = 1; mip < mipLevels; ++mip) {
                 const auto& m = img->prebuiltMips[mip - 1u];
                 m_uploadCmd->writeTexture(tex, 0, mip, m.pixels.data(), static_cast<std::size_t>(m.width) * 4u);
@@ -2211,6 +2244,7 @@ void SceneRenderer::EvictUnusedGpuResources(const World& world) {
         if (deadEntity || (m_renderFrameIndex - it->second.lastUsedFrame) > 60u) {
             RetireGpuMesh(it->second.mesh);
             it = m_morphMeshCache.erase(it);
+            ++m_resourceCacheEpoch;
         } else {
             ++it;
         }
@@ -2322,6 +2356,7 @@ void SceneRenderer::RenderScene(
 
     VIPTERRA_PROFILE_SCOPE(ProfileBucket::RenderSubmit);
     const auto cpuStart = std::chrono::steady_clock::now();
+    m_lastFrameUsedDirectBackBuffer = false;
 
     ++m_renderFrameIndex;
     if (m_context && m_context->IsHeadless() && (m_renderFrameIndex % 32u) == 0u) {
@@ -2423,6 +2458,13 @@ void SceneRenderer::RenderScene(
         camPos = cameraOverride->position;
         view = cameraOverride->view;
         proj = cameraOverride->proj;
+        const Mat4 invOverrideProj = glm::inverse(proj);
+        auto extractViewDist = [&](float ndcZ, float fallback) noexcept {
+            const Vec4 p = invOverrideProj * Vec4(0.0f, 0.0f, ndcZ, 1.0f);
+            return (std::abs(p.w) > 1e-6f) ? std::max(0.01f, -(p.z / p.w)) : fallback;
+        };
+        camNearPlane = extractViewDist(0.0f, 0.1f);
+        camFarPlane = std::max(camNearPlane + 1.0f, extractViewDist(1.0f, 500.0f));
     } else {
         Entity primaryCam = Entity::Null();
         bool foundPrimary = false;
@@ -2468,7 +2510,9 @@ void SceneRenderer::RenderScene(
     const Vec3 camForward = glm::normalize(-Vec3(invView[2]));
 
     if (m_taaHistoryValid &&
-        (glm::distance(camPos, m_taaPrevCamPos) > 5.0f || glm::dot(camForward, m_taaPrevCamFwd) < 0.8f)) {
+        (m_taaWorldPtr != &world ||
+         glm::distance(camPos, m_taaPrevCamPos) > 5.0f ||
+         glm::dot(camForward, m_taaPrevCamFwd) < 0.8f)) {
         m_taaHistoryValid = false;
     }
 
@@ -2496,7 +2540,7 @@ void SceneRenderer::RenderScene(
             VIPTERRA_LOG_ERROR("SceneRenderer", "Failed to bake fallback IBL");
             return;
         }
-        m_pbrSceneBs = nullptr;
+        m_pbrSceneBs.fill(nullptr);
         m_skyboxBs = nullptr;
     }
 
@@ -2511,8 +2555,10 @@ void SceneRenderer::RenderScene(
     };
     std::vector<CollectedLight> candidateLights;
     candidateLights.reserve(24);
+    std::vector<CollectedLight> clusterCandidates;
     std::vector<LightGpu> clusterLights;
     if (m_settings.enableClusteredLighting) {
+        clusterCandidates.reserve(kMaxClusterLights);
         clusterLights.reserve(kMaxClusterLights);
     }
     Vec3 shadowLightDir(0.35f, -0.85f, 0.25f);
@@ -2561,14 +2607,21 @@ void SceneRenderer::RenderScene(
             const float d2 = glm::length2(worldPos - camPos);
             cl.score = lc->intensity / (1.0f + d2 * 0.01f);
             if (m_settings.enableClusteredLighting) {
-                if (clusterLights.size() < kMaxClusterLights) {
-                    clusterLights.push_back(cl.gpu);
-                }
+                clusterCandidates.push_back(cl);
             } else {
                 candidateLights.push_back(cl);
             }
         }
     });
+
+    if (m_settings.enableClusteredLighting && !clusterCandidates.empty()) {
+        if (clusterCandidates.size() > kMaxClusterLights) {
+            std::partial_sort(clusterCandidates.begin(), clusterCandidates.begin() + kMaxClusterLights, clusterCandidates.end(),
+                              [](const CollectedLight& a, const CollectedLight& b) { return a.score > b.score; });
+            clusterCandidates.resize(kMaxClusterLights);
+        }
+        for (const auto& cl : clusterCandidates) clusterLights.push_back(cl.gpu);
+    }
 
     if (candidateLights.size() > 16u) {
         std::partial_sort(candidateLights.begin(), candidateLights.begin() + 16u, candidateLights.end(),
@@ -2577,6 +2630,12 @@ void SceneRenderer::RenderScene(
     }
 
     // 6. 4 级级联阴影矩阵计算与缓存键校验（投射者变化将在收集完成后校验）
+    const float sp1 = std::max(1.0f, m_settings.csmSplitDistances.x);
+    const float sp2 = std::max(sp1 + 0.5f, m_settings.csmSplitDistances.y);
+    const float sp3 = std::max(sp2 + 0.5f, m_settings.csmSplitDistances.z);
+    const float sp4 = std::max(sp3 + 0.5f, m_settings.csmSplitDistances.w);
+    const Vec4 clampedCsmSplits(sp1, sp2, sp3, sp4);
+
     const int activeCascadeCount = (m_settings.enableShadows && hasShadowLight)
         ? std::clamp(m_settings.csmCascadeCount, 1, 4)
         : 0;
@@ -2590,19 +2649,19 @@ void SceneRenderer::RenderScene(
             (dirDot < 0.99995f) ||
             (m_cachedShadowWorldPtr != &world) ||
             (m_cachedCsmCascadeCount != activeCascadeCount) ||
-            (m_cachedCsmSplits != m_settings.csmSplitDistances) ||
+            (m_cachedCsmSplits != clampedCsmSplits) ||
             (m_cachedShadowBias != m_settings.shadowBias) ||
             (m_cachedShadowOrthoSize != m_settings.shadowOrthoSize) ||
-            (std::memcmp(&m_cachedShadowProj, &proj, sizeof(Mat4)) != 0);
+            (std::memcmp(&m_cachedShadowProj, &unjitteredProj, sizeof(Mat4)) != 0);
         // 远景级联 2/3 允许昼夜太阳微弱连续旋转与 FOV 平滑过渡，避免每帧无意义重绘
         const bool farGlobalChanged =
             (dirDot < 0.99985f) ||
             (m_cachedShadowWorldPtr != &world) ||
             (m_cachedCsmCascadeCount != activeCascadeCount) ||
-            (m_cachedCsmSplits != m_settings.csmSplitDistances) ||
+            (m_cachedCsmSplits != clampedCsmSplits) ||
             (m_cachedShadowBias != m_settings.shadowBias) ||
             (m_cachedShadowOrthoSize != m_settings.shadowOrthoSize) ||
-            (std::abs(proj[1][1] - m_cachedShadowProj[1][1]) > 0.05f);
+            (std::abs(unjitteredProj[1][1] - m_cachedShadowProj[1][1]) > 0.05f);
 
         if (nearGlobalChanged) {
             for (int c = 0; c < 2; ++c) m_shadowCascadeValid[c] = false;
@@ -2612,13 +2671,13 @@ void SceneRenderer::RenderScene(
             m_cachedShadowLightDir = normLightDir;
             m_cachedShadowWorldPtr = &world;
             m_cachedCsmCascadeCount = activeCascadeCount;
-            m_cachedCsmSplits = m_settings.csmSplitDistances;
+            m_cachedCsmSplits = clampedCsmSplits;
             m_cachedShadowBias = m_settings.shadowBias;
             m_cachedShadowOrthoSize = m_settings.shadowOrthoSize;
-            m_cachedShadowProj = proj;
+            m_cachedShadowProj = unjitteredProj;
         }
 
-        const Mat4 invVp = glm::inverse(viewProj);
+        const Mat4 invVp = glm::inverse(unjitteredViewProj);
         Vec3 nearWorld[4]{};
         Vec3 farWorld[4]{};
         const Vec2 ndcCorners[4] = {{-1.0f, -1.0f}, {1.0f, -1.0f}, {1.0f, 1.0f}, {-1.0f, 1.0f}};
@@ -2639,10 +2698,10 @@ void SceneRenderer::RenderScene(
 
         float splits[5] = {
             std::max(0.05f, zNearView),
-            std::max(1.0f, m_settings.csmSplitDistances.x),
-            std::max(2.0f, m_settings.csmSplitDistances.y),
-            std::max(4.0f, m_settings.csmSplitDistances.z),
-            std::max(8.0f, m_settings.csmSplitDistances.w)
+            clampedCsmSplits.x,
+            clampedCsmSplits.y,
+            clampedCsmSplits.z,
+            clampedCsmSplits.w
         };
         for (int s = 1; s < 5; ++s) {
             splits[s] = std::max(splits[s], splits[s - 1] + 0.5f);
@@ -2901,7 +2960,8 @@ void SceneRenderer::RenderScene(
             cache.primitive = mr.primitive;
             cache.matHash = matHash;
             cache.receiveShadows = mr.receiveShadows;
-            cache.mesh = gpuMesh;
+            // 形变网格生命周期由 m_morphMeshCache 单独管理，禁止缓存裸指针导致驱逐悬空解引用
+            cache.mesh = isMorph ? nullptr : gpuMesh;
             populateObjectMaterial(cache.matTemplate, mr.material, Mat4(1.0f), mr.receiveShadows, cache.matKey, &cache.texFrameStamps);
         }
 
@@ -2941,15 +3001,17 @@ void SceneRenderer::RenderScene(
         if (inMainView) ++m_stats.visibleMeshCount;
 
         std::uint32_t boneBase = kNoSkinBoneBase;
+        std::uint32_t boneCount = 0u;
         if (anim && !anim->boneMatrices.empty()) {
+            const std::uint32_t clampedCount = static_cast<std::uint32_t>(std::min<std::size_t>(anim->boneMatrices.size(), 128u));
+            boneCount = clampedCount;
             const std::uint64_t animKey = animEnt.Pack();
             auto bIt = m_frameAnimBoneBase.find(animKey);
             if (bIt != m_frameAnimBoneBase.end()) {
                 boneBase = bIt->second;
             } else {
                 boneBase = static_cast<std::uint32_t>(m_frameBones.size());
-                const std::size_t count = std::min<std::size_t>(anim->boneMatrices.size(), 128u);
-                m_frameBones.insert(m_frameBones.end(), anim->boneMatrices.begin(), anim->boneMatrices.begin() + count);
+                m_frameBones.insert(m_frameBones.end(), anim->boneMatrices.begin(), anim->boneMatrices.begin() + clampedCount);
                 m_frameAnimBoneBase.emplace(animKey, boneBase);
             }
             ++m_stats.skinnedMeshCount;
@@ -2963,6 +3025,23 @@ void SceneRenderer::RenderScene(
         const bool hasOutline = (mr.material.shadingModel == ShadingModel::Toon && mr.material.outlineWidth > 0.0005f);
         const bool canAutoInst = !isBlend && (boneBase == kNoSkinBoneBase) && !isMorph && !hasOutline && !mr.material.voxelDynamicLighting;
 
+        // 仅允许未旋转/轴对齐正交旋转的实心立方体作为软件 Hi-Z 保守遮挡体，防止斜放物体包围盒虚胖误剔除
+        auto isAxisAlignedMatrix = [](const Mat4& m) noexcept {
+            for (int c = 0; c < 3; ++c) {
+                const Vec3 col(std::abs(m[c][0]), std::abs(m[c][1]), std::abs(m[c][2]));
+                const float maxVal = std::max(col.x, std::max(col.y, col.z));
+                if (maxVal <= 1e-6f) return false;
+                const float tol = 1e-3f * maxVal;
+                int nonZero = 0;
+                if (col.x > tol) ++nonZero;
+                if (col.y > tol) ++nonZero;
+                if (col.z > tol) ++nonZero;
+                if (nonZero != 1) return false;
+            }
+            return true;
+        };
+        const bool conservativeOccluder = !isBlend && (mr.primitive == PrimitiveMeshType::Cube) && isAxisAlignedMatrix(tf.worldMatrix);
+
         if (canAutoInst && inMainView) {
             AutoInstCandidate cand;
             cand.mesh = gpuMesh;
@@ -2972,6 +3051,8 @@ void SceneRenderer::RenderScene(
             cand.bucket = bucket;
             cand.castShadows = mr.castShadows;
             cand.isAlphaMask = (mr.material.alphaMode == AlphaMode::Mask);
+            cand.conservativeOccluder = conservativeOccluder;
+            cand.camDistSq = distSq;
             cand.entityPacked = e.Pack();
             cand.worldMatrix = tf.worldMatrix;
             cand.worldBounds = worldBounds;
@@ -2989,6 +3070,7 @@ void SceneRenderer::RenderScene(
         item.matKey = cache.matKey;
         item.objectIdx = objIdx;
         item.boneBase = boneBase;
+        item.boneCount = boneCount;
         item.shadingModel = shadingModel;
         item.bucket = bucket;
         item.castShadows = mr.castShadows;
@@ -2996,6 +3078,7 @@ void SceneRenderer::RenderScene(
         item.voxelDynamic = mr.material.voxelDynamicLighting;
         item.isMorph = isMorph;
         item.isAlphaMask = (mr.material.alphaMode == AlphaMode::Mask);
+        item.conservativeOccluder = conservativeOccluder;
         item.inMainView = inMainView;
         item.camDistSq = distSq;
         item.worldCenter = worldBounds.valid ? worldBounds.Center() : tf.GetWorldPosition();
@@ -3019,11 +3102,14 @@ void SceneRenderer::RenderScene(
         item.matKey = c.matKey;
         item.objectIdx = objIdx;
         item.boneBase = kNoSkinBoneBase;
+        item.boneCount = 0u;
         item.shadingModel = c.shadingModel;
         item.bucket = c.bucket;
         item.castShadows = c.castShadows;
         item.isAlphaMask = c.isAlphaMask;
+        item.conservativeOccluder = c.conservativeOccluder;
         item.inMainView = true;
+        item.camDistSq = c.camDistSq;
         item.worldCenter = c.worldBounds.valid ? c.worldBounds.Center() : Vec3(c.worldMatrix[3]);
         item.worldRadius = c.worldBounds.valid ? glm::length(c.worldBounds.Extents()) : 1.0f;
         item.worldBounds = c.worldBounds;
@@ -3295,7 +3381,7 @@ void SceneRenderer::RenderScene(
         occluders.reserve(m_opaqueDraws.size());
         for (std::size_t i = 0; i < m_opaqueDraws.size(); ++i) {
             const auto& item = m_opaqueDraws[i];
-            if (!item.inMainView || item.isAlphaMask || item.boneBase != kNoSkinBoneBase) continue;
+            if (!item.inMainView || item.isAlphaMask || item.boneBase != kNoSkinBoneBase || !item.conservativeOccluder) continue;
             const Vec3 ext = item.worldBounds.max - item.worldBounds.min;
             const float area = ext.x * ext.y + ext.y * ext.z + ext.x * ext.z;
             const float score = area / std::max(1.0f, item.camDistSq);
@@ -3348,6 +3434,7 @@ void SceneRenderer::RenderScene(
     }
 
     if (uiCanvas) {
+        uiCanvas->EnsureBuiltinFontRegistered(*m_assets);
         uiCanvas->SyncDynamicFonts(*m_assets, this);
         for (const auto& r : uiCanvas->GetDrawRanges()) {
             if (!r.textureKey.empty()) {
@@ -3361,19 +3448,19 @@ void SceneRenderer::RenderScene(
     const std::size_t debugOverlayVerts = debugDraw ? debugDraw->GetOverlayLines().size() : 0u;
     const std::size_t totalDebugVerts = debugDepthVerts + debugOverlayVerts;
 
-    if (!EnsureObjectSsboCapacity(std::max<std::size_t>(1u, m_frameObjects.size()))) return;
-    if (!EnsureBoneSsboCapacity(std::max<std::size_t>(1u, m_frameBones.size()))) return;
+    if (!EnsureObjectSsboCapacity(ringSlot, std::max<std::size_t>(1u, m_frameObjects.size()))) return;
+    if (!EnsureBoneSsboCapacity(ringSlot, std::max<std::size_t>(1u, m_frameBones.size()))) return;
     if (!m_frameAutoInstances.empty()) {
-        if (!EnsureAutoInstanceBufferCapacity(m_frameAutoInstances.size())) return;
+        if (!EnsureAutoInstanceBufferCapacity(ringSlot, m_frameAutoInstances.size())) return;
         for (auto& idi : m_instancedDraws) {
-            if (!idi.instanceBuffer) idi.instanceBuffer = m_autoInstanceBuffer.Get();
+            if (!idi.instanceBuffer) idi.instanceBuffer = m_autoInstanceBuffer[ringSlot].Get();
         }
     }
     if (m_settings.enableIndirectDraw && !m_instancedDraws.empty()) {
-        if (!EnsureIndirectArgsBuffer(m_instancedDraws.size())) return;
+        if (!EnsureIndirectArgsBuffer(ringSlot, m_instancedDraws.size())) return;
     }
     if (m_settings.enableClusteredLighting) {
-        EnsureClusterCullPipeline();
+        EnsureClusterCullPipeline(ringSlot);
     }
     if (m_settings.enableTAA) {
         EnsureTaaPipeline();
@@ -3394,32 +3481,32 @@ void SceneRenderer::RenderScene(
         bd.debugName = name;
         buf = m_device->createBuffer(bd);
     };
-    ensureTransientVb(m_debugVertexBuffer, m_debugVertexCapacity, totalDebugVerts * sizeof(DebugVertex), "DebugDrawVB");
-    ensureTransientVb(m_particleVertexBuffer, m_particleVertexCapacity, m_frameParticleVerts.size() * sizeof(ParticleVertex), "ParticleVB");
+    ensureTransientVb(m_debugVertexBuffer[ringSlot], m_debugVertexCapacity[ringSlot], totalDebugVerts * sizeof(DebugVertex), "DebugDrawVB");
+    ensureTransientVb(m_particleVertexBuffer[ringSlot], m_particleVertexCapacity[ringSlot], m_frameParticleVerts.size() * sizeof(ParticleVertex), "ParticleVB");
     if (uiCanvas) {
-        ensureTransientVb(m_uiVertexBuffer, m_uiVertexCapacity, uiCanvas->GetFlatVertices().size() * sizeof(UiVertex), "UiCanvasVB");
+        ensureTransientVb(m_uiVertexBuffer[ringSlot], m_uiVertexCapacity[ringSlot], uiCanvas->GetFlatVertices().size() * sizeof(UiVertex), "UiCanvasVB");
     }
 
     // 所有上传必须在 m_renderCmd->open() 前合批提交，避免命令列表并发与屏障竞态
     FlushUploadCmd();
 
-    // 9. 按需构建全局 Pass 描述符集（与当前 SSBO / 渲染目标严格匹配）
-    if (!m_shadowBs) {
-        m_shadowBs = m_device->createBindingSet(
+    // 9. 按需构建当前帧环槽位的全局 Pass 描述符集（与当前 SSBO / 渲染目标严格匹配）
+    if (!m_shadowBs[ringSlot]) {
+        m_shadowBs[ringSlot] = m_device->createBindingSet(
             nvrhi::BindingSetDesc()
                 .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, m_shadowUbo))
-                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, m_objectSsbo))
-                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, m_boneSsbo))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, m_objectSsbo[ringSlot]))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, m_boneSsbo[ringSlot]))
                 .addItem(nvrhi::BindingSetItem::PushConstants(15, sizeof(DrawPushConstants))),
             m_shadowLayout
         );
     }
-    if (!m_depthNormalBs) {
-        m_depthNormalBs = m_device->createBindingSet(
+    if (!m_depthNormalBs[ringSlot]) {
+        m_depthNormalBs[ringSlot] = m_device->createBindingSet(
             nvrhi::BindingSetDesc()
                 .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, m_depthNormalUbo))
-                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, m_objectSsbo))
-                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, m_boneSsbo))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, m_objectSsbo[ringSlot]))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, m_boneSsbo[ringSlot]))
                 .addItem(nvrhi::BindingSetItem::PushConstants(15, sizeof(DrawPushConstants))),
             m_depthNormalLayout
         );
@@ -3428,7 +3515,7 @@ void SceneRenderer::RenderScene(
         m_ssaoBs = m_device->createBindingSet(
             nvrhi::BindingSetDesc()
                 .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, m_ssaoUbo))
-                .addItem(nvrhi::BindingSetItem::Sampler(1, m_linearClampSampler))
+                .addItem(nvrhi::BindingSetItem::Sampler(1, m_nearestClampSampler))
                 .addItem(nvrhi::BindingSetItem::Sampler(2, m_nearestRepeatSampler))
                 .addItem(nvrhi::BindingSetItem::Texture_SRV(3, m_viewNormalTex))
                 .addItem(nvrhi::BindingSetItem::Texture_SRV(4, m_mainDepthTex))
@@ -3446,8 +3533,8 @@ void SceneRenderer::RenderScene(
             m_ssaoBlurLayout
         );
     }
-    if (!m_pbrSceneBs) {
-        m_pbrSceneBs = m_device->createBindingSet(
+    if (!m_pbrSceneBs[ringSlot]) {
+        m_pbrSceneBs[ringSlot] = m_device->createBindingSet(
             nvrhi::BindingSetDesc()
                 .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, m_sceneUbo))
                 .addItem(nvrhi::BindingSetItem::Sampler(1, m_linearClampSampler))
@@ -3460,11 +3547,11 @@ void SceneRenderer::RenderScene(
                                                            nvrhi::AllSubresources, nvrhi::TextureDimension::Texture2DArray))
                 .addItem(nvrhi::BindingSetItem::Texture_SRV(8, (m_settings.enableSSAO && m_ssaoBlurTex) ? m_ssaoBlurTex : m_whiteTex))
                 .addItem(nvrhi::BindingSetItem::Sampler(9, m_nearestRepeatSampler))
-                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(10, m_objectSsbo))
-                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(11, m_boneSsbo))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(10, m_objectSsbo[ringSlot]))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(11, m_boneSsbo[ringSlot]))
                 .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(12, m_clusterGridBuffer))
                 .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(13, m_clusterIndexBuffer))
-                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(14, m_clusterLightBuffer))
+                .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(14, m_clusterLightBuffer[ringSlot]))
                 .addItem(nvrhi::BindingSetItem::PushConstants(15, sizeof(DrawPushConstants))),
             m_pbrSceneLayout
         );
@@ -3536,14 +3623,14 @@ void SceneRenderer::RenderScene(
     m_recordingMainCmd = true;
     m_renderCmd->beginTimerQuery(tfSlot.total);
 
-    // 10. Pass 1 前集中上传全部发生变化的帧缓冲（ObjectSSBO / BoneSSBO / DebugVB / ParticleVB / UiVB）
+    // 10. Pass 1 前集中上传当前帧环槽位的发生变化的帧缓冲（ObjectSSBO / BoneSSBO / DebugVB / ParticleVB / UiVB）
     if (!m_frameObjects.empty()) {
         const std::size_t bytes = m_frameObjects.size() * sizeof(ObjectGpuData);
         const std::uint64_t objHash = HashMaterialUniformTail(m_frameObjects.data(), bytes);
-        if (m_frameObjects.size() != m_lastObjectSsboCount || objHash != m_lastObjectSsboHash) {
-            m_renderCmd->writeBuffer(m_objectSsbo, m_frameObjects.data(), bytes);
-            m_lastObjectSsboCount = m_frameObjects.size();
-            m_lastObjectSsboHash = objHash;
+        if (m_frameObjects.size() != m_lastObjectSsboCount[ringSlot] || objHash != m_lastObjectSsboHash[ringSlot]) {
+            m_renderCmd->writeBuffer(m_objectSsbo[ringSlot], m_frameObjects.data(), bytes);
+            m_lastObjectSsboCount[ringSlot] = m_frameObjects.size();
+            m_lastObjectSsboHash[ringSlot] = objHash;
             ++m_stats.gpuUploadsThisFrame;
             m_stats.ssboUploadBytesThisFrame += bytes;
         }
@@ -3551,38 +3638,38 @@ void SceneRenderer::RenderScene(
     if (!m_frameBones.empty()) {
         const std::size_t bytes = m_frameBones.size() * sizeof(Mat4);
         const std::uint64_t boneHash = HashMaterialUniformTail(m_frameBones.data(), bytes);
-        if (m_frameBones.size() != m_lastBoneSsboCount || boneHash != m_lastBoneSsboHash) {
-            m_renderCmd->writeBuffer(m_boneSsbo, m_frameBones.data(), bytes);
-            m_lastBoneSsboCount = m_frameBones.size();
-            m_lastBoneSsboHash = boneHash;
+        if (m_frameBones.size() != m_lastBoneSsboCount[ringSlot] || boneHash != m_lastBoneSsboHash[ringSlot]) {
+            m_renderCmd->writeBuffer(m_boneSsbo[ringSlot], m_frameBones.data(), bytes);
+            m_lastBoneSsboCount[ringSlot] = m_frameBones.size();
+            m_lastBoneSsboHash[ringSlot] = boneHash;
             ++m_stats.gpuUploadsThisFrame;
             m_stats.ssboUploadBytesThisFrame += bytes;
         }
     }
-    if (totalDebugVerts > 0 && m_debugVertexBuffer) {
+    if (totalDebugVerts > 0 && m_debugVertexBuffer[ringSlot]) {
         if (debugDepthVerts > 0) {
             const std::size_t bytes = debugDepthVerts * sizeof(DebugVertex);
-            m_renderCmd->writeBuffer(m_debugVertexBuffer, debugDraw->GetDepthLines().data(), bytes, 0);
+            m_renderCmd->writeBuffer(m_debugVertexBuffer[ringSlot], debugDraw->GetDepthLines().data(), bytes, 0);
             ++m_stats.gpuUploadsThisFrame;
             m_stats.ssboUploadBytesThisFrame += bytes;
         }
         if (debugOverlayVerts > 0) {
             const std::size_t bytes = debugOverlayVerts * sizeof(DebugVertex);
-            m_renderCmd->writeBuffer(m_debugVertexBuffer, debugDraw->GetOverlayLines().data(),
+            m_renderCmd->writeBuffer(m_debugVertexBuffer[ringSlot], debugDraw->GetOverlayLines().data(),
                                      bytes, debugDepthVerts * sizeof(DebugVertex));
             ++m_stats.gpuUploadsThisFrame;
             m_stats.ssboUploadBytesThisFrame += bytes;
         }
     }
-    if (!m_frameParticleVerts.empty() && m_particleVertexBuffer) {
+    if (!m_frameParticleVerts.empty() && m_particleVertexBuffer[ringSlot]) {
         const std::size_t bytes = m_frameParticleVerts.size() * sizeof(ParticleVertex);
-        m_renderCmd->writeBuffer(m_particleVertexBuffer, m_frameParticleVerts.data(), bytes);
+        m_renderCmd->writeBuffer(m_particleVertexBuffer[ringSlot], m_frameParticleVerts.data(), bytes);
         ++m_stats.gpuUploadsThisFrame;
         m_stats.ssboUploadBytesThisFrame += bytes;
     }
-    if (uiCanvas && !uiCanvas->GetFlatVertices().empty() && m_uiVertexBuffer) {
+    if (uiCanvas && !uiCanvas->GetFlatVertices().empty() && m_uiVertexBuffer[ringSlot]) {
         const std::size_t bytes = uiCanvas->GetFlatVertices().size() * sizeof(UiVertex);
-        m_renderCmd->writeBuffer(m_uiVertexBuffer, uiCanvas->GetFlatVertices().data(), bytes);
+        m_renderCmd->writeBuffer(m_uiVertexBuffer[ringSlot], uiCanvas->GetFlatVertices().data(), bytes);
         ++m_stats.gpuUploadsThisFrame;
         m_stats.ssboUploadBytesThisFrame += bytes;
     }
@@ -3635,8 +3722,9 @@ void SceneRenderer::RenderScene(
                 if (item.objectIdx < m_frameObjects.size()) {
                     casterHash = hashBytes(casterHash, &m_frameObjects[item.objectIdx].model, sizeof(Mat4));
                 }
-                if (item.boneBase != kNoSkinBoneBase && item.boneBase < m_frameBones.size()) {
-                    casterHash = hashBytes(casterHash, &m_frameBones[item.boneBase], sizeof(Mat4));
+                if (item.boneBase != kNoSkinBoneBase && item.boneCount > 0u &&
+                    static_cast<std::size_t>(item.boneBase) + item.boneCount <= m_frameBones.size()) {
+                    casterHash = hashBytes(casterHash, &m_frameBones[item.boneBase], item.boneCount * sizeof(Mat4));
                 }
             }
             for (const auto& idi : m_instancedDraws) {
@@ -3670,6 +3758,7 @@ void SceneRenderer::RenderScene(
 
         ShadowSceneUboData sUbo;
         for (int c = 0; c < 4; ++c) sUbo.cascadeViewProj[c] = m_cachedCascadeViewProj[c];
+        sUbo.timeParams = Vec4(m_elapsedTime, m_settings.skyLightMultiplier, m_settings.windDirection.x, m_settings.windDirection.y);
         m_renderCmd->writeBuffer(m_shadowUbo, &sUbo, sizeof(sUbo));
 
         const float layerResF = static_cast<float>(m_shadowLayerResolution);
@@ -3683,15 +3772,15 @@ void SceneRenderer::RenderScene(
                 if (!AabbInFrustum(cascadeFrustum, item.worldBounds)) continue;
 
                 nvrhi::GraphicsState state;
-                state.pipeline = m_shadowPipeline;
+                state.pipeline = (item.bucket == 1u && m_shadowDoubleSidedPipeline) ? m_shadowDoubleSidedPipeline : m_shadowPipeline;
                 state.framebuffer = m_shadowCascadeFbs[c];
-                state.bindings = {m_shadowBs};
+                state.bindings = {m_shadowBs[ringSlot]};
                 state.vertexBuffers = {{item.mesh->vertexBuffer, 0, 0}};
                 state.indexBuffer = {item.mesh->indexBuffer, nvrhi::Format::R32_UINT, 0};
                 state.viewport.addViewportAndScissorRect(nvrhi::Viewport(layerResF, layerResF));
                 m_renderCmd->setGraphicsState(state);
 
-                const DrawPushConstants pc{item.objectIdx, item.boneBase, static_cast<std::uint32_t>(c), 0u};
+                const DrawPushConstants pc{item.objectIdx, item.boneBase, static_cast<std::uint32_t>(c), item.boneCount};
                 m_renderCmd->setPushConstants(&pc, sizeof(pc));
 
                 nvrhi::DrawArguments args;
@@ -3719,6 +3808,8 @@ void SceneRenderer::RenderScene(
                         pso.renderState.depthStencilState.depthWriteEnable = true;
                         pso.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::LessOrEqual;
                         m_instancedShadowPipeline = m_device->createGraphicsPipeline(pso, fbInfo);
+                        pso.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
+                        m_instancedShadowDoubleSidedPipeline = m_device->createGraphicsPipeline(pso, fbInfo);
                     }
                 }
                 if (m_instancedShadowPipeline) {
@@ -3727,9 +3818,10 @@ void SceneRenderer::RenderScene(
                         if (!AabbInFrustum(cascadeFrustum, idi.worldBounds)) continue;
 
                         nvrhi::GraphicsState state;
-                        state.pipeline = m_instancedShadowPipeline;
+                        state.pipeline = (idi.bucket == 1u && m_instancedShadowDoubleSidedPipeline)
+                            ? m_instancedShadowDoubleSidedPipeline : m_instancedShadowPipeline;
                         state.framebuffer = m_shadowCascadeFbs[c];
-                        state.bindings = {m_shadowBs};
+                        state.bindings = {m_shadowBs[ringSlot]};
                         state.vertexBuffers = {{idi.mesh->vertexBuffer, 0, 0}, {idi.instanceBuffer, 1, 0}};
                         state.indexBuffer = {idi.mesh->indexBuffer, nvrhi::Format::R32_UINT, 0};
                         state.viewport.addViewportAndScissorRect(nvrhi::Viewport(layerResF, layerResF));
@@ -3755,7 +3847,7 @@ void SceneRenderer::RenderScene(
                 nvrhi::GraphicsState state;
                 state.pipeline = m_shadowPipeline;
                 state.framebuffer = m_shadowCascadeFbs[c];
-                state.bindings = {m_shadowBs};
+                state.bindings = {m_shadowBs[ringSlot]};
                 state.vertexBuffers = {{td.mesh->vertexBuffer, 0, 0}};
                 state.indexBuffer = {td.mesh->indexBuffer, nvrhi::Format::R32_UINT, 0};
                 state.viewport.addViewportAndScissorRect(nvrhi::Viewport(layerResF, layerResF));
@@ -3764,8 +3856,9 @@ void SceneRenderer::RenderScene(
                 const DrawPushConstants pc{td.objectIdx, kNoSkinBoneBase, static_cast<std::uint32_t>(c), 0u};
                 m_renderCmd->setPushConstants(&pc, sizeof(pc));
 
-                if (td.component && !td.component->patches.empty()) {
+                if (td.component && td.component->currentLod == 0 && !td.component->patches.empty()) {
                     for (const auto& patch : td.component->patches) {
+                        if (patch.indexOffset + patch.indexCount > td.mesh->indexCount) continue;
                         if (!AabbInFrustum(cascadeFrustum, TransformAabb(patch.localBounds, td.worldMatrix))) continue;
                         nvrhi::DrawArguments args;
                         args.vertexCount = patch.indexCount;
@@ -3789,7 +3882,8 @@ void SceneRenderer::RenderScene(
     if (m_settings.enableSSAO) {
         m_renderCmd->clearTextureFloat(m_viewNormalTex, nvrhi::AllSubresources, nvrhi::Color(0.5f, 0.5f, 1.0f, 1.0f));
         m_renderCmd->clearDepthStencilTexture(m_mainDepthTex, nvrhi::AllSubresources, true, 1.0f, false, 0);
-        DepthNormalSceneUboData dnUbo{view, proj, viewProj};
+        DepthNormalSceneUboData dnUbo{view, proj, viewProj,
+                                      Vec4(m_elapsedTime, m_settings.skyLightMultiplier, m_settings.windDirection.x, m_settings.windDirection.y)};
         m_renderCmd->writeBuffer(m_depthNormalUbo, &dnUbo, sizeof(dnUbo));
 
         const float sw = static_cast<float>(m_sceneWidth);
@@ -3798,15 +3892,16 @@ void SceneRenderer::RenderScene(
         for (const auto& item : m_opaqueDraws) {
             if (item.isAlphaMask || !item.inMainView) continue;
             nvrhi::GraphicsState state;
-            state.pipeline = m_depthNormalPipeline;
+            state.pipeline = (item.bucket == 1u && m_depthNormalDoubleSidedPipeline)
+                ? m_depthNormalDoubleSidedPipeline : m_depthNormalPipeline;
             state.framebuffer = m_depthNormalFb;
-            state.bindings = {m_depthNormalBs};
+            state.bindings = {m_depthNormalBs[ringSlot]};
             state.vertexBuffers = {{item.mesh->vertexBuffer, 0, 0}};
             state.indexBuffer = {item.mesh->indexBuffer, nvrhi::Format::R32_UINT, 0};
             state.viewport.addViewportAndScissorRect(nvrhi::Viewport(sw, sh));
             m_renderCmd->setGraphicsState(state);
 
-            const DrawPushConstants pc{item.objectIdx, item.boneBase, 0u, 0u};
+            const DrawPushConstants pc{item.objectIdx, item.boneBase, 0u, item.boneCount};
             m_renderCmd->setPushConstants(&pc, sizeof(pc));
 
             nvrhi::DrawArguments args;
@@ -3833,6 +3928,8 @@ void SceneRenderer::RenderScene(
                     pso.renderState.depthStencilState.depthWriteEnable = true;
                     pso.renderState.depthStencilState.depthFunc = nvrhi::ComparisonFunc::LessOrEqual;
                     m_instancedDepthNormalPipeline = m_device->createGraphicsPipeline(pso, fbInfo);
+                    pso.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
+                    m_instancedDepthNormalDoubleSidedPipeline = m_device->createGraphicsPipeline(pso, fbInfo);
                 }
             }
             if (m_instancedDepthNormalPipeline) {
@@ -3840,9 +3937,10 @@ void SceneRenderer::RenderScene(
                     if (idi.bucket == 2u || idi.isAlphaMask || idi.instanceCount == 0) continue;
                     if (!AabbInFrustum(viewFrustum, idi.worldBounds)) continue;
                     nvrhi::GraphicsState state;
-                    state.pipeline = m_instancedDepthNormalPipeline;
+                    state.pipeline = (idi.bucket == 1u && m_instancedDepthNormalDoubleSidedPipeline)
+                        ? m_instancedDepthNormalDoubleSidedPipeline : m_instancedDepthNormalPipeline;
                     state.framebuffer = m_depthNormalFb;
-                    state.bindings = {m_depthNormalBs};
+                    state.bindings = {m_depthNormalBs[ringSlot]};
                     state.vertexBuffers = {{idi.mesh->vertexBuffer, 0, 0}, {idi.instanceBuffer, 1, 0}};
                     state.indexBuffer = {idi.mesh->indexBuffer, nvrhi::Format::R32_UINT, 0};
                     state.viewport.addViewportAndScissorRect(nvrhi::Viewport(sw, sh));
@@ -3866,7 +3964,7 @@ void SceneRenderer::RenderScene(
             nvrhi::GraphicsState state;
             state.pipeline = m_depthNormalPipeline;
             state.framebuffer = m_depthNormalFb;
-            state.bindings = {m_depthNormalBs};
+            state.bindings = {m_depthNormalBs[ringSlot]};
             state.vertexBuffers = {{td.mesh->vertexBuffer, 0, 0}};
             state.indexBuffer = {td.mesh->indexBuffer, nvrhi::Format::R32_UINT, 0};
             state.viewport.addViewportAndScissorRect(nvrhi::Viewport(sw, sh));
@@ -3875,8 +3973,9 @@ void SceneRenderer::RenderScene(
             const DrawPushConstants pc{td.objectIdx, kNoSkinBoneBase, 0u, 0u};
             m_renderCmd->setPushConstants(&pc, sizeof(pc));
 
-            if (td.component && !td.component->patches.empty()) {
+            if (td.component && td.component->currentLod == 0 && !td.component->patches.empty()) {
                 for (const auto& patch : td.component->patches) {
+                    if (patch.indexOffset + patch.indexCount > td.mesh->indexCount) continue;
                     if (!AabbInFrustum(viewFrustum, TransformAabb(patch.localBounds, td.worldMatrix))) continue;
                     nvrhi::DrawArguments args;
                     args.vertexCount = patch.indexCount;
@@ -3951,10 +4050,10 @@ void SceneRenderer::RenderScene(
     m_renderCmd->endTimerQuery(tfSlot.ssao);
 
     // ==================== Pass 4: HDR 前向 PBR / 地形 / 天空 / 透明 / 粒子 / Debug ====================
-    if (m_settings.enableClusteredLighting && m_clusterCullPipeline && m_clusterCullBs) {
+    if (m_settings.enableClusteredLighting && m_clusterCullPipeline && m_clusterCullBs[ringSlot]) {
         if (!clusterLights.empty()) {
             const std::size_t lBytes = clusterLights.size() * sizeof(LightGpu);
-            m_renderCmd->writeBuffer(m_clusterLightBuffer, clusterLights.data(), lBytes);
+            m_renderCmd->writeBuffer(m_clusterLightBuffer[ringSlot], clusterLights.data(), lBytes);
             ++m_stats.gpuUploadsThisFrame;
             m_stats.ssboUploadBytesThisFrame += lBytes;
         }
@@ -3972,7 +4071,7 @@ void SceneRenderer::RenderScene(
 
         nvrhi::ComputeState cs;
         cs.pipeline = m_clusterCullPipeline;
-        cs.bindings = {m_clusterCullBs};
+        cs.bindings = {m_clusterCullBs[ringSlot]};
         m_renderCmd->setComputeState(cs);
         m_renderCmd->dispatch(1u, 1u, kClusterGridZ);
     }
@@ -3988,7 +4087,7 @@ void SceneRenderer::RenderScene(
         sceneUbo.view = view;
         sceneUbo.proj = proj;
         for (int c = 0; c < 4; ++c) sceneUbo.cascadeViewProj[c] = m_cachedCascadeViewProj[c];
-        sceneUbo.cascadeSplits = m_settings.csmSplitDistances;
+        sceneUbo.cascadeSplits = clampedCsmSplits;
         sceneUbo.cameraPos = Vec4(camPos, iblIntensity);
         sceneUbo.renderFlags = Vec4(
             (activeCascadeCount > 0) ? 1.0f : 0.0f,
@@ -4037,15 +4136,16 @@ void SceneRenderer::RenderScene(
                 nvrhi::GraphicsState state;
                 state.pipeline = m_terrainPipeline;
                 state.framebuffer = m_hdrFb;
-                state.bindings = {m_pbrSceneBs, tbs};
+                state.bindings = {m_pbrSceneBs[ringSlot], tbs};
                 state.vertexBuffers = {{td.mesh->vertexBuffer, 0, 0}};
                 state.indexBuffer = {td.mesh->indexBuffer, nvrhi::Format::R32_UINT, 0};
                 state.viewport.addViewportAndScissorRect(nvrhi::Viewport(sw, sh));
                 m_renderCmd->setGraphicsState(state);
                 m_renderCmd->setPushConstants(&zeroPc, sizeof(zeroPc));
 
-                if (td.component && !td.component->patches.empty()) {
+                if (td.component && td.component->currentLod == 0 && !td.component->patches.empty()) {
                     for (const auto& patch : td.component->patches) {
+                        if (patch.indexOffset + patch.indexCount > td.mesh->indexCount) continue;
                         if (!AabbInFrustum(viewFrustum, TransformAabb(patch.localBounds, td.worldMatrix))) continue;
                         nvrhi::DrawArguments args;
                         args.vertexCount = patch.indexCount;
@@ -4070,13 +4170,13 @@ void SceneRenderer::RenderScene(
                 nvrhi::GraphicsState oState;
                 oState.pipeline = m_outlinePipeline;
                 oState.framebuffer = m_hdrFb;
-                oState.bindings = {m_pbrSceneBs};
+                oState.bindings = {m_pbrSceneBs[ringSlot]};
                 oState.vertexBuffers = {{item.mesh->vertexBuffer, 0, 0}};
                 oState.indexBuffer = {item.mesh->indexBuffer, nvrhi::Format::R32_UINT, 0};
                 oState.viewport.addViewportAndScissorRect(nvrhi::Viewport(sw, sh));
                 m_renderCmd->setGraphicsState(oState);
 
-                const DrawPushConstants opc{item.objectIdx, item.boneBase, 0u, 0u};
+                const DrawPushConstants opc{item.objectIdx, item.boneBase, 0u, item.boneCount};
                 m_renderCmd->setPushConstants(&opc, sizeof(opc));
 
                 nvrhi::DrawArguments oArgs;
@@ -4092,13 +4192,13 @@ void SceneRenderer::RenderScene(
             nvrhi::GraphicsState state;
             state.pipeline = pso;
             state.framebuffer = m_hdrFb;
-            state.bindings = {m_pbrSceneBs, obs};
+            state.bindings = {m_pbrSceneBs[ringSlot], obs};
             state.vertexBuffers = {{item.mesh->vertexBuffer, 0, 0}};
             state.indexBuffer = {item.mesh->indexBuffer, nvrhi::Format::R32_UINT, 0};
             state.viewport.addViewportAndScissorRect(nvrhi::Viewport(sw, sh));
             m_renderCmd->setGraphicsState(state);
 
-            const DrawPushConstants pc{item.objectIdx, item.boneBase, 0u, 0u};
+            const DrawPushConstants pc{item.objectIdx, item.boneBase, 0u, item.boneCount};
             m_renderCmd->setPushConstants(&pc, sizeof(pc));
 
             nvrhi::DrawArguments args;
@@ -4107,8 +4207,8 @@ void SceneRenderer::RenderScene(
             recordDraw(args, false, false, item.boneBase != kNoSkinBoneBase, false);
         }
 
-        // 4C. 硬件实例化网格（自动静态合批 + 显式 InstancedMeshComponent + 可选 Indirect Draw）
-        if (m_settings.enableIndirectDraw && !m_instancedDraws.empty() && m_indirectArgsBuffer) {
+        // 4C. 硬件实例化网格（自动静态合批 + 显式 InstancedMeshComponent + 可选 Indirect Draw；透明桶延至 4E 绘制）
+        if (m_settings.enableIndirectDraw && !m_instancedDraws.empty() && m_indirectArgsBuffer[ringSlot]) {
             std::vector<nvrhi::DrawIndexedIndirectArguments> indirectArgs;
             indirectArgs.reserve(m_instancedDraws.size());
             for (const auto& idi : m_instancedDraws) {
@@ -4121,7 +4221,7 @@ void SceneRenderer::RenderScene(
                 indirectArgs.push_back(a);
             }
             const std::size_t argBytes = indirectArgs.size() * sizeof(nvrhi::DrawIndexedIndirectArguments);
-            m_renderCmd->writeBuffer(m_indirectArgsBuffer, indirectArgs.data(), argBytes);
+            m_renderCmd->writeBuffer(m_indirectArgsBuffer[ringSlot], indirectArgs.data(), argBytes);
             ++m_stats.gpuUploadsThisFrame;
             m_stats.ssboUploadBytesThisFrame += argBytes;
         }
@@ -4129,7 +4229,7 @@ void SceneRenderer::RenderScene(
         std::uint32_t indirectDrawCursor = 0u;
         for (const auto& idi : m_instancedDraws) {
             const std::uint32_t curIndirectIdx = indirectDrawCursor++;
-            if (idi.instanceCount == 0 || !idi.instanceBuffer) continue;
+            if (idi.bucket == 2u || idi.instanceCount == 0 || !idi.instanceBuffer) continue;
             if (!AabbInFrustum(viewFrustum, idi.worldBounds)) continue;
             auto pso = GetOrCreatePbrPipeline(idi.shadingModel, idi.bucket, true);
             if (!pso) continue;
@@ -4138,14 +4238,14 @@ void SceneRenderer::RenderScene(
             nvrhi::GraphicsState state;
             state.pipeline = pso;
             state.framebuffer = m_hdrFb;
-            state.bindings = {m_pbrSceneBs, obs};
+            state.bindings = {m_pbrSceneBs[ringSlot], obs};
             state.vertexBuffers = {{idi.mesh->vertexBuffer, 0, 0}, {idi.instanceBuffer, 1, 0}};
             state.indexBuffer = {idi.mesh->indexBuffer, nvrhi::Format::R32_UINT, 0};
             state.viewport.addViewportAndScissorRect(nvrhi::Viewport(sw, sh));
 
             const DrawPushConstants pc{idi.objectIdx, kNoSkinBoneBase, 0u, 0u};
-            if (m_settings.enableIndirectDraw && m_indirectArgsBuffer) {
-                state.indirectParams = m_indirectArgsBuffer;
+            if (m_settings.enableIndirectDraw && m_indirectArgsBuffer[ringSlot]) {
+                state.indirectParams = m_indirectArgsBuffer[ringSlot];
                 m_renderCmd->setGraphicsState(state);
                 m_renderCmd->setPushConstants(&pc, sizeof(pc));
                 m_renderCmd->drawIndexedIndirect(
@@ -4210,13 +4310,13 @@ void SceneRenderer::RenderScene(
             nvrhi::GraphicsState state;
             state.pipeline = pso;
             state.framebuffer = m_hdrFb;
-            state.bindings = {m_pbrSceneBs, obs};
+            state.bindings = {m_pbrSceneBs[ringSlot], obs};
             state.vertexBuffers = {{item.mesh->vertexBuffer, 0, 0}};
             state.indexBuffer = {item.mesh->indexBuffer, nvrhi::Format::R32_UINT, 0};
             state.viewport.addViewportAndScissorRect(nvrhi::Viewport(sw, sh));
             m_renderCmd->setGraphicsState(state);
 
-            const DrawPushConstants pc{item.objectIdx, item.boneBase, 0u, 0u};
+            const DrawPushConstants pc{item.objectIdx, item.boneBase, 0u, item.boneCount};
             m_renderCmd->setPushConstants(&pc, sizeof(pc));
 
             nvrhi::DrawArguments args;
@@ -4225,8 +4325,51 @@ void SceneRenderer::RenderScene(
             recordDraw(args, false, false, item.boneBase != kNoSkinBoneBase, false);
         }
 
+        // 4E-inst. 半透明/水面硬件实例化网格（与 m_blendDraws 同处于天空盒之后绘制）
+        std::uint32_t blendIndirectCursor = 0u;
+        for (const auto& idi : m_instancedDraws) {
+            const std::uint32_t curIndirectIdx = blendIndirectCursor++;
+            if (idi.bucket != 2u || idi.instanceCount == 0 || !idi.instanceBuffer) continue;
+            if (!AabbInFrustum(viewFrustum, idi.worldBounds)) continue;
+            auto pso = GetOrCreatePbrPipeline(idi.shadingModel, idi.bucket, true);
+            if (!pso) continue;
+            auto obs = GetOrCreateMaterialBindingSet(idi.matKey);
+
+            nvrhi::GraphicsState state;
+            state.pipeline = pso;
+            state.framebuffer = m_hdrFb;
+            state.bindings = {m_pbrSceneBs[ringSlot], obs};
+            state.vertexBuffers = {{idi.mesh->vertexBuffer, 0, 0}, {idi.instanceBuffer, 1, 0}};
+            state.indexBuffer = {idi.mesh->indexBuffer, nvrhi::Format::R32_UINT, 0};
+            state.viewport.addViewportAndScissorRect(nvrhi::Viewport(sw, sh));
+
+            const DrawPushConstants pc{idi.objectIdx, kNoSkinBoneBase, 0u, 0u};
+            if (m_settings.enableIndirectDraw && m_indirectArgsBuffer[ringSlot]) {
+                state.indirectParams = m_indirectArgsBuffer[ringSlot];
+                m_renderCmd->setGraphicsState(state);
+                m_renderCmd->setPushConstants(&pc, sizeof(pc));
+                m_renderCmd->drawIndexedIndirect(
+                    static_cast<std::uint64_t>(curIndirectIdx) * sizeof(nvrhi::DrawIndexedIndirectArguments), 1u
+                );
+                nvrhi::DrawArguments args;
+                args.vertexCount = idi.mesh->indexCount;
+                args.instanceCount = idi.instanceCount;
+                recordDraw(args, false, false, false, idi.isAutoInstanced);
+            } else {
+                m_renderCmd->setGraphicsState(state);
+                m_renderCmd->setPushConstants(&pc, sizeof(pc));
+
+                nvrhi::DrawArguments args;
+                args.vertexCount = idi.mesh->indexCount;
+                args.instanceCount = idi.instanceCount;
+                args.startInstanceLocation = idi.firstInstance;
+                m_renderCmd->drawIndexed(args);
+                recordDraw(args, false, false, false, idi.isAutoInstanced);
+            }
+        }
+
         // 4F. 公告牌粒子与刀光拖尾（复用单帧 ParticleVB）
-        if (!m_frameParticleRanges.empty() && m_particleVertexBuffer) {
+        if (!m_frameParticleRanges.empty() && m_particleVertexBuffer[ringSlot]) {
             for (const auto& range : m_frameParticleRanges) {
                 if (range.vertexCount == 0) continue;
                 nvrhi::TextureHandle pTex = !range.texturePath.empty()
@@ -4253,7 +4396,7 @@ void SceneRenderer::RenderScene(
                 state.pipeline = range.additive ? m_particleAddPipeline : m_particleAlphaPipeline;
                 state.framebuffer = m_hdrFb;
                 state.bindings = {pbs};
-                state.vertexBuffers = {{m_particleVertexBuffer, 0, 0}};
+                state.vertexBuffers = {{m_particleVertexBuffer[ringSlot], 0, 0}};
                 state.viewport.addViewportAndScissorRect(nvrhi::Viewport(sw, sh));
                 m_renderCmd->setGraphicsState(state);
 
@@ -4267,7 +4410,7 @@ void SceneRenderer::RenderScene(
         }
 
         // 4G. DebugDraw 3D 线框与穿透 Gizmo（复用单帧合并 DebugVB）
-        if (totalDebugVerts > 0 && m_debugVertexBuffer) {
+        if (totalDebugVerts > 0 && m_debugVertexBuffer[ringSlot]) {
             DebugUboData dUbo{viewProj};
             m_renderCmd->writeBuffer(m_debugUbo, &dUbo, sizeof(dUbo));
 
@@ -4276,7 +4419,7 @@ void SceneRenderer::RenderScene(
                 state.pipeline = m_debugDepthPipeline;
                 state.framebuffer = m_hdrFb;
                 state.bindings = {m_debugBs};
-                state.vertexBuffers = {{m_debugVertexBuffer, 0, 0}};
+                state.vertexBuffers = {{m_debugVertexBuffer[ringSlot], 0, 0}};
                 state.viewport.addViewportAndScissorRect(nvrhi::Viewport(sw, sh));
                 m_renderCmd->setGraphicsState(state);
                 m_renderCmd->draw(nvrhi::DrawArguments().setVertexCount(static_cast<std::uint32_t>(debugDepthVerts)));
@@ -4288,7 +4431,7 @@ void SceneRenderer::RenderScene(
                 state.pipeline = m_debugOverlayPipeline;
                 state.framebuffer = m_hdrFb;
                 state.bindings = {m_debugBs};
-                state.vertexBuffers = {{m_debugVertexBuffer, 0, 0}};
+                state.vertexBuffers = {{m_debugVertexBuffer[ringSlot], 0, 0}};
                 state.viewport.addViewportAndScissorRect(nvrhi::Viewport(sw, sh));
                 m_renderCmd->setGraphicsState(state);
                 m_renderCmd->draw(
@@ -4335,8 +4478,10 @@ void SceneRenderer::RenderScene(
         );
         m_taaReadIdx = writeIdx;
         m_taaHistoryValid = true;
+        m_taaWorldPtr = &world;
     } else {
         m_taaHistoryValid = false;
+        m_taaWorldPtr = nullptr;
     }
     m_taaPrevViewProj = unjitteredViewProj;
     m_taaPrevCamPos = camPos;
@@ -4436,6 +4581,9 @@ void SceneRenderer::RenderScene(
     }
 
     {
+        const bool targetIsHardwareSrgb = usingDirectBackBuffer &&
+            (m_directTargetFormat == nvrhi::Format::SRGBA8_UNORM ||
+             m_directTargetFormat == nvrhi::Format::SBGRA8_UNORM);
         TonemapUboData tUbo;
         tUbo.params = Vec4(
             m_settings.exposure,
@@ -4444,7 +4592,12 @@ void SceneRenderer::RenderScene(
             m_settings.enableBloom ? m_settings.bloomIntensity : 0.0f
         );
         tUbo.screenTint = Vec4(m_settings.screenTint, m_settings.vignetteIntensity);
-        tUbo.colorGrade = Vec4(m_settings.saturation, m_settings.contrast, m_settings.sharpenStrength, 0.0f);
+        tUbo.colorGrade = Vec4(
+            m_settings.saturation,
+            m_settings.contrast,
+            m_settings.sharpenStrength,
+            targetIsHardwareSrgb ? 1.0f : 0.0f
+        );
         m_renderCmd->writeBuffer(m_tonemapUbo, &tUbo, sizeof(tUbo));
 
         nvrhi::GraphicsState state;
@@ -4461,7 +4614,7 @@ void SceneRenderer::RenderScene(
 
     // ==================== Pass 6: 运行期 2D UiCanvas（原生输出分辨率，零缩放锯齿） ====================
     m_renderCmd->beginTimerQuery(tfSlot.ui);
-    if (uiCanvas && !uiCanvas->GetDrawRanges().empty() && m_uiVertexBuffer) {
+    if (uiCanvas && !uiCanvas->GetDrawRanges().empty() && m_uiVertexBuffer[ringSlot]) {
         const float ow = static_cast<float>(m_outputWidth);
         const float oh = static_cast<float>(m_outputHeight);
         for (const auto& range : uiCanvas->GetDrawRanges()) {
@@ -4473,7 +4626,8 @@ void SceneRenderer::RenderScene(
             const bool hasTex = (uTex != nullptr);
             nvrhi::ITexture* boundTex = hasTex ? uTex.Get() : m_whiteTex.Get();
 
-            const float texMode = !hasTex ? 0.0f : (range.alphaOnly ? 2.0f : 1.0f);
+            const bool texIsR8 = hasTex && (uTex->getDesc().format == nvrhi::Format::R8_UNORM);
+            const float texMode = !hasTex ? 0.0f : (texIsR8 ? 2.0f : 1.0f);
             UiCanvasUboData uUbo{Vec4(uiCanvas->GetScreenWidth(), uiCanvas->GetScreenHeight(),
                                       texMode, range.nearestFilter ? 1.0f : 0.0f)};
             m_renderCmd->writeBuffer(m_uiUbo, &uUbo, sizeof(uUbo));
@@ -4484,7 +4638,7 @@ void SceneRenderer::RenderScene(
                     nvrhi::BindingSetDesc()
                         .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, m_uiUbo))
                         .addItem(nvrhi::BindingSetItem::Sampler(1, m_linearClampSampler))
-                        .addItem(nvrhi::BindingSetItem::Sampler(2, m_nearestRepeatSampler))
+                        .addItem(nvrhi::BindingSetItem::Sampler(2, m_nearestClampSampler))
                         .addItem(nvrhi::BindingSetItem::Texture_SRV(3, boundTex)),
                     m_uiLayout
                 );
@@ -4502,7 +4656,7 @@ void SceneRenderer::RenderScene(
             state.pipeline = activeUiPipe;
             state.framebuffer = finalOutFb;
             state.bindings = {ubs};
-            state.vertexBuffers = {{m_uiVertexBuffer, 0, 0}};
+            state.vertexBuffers = {{m_uiVertexBuffer[ringSlot], 0, 0}};
             state.viewport.viewports.push_back(nvrhi::Viewport(ow, oh));
             state.viewport.scissorRects.push_back(nvrhi::Rect(scX0, scX1, scY0, scY1));
             m_renderCmd->setGraphicsState(state);
@@ -4521,6 +4675,7 @@ void SceneRenderer::RenderScene(
     tfSlot.active = true;
     m_renderCmd->close();
     m_recordingMainCmd = false;
+    m_lastFrameUsedDirectBackBuffer = usingDirectBackBuffer;
     if (usingDirectBackBuffer && m_context) {
         m_context->QueueSignalPresentSemaphore();
     }
@@ -4558,7 +4713,8 @@ void SceneRenderer::CopyToBackBuffer(nvrhi::ITexture* backBuffer) {
         m_blitBs = m_device->createBindingSet(
             nvrhi::BindingSetDesc()
                 .addItem(nvrhi::BindingSetItem::Sampler(0, m_linearClampSampler))
-                .addItem(nvrhi::BindingSetItem::Texture_SRV(1, m_ldrColorTex)),
+                .addItem(nvrhi::BindingSetItem::Texture_SRV(1, m_ldrColorTex))
+                .addItem(nvrhi::BindingSetItem::PushConstants(0, 16)),
             m_blitLayout
         );
     }
@@ -4576,6 +4732,10 @@ void SceneRenderer::CopyToBackBuffer(nvrhi::ITexture* backBuffer) {
     state.bindings = {m_blitBs};
     state.viewport.addViewportAndScissorRect(nvrhi::Viewport(static_cast<float>(bbDesc.width), static_cast<float>(bbDesc.height)));
     m_blitCmd->setGraphicsState(state);
+    const bool targetIsHardwareSrgb =
+        (bbDesc.format == nvrhi::Format::SRGBA8_UNORM || bbDesc.format == nvrhi::Format::SBGRA8_UNORM);
+    const Vec4 blitPc(targetIsHardwareSrgb ? 1.0f : 0.0f, m_settings.gamma, 0.0f, 0.0f);
+    m_blitCmd->setPushConstants(&blitPc, sizeof(blitPc));
     m_blitCmd->draw(nvrhi::DrawArguments().setVertexCount(3));
     m_blitCmd->close();
     m_device->executeCommandList(m_blitCmd);
@@ -4620,10 +4780,10 @@ void SceneRenderer::Shutdown() {
     m_smoothedWallFrameMs = 16.67f;
     m_lastWallFrameMs = 16.67f;
     m_effectiveRenderScale = 1.0f;
-    m_lastObjectSsboCount = 0;
-    m_lastObjectSsboHash = 0;
-    m_lastBoneSsboCount = 0;
-    m_lastBoneSsboHash = 0;
+    m_lastObjectSsboCount.fill(0);
+    m_lastObjectSsboHash.fill(0);
+    m_lastBoneSsboCount.fill(0);
+    m_lastBoneSsboHash.fill(0);
     m_entityRenderCache.clear();
     m_persistentAutoBatches.clear();
     m_instanceBufferCache.clear();
@@ -4631,11 +4791,11 @@ void SceneRenderer::Shutdown() {
     m_meshCache.clear();
     m_skyboxCube = {};
 
-    m_shadowBs = nullptr;
-    m_depthNormalBs = nullptr;
+    m_shadowBs.fill(nullptr);
+    m_depthNormalBs.fill(nullptr);
     m_ssaoBs = nullptr;
     m_blurBs = nullptr;
-    m_pbrSceneBs = nullptr;
+    m_pbrSceneBs.fill(nullptr);
     m_skyboxBs = nullptr;
     m_bloomExtractBs = nullptr;
     m_bloomBlurHBs = nullptr;
@@ -4649,15 +4809,16 @@ void SceneRenderer::Shutdown() {
     m_blitCmd = nullptr;
     for (auto& tf : m_gpuTimerRing) tf = {};
 
-    m_uiVertexBuffer = nullptr;
-    m_indirectArgsBuffer = nullptr;
-    m_indirectArgsCapacity = 0;
-    m_clusterCullBs = nullptr;
+    m_uiVertexBuffer.fill(nullptr);
+    m_uiVertexCapacity.fill(0);
+    m_indirectArgsBuffer.fill(nullptr);
+    m_indirectArgsCapacity.fill(0);
+    m_clusterCullBs.fill(nullptr);
     m_clusterCullPipeline = nullptr;
     m_clusterCullLayout = nullptr;
     m_clusterIndexBuffer = nullptr;
     m_clusterGridBuffer = nullptr;
-    m_clusterLightBuffer = nullptr;
+    m_clusterLightBuffer.fill(nullptr);
     m_clusterCullUbo = nullptr;
     m_taaBs[0] = nullptr;
     m_taaBs[1] = nullptr;
@@ -4669,11 +4830,17 @@ void SceneRenderer::Shutdown() {
     m_taaLayout = nullptr;
     m_taaUbo = nullptr;
     m_taaHistoryValid = false;
-    m_particleVertexBuffer = nullptr;
-    m_debugVertexBuffer = nullptr;
-    m_autoInstanceBuffer = nullptr;
-    m_boneSsbo = nullptr;
-    m_objectSsbo = nullptr;
+    m_taaWorldPtr = nullptr;
+    m_particleVertexBuffer.fill(nullptr);
+    m_particleVertexCapacity.fill(0);
+    m_debugVertexBuffer.fill(nullptr);
+    m_debugVertexCapacity.fill(0);
+    m_autoInstanceBuffer.fill(nullptr);
+    m_autoInstanceCapacity.fill(0);
+    m_boneSsbo.fill(nullptr);
+    m_boneSsboCapacity.fill(0);
+    m_objectSsbo.fill(nullptr);
+    m_objectSsboCapacity.fill(0);
 
     m_debugUbo = nullptr;
     m_uiUbo = nullptr;
@@ -4734,14 +4901,18 @@ void SceneRenderer::Shutdown() {
     m_ssaoBlurLayout = nullptr;
     m_ssaoLayout = nullptr;
 
+    m_instancedDepthNormalDoubleSidedPipeline = nullptr;
     m_instancedDepthNormalPipeline = nullptr;
+    m_depthNormalDoubleSidedPipeline = nullptr;
     m_depthNormalPipeline = nullptr;
     m_instancedDepthNormalVS = nullptr;
     m_depthNormalPS = nullptr;
     m_depthNormalVS = nullptr;
     m_depthNormalLayout = nullptr;
 
+    m_instancedShadowDoubleSidedPipeline = nullptr;
     m_instancedShadowPipeline = nullptr;
+    m_shadowDoubleSidedPipeline = nullptr;
     m_shadowPipeline = nullptr;
     m_instancedShadowVS = nullptr;
     m_shadowPS = nullptr;
@@ -4780,6 +4951,7 @@ void SceneRenderer::Shutdown() {
     m_whiteTex = nullptr;
     m_shadowSampler = nullptr;
     m_nearestRepeatSampler = nullptr;
+    m_nearestClampSampler = nullptr;
     m_linearRepeatSampler = nullptr;
     m_linearClampSampler = nullptr;
 

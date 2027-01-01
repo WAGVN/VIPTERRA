@@ -95,6 +95,9 @@ public:
         const std::uint8_t* alphaPixels
     );
 
+    /// 清空纹理与网格缓存后查询当前渲染输出是否直出到交换链（供 EngineApp 协调信号量）
+    bool WasDirectBackBufferPresented() const noexcept { return m_lastFrameUsedDirectBackBuffer; }
+
     /// 清理交换链后备缓冲帧缓存（交换链重建或退出前调用）
     void ClearBackBufferCache();
 
@@ -228,6 +231,7 @@ private:
         MaterialTexKey matKey{};
         std::uint32_t objectIdx = 0;
         std::uint32_t boneBase = 0xFFFFFFFFu;
+        std::uint32_t boneCount = 0;
         std::uint8_t shadingModel = 0; // 0=PBR, 1=Toon, 2=Unlit, 3=Water
         std::uint8_t bucket = 0;       // 0=Opaque, 1=DoubleSided, 2=Blend
         bool castShadows = true;
@@ -235,6 +239,7 @@ private:
         bool voxelDynamic = false;
         bool isMorph = false;
         bool isAlphaMask = false;
+        bool conservativeOccluder = false;
         bool inMainView = true;
         float camDistSq = 0.0f;
         Vec3 worldCenter{0.0f};
@@ -290,9 +295,9 @@ private:
     bool EnsureTerrainPipeline();
     bool EnsureSsaoPipelines();
     bool EnsureBloomPipeline();
-    bool EnsureClusterCullPipeline();
+    bool EnsureClusterCullPipeline(std::size_t ringSlot);
     bool EnsureTaaPipeline();
-    bool EnsureIndirectArgsBuffer(std::size_t requiredDraws);
+    bool EnsureIndirectArgsBuffer(std::size_t ringSlot, std::size_t requiredDraws);
 
     void InvalidatePassBindingSets();
     void EnsureUploadCmdOpen();
@@ -304,9 +309,9 @@ private:
     void EvictTexturesIfNeeded();
     void EvictUnusedGpuResources(const World& world);
 
-    bool EnsureObjectSsboCapacity(std::size_t requiredCount);
-    bool EnsureBoneSsboCapacity(std::size_t requiredCount);
-    bool EnsureAutoInstanceBufferCapacity(std::size_t requiredCount);
+    bool EnsureObjectSsboCapacity(std::size_t ringSlot, std::size_t requiredCount);
+    bool EnsureBoneSsboCapacity(std::size_t ringSlot, std::size_t requiredCount);
+    bool EnsureAutoInstanceBufferCapacity(std::size_t ringSlot, std::size_t requiredCount);
 
     const GpuMesh* GetOrUploadMesh(const std::string& key, PrimitiveMeshType primitive);
     const GpuMesh* GetOrUploadMorphedMesh(
@@ -364,6 +369,7 @@ private:
     // 采样器与默认 1x1 占位纹理
     nvrhi::SamplerHandle m_linearClampSampler;
     nvrhi::SamplerHandle m_linearRepeatSampler;
+    nvrhi::SamplerHandle m_nearestClampSampler;
     nvrhi::SamplerHandle m_nearestRepeatSampler;
     nvrhi::SamplerHandle m_shadowSampler;
     nvrhi::TextureHandle m_whiteTex;
@@ -445,6 +451,8 @@ private:
         std::uint8_t bucket = 0;
         bool castShadows = true;
         bool isAlphaMask = false;
+        bool conservativeOccluder = false;
+        float camDistSq = 0.0f;
         std::uint64_t entityPacked = 0;
         Mat4 worldMatrix{1.0f};
         AABB worldBounds;
@@ -512,13 +520,15 @@ private:
     std::vector<ParticleVertex> m_frameParticleVerts;
     std::vector<ParticleDrawRange> m_frameParticleRanges;
 
+    static constexpr std::size_t kFrameRingCount = VulkanContext::kMaxFramesInFlight;
+
     std::uint64_t m_resourceCacheEpoch = 1;
     std::vector<EntityRenderCacheEntry> m_entityRenderCache;
     std::unordered_map<PersistentAutoBatchKey, PersistentAutoBatchEntry, PersistentAutoBatchKeyHash> m_persistentAutoBatches;
-    std::uint64_t m_lastObjectSsboHash = 0;
-    std::size_t m_lastObjectSsboCount = 0;
-    std::uint64_t m_lastBoneSsboHash = 0;
-    std::size_t m_lastBoneSsboCount = 0;
+    std::array<std::uint64_t, kFrameRingCount> m_lastObjectSsboHash{};
+    std::array<std::size_t, kFrameRingCount> m_lastObjectSsboCount{};
+    std::array<std::uint64_t, kFrameRingCount> m_lastBoneSsboHash{};
+    std::array<std::size_t, kFrameRingCount> m_lastBoneSsboCount{};
 
     struct GpuTimerFrame {
         nvrhi::TimerQueryHandle total;
@@ -539,7 +549,7 @@ private:
         float post = 0.0f;
         float ui = 0.0f;
     };
-    std::array<GpuTimerFrame, 3> m_gpuTimerRing;
+    std::array<GpuTimerFrame, kFrameRingCount> m_gpuTimerRing;
     GpuTimingsMs m_lastGpuTimings;
 
     nvrhi::CommandListHandle m_uploadCmd;
@@ -547,11 +557,11 @@ private:
     bool m_recordingMainCmd = false;
     nvrhi::CommandListHandle m_renderCmd;
     nvrhi::CommandListHandle m_blitCmd;
-    nvrhi::BindingSetHandle m_shadowBs;
-    nvrhi::BindingSetHandle m_depthNormalBs;
+    std::array<nvrhi::BindingSetHandle, kFrameRingCount> m_shadowBs;
+    std::array<nvrhi::BindingSetHandle, kFrameRingCount> m_depthNormalBs;
     nvrhi::BindingSetHandle m_ssaoBs;
     nvrhi::BindingSetHandle m_blurBs;
-    nvrhi::BindingSetHandle m_pbrSceneBs;
+    std::array<nvrhi::BindingSetHandle, kFrameRingCount> m_pbrSceneBs;
     nvrhi::BindingSetHandle m_skyboxBs;
     nvrhi::BindingSetHandle m_bloomExtractBs;
     nvrhi::BindingSetHandle m_bloomBlurHBs;
@@ -596,14 +606,18 @@ private:
 
     nvrhi::BindingLayoutHandle m_shadowLayout;
     nvrhi::GraphicsPipelineHandle m_shadowPipeline;
+    nvrhi::GraphicsPipelineHandle m_shadowDoubleSidedPipeline;
     nvrhi::GraphicsPipelineHandle m_instancedShadowPipeline;
+    nvrhi::GraphicsPipelineHandle m_instancedShadowDoubleSidedPipeline;
     nvrhi::ShaderHandle m_shadowVS;
     nvrhi::ShaderHandle m_shadowPS;
     nvrhi::ShaderHandle m_instancedShadowVS;
 
     nvrhi::BindingLayoutHandle m_depthNormalLayout;
     nvrhi::GraphicsPipelineHandle m_depthNormalPipeline;
+    nvrhi::GraphicsPipelineHandle m_depthNormalDoubleSidedPipeline;
     nvrhi::GraphicsPipelineHandle m_instancedDepthNormalPipeline;
+    nvrhi::GraphicsPipelineHandle m_instancedDepthNormalDoubleSidedPipeline;
     nvrhi::ShaderHandle m_depthNormalVS;
     nvrhi::ShaderHandle m_depthNormalPS;
     nvrhi::ShaderHandle m_instancedDepthNormalVS;
@@ -673,31 +687,31 @@ private:
     nvrhi::BufferHandle m_uiUbo;
     nvrhi::BufferHandle m_debugUbo;
 
-    nvrhi::BufferHandle m_objectSsbo;
-    std::size_t m_objectSsboCapacity = 0;
-    nvrhi::BufferHandle m_boneSsbo;
-    std::size_t m_boneSsboCapacity = 0;
-    nvrhi::BufferHandle m_autoInstanceBuffer;
-    std::size_t m_autoInstanceCapacity = 0;
+    std::array<nvrhi::BufferHandle, kFrameRingCount> m_objectSsbo;
+    std::array<std::size_t, kFrameRingCount> m_objectSsboCapacity{};
+    std::array<nvrhi::BufferHandle, kFrameRingCount> m_boneSsbo;
+    std::array<std::size_t, kFrameRingCount> m_boneSsboCapacity{};
+    std::array<nvrhi::BufferHandle, kFrameRingCount> m_autoInstanceBuffer;
+    std::array<std::size_t, kFrameRingCount> m_autoInstanceCapacity{};
 
-    nvrhi::BufferHandle m_debugVertexBuffer;
-    std::size_t m_debugVertexCapacity = 0;
-    nvrhi::BufferHandle m_particleVertexBuffer;
-    std::size_t m_particleVertexCapacity = 0;
-    nvrhi::BufferHandle m_uiVertexBuffer;
-    std::size_t m_uiVertexCapacity = 0;
+    std::array<nvrhi::BufferHandle, kFrameRingCount> m_debugVertexBuffer;
+    std::array<std::size_t, kFrameRingCount> m_debugVertexCapacity{};
+    std::array<nvrhi::BufferHandle, kFrameRingCount> m_particleVertexBuffer;
+    std::array<std::size_t, kFrameRingCount> m_particleVertexCapacity{};
+    std::array<nvrhi::BufferHandle, kFrameRingCount> m_uiVertexBuffer;
+    std::array<std::size_t, kFrameRingCount> m_uiVertexCapacity{};
 
     // Clustered Forward+ (16x9x24 分簇光照)、Indirect Draw 与 TAA 时域抗锯齿资源
     nvrhi::BufferHandle m_clusterCullUbo;
-    nvrhi::BufferHandle m_clusterLightBuffer;
+    std::array<nvrhi::BufferHandle, kFrameRingCount> m_clusterLightBuffer;
     nvrhi::BufferHandle m_clusterGridBuffer;
     nvrhi::BufferHandle m_clusterIndexBuffer;
     nvrhi::BindingLayoutHandle m_clusterCullLayout;
     nvrhi::ComputePipelineHandle m_clusterCullPipeline;
-    nvrhi::BindingSetHandle m_clusterCullBs;
+    std::array<nvrhi::BindingSetHandle, kFrameRingCount> m_clusterCullBs;
 
-    nvrhi::BufferHandle m_indirectArgsBuffer;
-    std::size_t m_indirectArgsCapacity = 0;
+    std::array<nvrhi::BufferHandle, kFrameRingCount> m_indirectArgsBuffer;
+    std::array<std::size_t, kFrameRingCount> m_indirectArgsCapacity{};
 
     nvrhi::BufferHandle m_taaUbo;
     nvrhi::BindingLayoutHandle m_taaLayout;
@@ -707,11 +721,13 @@ private:
     std::array<nvrhi::BindingSetHandle, 2> m_taaBs;
     int m_taaReadIdx = 0;
     bool m_taaHistoryValid = false;
+    const World* m_taaWorldPtr = nullptr;
     Mat4 m_taaPrevViewProj{1.0f};
     Vec3 m_taaPrevCamPos{0.0f};
     Vec3 m_taaPrevCamFwd{0.0f, 0.0f, -1.0f};
 
     float m_elapsedTime = 0.0f;
+    bool m_lastFrameUsedDirectBackBuffer = false;
     bool m_initialized = false;
 };
 

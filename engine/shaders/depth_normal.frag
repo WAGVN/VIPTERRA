@@ -8,5 +8,7 @@ layout(location = 0) in vec3 inViewNormal;
 layout(location = 0) out vec4 outNormal;
 
 void main() {
-    outNormal = vec4(normalize(inViewNormal) * 0.5 + 0.5, 1.0);
+    float len2 = dot(inViewNormal, inViewNormal);
+    vec3 n = (len2 > 1e-20) ? (inViewNormal * inversesqrt(len2)) : vec3(0.0, 0.0, 1.0);
+    outNormal = vec4(n * 0.5 + 0.5, 1.0);
 }

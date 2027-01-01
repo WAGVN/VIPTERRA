@@ -18,6 +18,7 @@
 #pragma warning(pop)
 #endif
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -25,22 +26,42 @@ namespace vipterra {
 
 namespace {
 
-// 读取 glTF 访问器中的标量/向量字节为 float 数组指针偏移辅助
+const tinygltf::Accessor* TryGetAccessor(const tinygltf::Model& model, int index) noexcept {
+    if (index < 0 || index >= static_cast<int>(model.accessors.size())) return nullptr;
+    return &model.accessors[static_cast<std::size_t>(index)];
+}
+
+// 读取 glTF 访问器中的标量/向量字节为指针，并执行完整边界与步幅校验防越界读
 const std::uint8_t* GetAccessorDataPtr(const tinygltf::Model& model, const tinygltf::Accessor& accessor, std::size_t& outStride) {
+    outStride = 0;
+    if (accessor.count == 0) return nullptr;
     if (accessor.bufferView < 0 || accessor.bufferView >= static_cast<int>(model.bufferViews.size())) {
-        outStride = 0;
         return nullptr;
     }
-    const auto& view = model.bufferViews[accessor.bufferView];
+    const auto& view = model.bufferViews[static_cast<std::size_t>(accessor.bufferView)];
     if (view.buffer < 0 || view.buffer >= static_cast<int>(model.buffers.size())) {
-        outStride = 0;
         return nullptr;
     }
-    const auto& buffer = model.buffers[view.buffer];
+    const auto& buffer = model.buffers[static_cast<std::size_t>(view.buffer)];
+    const int compSize = tinygltf::GetComponentSizeInBytes(static_cast<std::uint32_t>(accessor.componentType));
+    const int numComps = tinygltf::GetNumComponentsInType(static_cast<std::uint32_t>(accessor.type));
+    if (compSize <= 0 || numComps <= 0) return nullptr;
+    const std::size_t elemSize = static_cast<std::size_t>(compSize) * static_cast<std::size_t>(numComps);
     const int byteStride = accessor.ByteStride(view);
-    outStride = byteStride > 0 ? static_cast<std::size_t>(byteStride) : 0;
-    const std::size_t offset = static_cast<std::size_t>(view.byteOffset) + static_cast<std::size_t>(accessor.byteOffset);
-    if (offset >= buffer.data.size()) return nullptr;
+    if (byteStride < 0) return nullptr;
+    const std::size_t stride = (byteStride > 0) ? static_cast<std::size_t>(byteStride) : elemSize;
+    if (stride < elemSize) return nullptr;
+
+    const std::size_t bufSize = buffer.data.size();
+    const std::size_t viewOffset = static_cast<std::size_t>(view.byteOffset);
+    const std::size_t accOffset = static_cast<std::size_t>(accessor.byteOffset);
+    if (viewOffset > bufSize || accOffset > bufSize - viewOffset) return nullptr;
+    const std::size_t offset = viewOffset + accOffset;
+    const std::size_t avail = bufSize - offset;
+    if (elemSize > avail) return nullptr;
+    if (accessor.count - 1u > (avail - elemSize) / stride) return nullptr;
+
+    outStride = stride;
     return buffer.data.data() + offset;
 }
 
@@ -77,13 +98,35 @@ std::string ExtractTextureKey(
         data.pixels.resize(pixelCount * 4, 255);
 
         const int comp = std::max(1, img.component);
-        for (std::size_t i = 0; i < pixelCount; ++i) {
-            const std::size_t srcBase = i * static_cast<std::size_t>(comp);
-            const std::size_t dstBase = i * 4;
-            data.pixels[dstBase + 0] = img.image[srcBase + 0];
-            data.pixels[dstBase + 1] = comp >= 2 ? img.image[srcBase + 1] : img.image[srcBase + 0];
-            data.pixels[dstBase + 2] = comp >= 3 ? img.image[srcBase + 2] : img.image[srcBase + 0];
-            data.pixels[dstBase + 3] = comp >= 4 ? img.image[srcBase + 3] : 255;
+        if (img.bits == 16 && img.pixel_type == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT) {
+            if (img.image.size() < pixelCount * static_cast<std::size_t>(comp) * 2u) {
+                return {};
+            }
+            auto read16 = [&](std::size_t byteOff) noexcept -> std::uint8_t {
+                std::uint16_t v = 0;
+                std::memcpy(&v, img.image.data() + byteOff, 2);
+                return static_cast<std::uint8_t>(v >> 8);
+            };
+            for (std::size_t i = 0; i < pixelCount; ++i) {
+                const std::size_t srcBase = i * static_cast<std::size_t>(comp) * 2u;
+                const std::size_t dstBase = i * 4u;
+                data.pixels[dstBase + 0] = read16(srcBase + 0);
+                data.pixels[dstBase + 1] = comp >= 2 ? read16(srcBase + 2) : data.pixels[dstBase + 0];
+                data.pixels[dstBase + 2] = comp >= 3 ? read16(srcBase + 4) : data.pixels[dstBase + 0];
+                data.pixels[dstBase + 3] = comp >= 4 ? read16(srcBase + 6) : 255;
+            }
+        } else {
+            if (img.image.size() < pixelCount * static_cast<std::size_t>(comp)) {
+                return {};
+            }
+            for (std::size_t i = 0; i < pixelCount; ++i) {
+                const std::size_t srcBase = i * static_cast<std::size_t>(comp);
+                const std::size_t dstBase = i * 4u;
+                data.pixels[dstBase + 0] = img.image[srcBase + 0];
+                data.pixels[dstBase + 1] = comp >= 2 ? img.image[srcBase + 1] : img.image[srcBase + 0];
+                data.pixels[dstBase + 2] = comp >= 3 ? img.image[srcBase + 2] : img.image[srcBase + 0];
+                data.pixels[dstBase + 3] = comp >= 4 ? img.image[srcBase + 3] : 255;
+            }
         }
         outEmbedded.emplace(key, std::move(data));
     }
@@ -151,7 +194,11 @@ bool ExtractPrimitiveMesh(const tinygltf::Model& model, const tinygltf::Primitiv
     auto posIt = prim.attributes.find("POSITION");
     if (posIt == prim.attributes.end()) return false;
 
-    const auto& posAcc = model.accessors[posIt->second];
+    const auto* posAccPtr = TryGetAccessor(model, posIt->second);
+    if (!posAccPtr || posAccPtr->type != TINYGLTF_TYPE_VEC3 || posAccPtr->componentType != TINYGLTF_COMPONENT_TYPE_FLOAT) {
+        return false;
+    }
+    const auto& posAcc = *posAccPtr;
     std::size_t posStride = 0;
     const std::uint8_t* posPtr = GetAccessorDataPtr(model, posAcc, posStride);
     if (!posPtr || posAcc.count == 0) return false;
@@ -164,116 +211,142 @@ bool ExtractPrimitiveMesh(const tinygltf::Model& model, const tinygltf::Primitiv
     }
 
     if (auto nrmIt = prim.attributes.find("NORMAL"); nrmIt != prim.attributes.end()) {
-        const auto& nrmAcc = model.accessors[nrmIt->second];
-        std::size_t nrmStride = 0;
-        const std::uint8_t* nrmPtr = GetAccessorDataPtr(model, nrmAcc, nrmStride);
-        if (nrmPtr && nrmAcc.count == posAcc.count) {
-            for (std::size_t i = 0; i < posAcc.count; ++i) {
-                float xyz[3]{};
-                std::memcpy(xyz, nrmPtr + i * nrmStride, sizeof(xyz));
-                outMesh.vertices[i].normal = glm::normalize(Vec3(xyz[0], xyz[1], xyz[2]));
+        if (const auto* nrmAcc = TryGetAccessor(model, nrmIt->second);
+            nrmAcc && nrmAcc->type == TINYGLTF_TYPE_VEC3 && nrmAcc->componentType == TINYGLTF_COMPONENT_TYPE_FLOAT) {
+            std::size_t nrmStride = 0;
+            const std::uint8_t* nrmPtr = GetAccessorDataPtr(model, *nrmAcc, nrmStride);
+            if (nrmPtr && nrmAcc->count == posAcc.count) {
+                for (std::size_t i = 0; i < posAcc.count; ++i) {
+                    float xyz[3]{};
+                    std::memcpy(xyz, nrmPtr + i * nrmStride, sizeof(xyz));
+                    const Vec3 n(xyz[0], xyz[1], xyz[2]);
+                    const float len2 = glm::dot(n, n);
+                    outMesh.vertices[i].normal = (len2 > 1e-8f) ? (n / std::sqrt(len2)) : Vec3(0.0f, 1.0f, 0.0f);
+                }
             }
         }
     }
 
     if (auto uvIt = prim.attributes.find("TEXCOORD_0"); uvIt != prim.attributes.end()) {
-        const auto& uvAcc = model.accessors[uvIt->second];
-        std::size_t uvStride = 0;
-        const std::uint8_t* uvPtr = GetAccessorDataPtr(model, uvAcc, uvStride);
-        if (uvPtr && uvAcc.count == posAcc.count) {
-            for (std::size_t i = 0; i < posAcc.count; ++i) {
-                float uv[2]{};
-                std::memcpy(uv, uvPtr + i * uvStride, sizeof(uv));
-                outMesh.vertices[i].texCoord = Vec2(uv[0], uv[1]);
+        if (const auto* uvAcc = TryGetAccessor(model, uvIt->second);
+            uvAcc && uvAcc->type == TINYGLTF_TYPE_VEC2 && uvAcc->componentType == TINYGLTF_COMPONENT_TYPE_FLOAT) {
+            std::size_t uvStride = 0;
+            const std::uint8_t* uvPtr = GetAccessorDataPtr(model, *uvAcc, uvStride);
+            if (uvPtr && uvAcc->count == posAcc.count) {
+                for (std::size_t i = 0; i < posAcc.count; ++i) {
+                    float uv[2]{};
+                    std::memcpy(uv, uvPtr + i * uvStride, sizeof(uv));
+                    outMesh.vertices[i].texCoord = Vec2(uv[0], uv[1]);
+                }
             }
         }
     }
 
     bool hasTangents = false;
     if (auto tanIt = prim.attributes.find("TANGENT"); tanIt != prim.attributes.end()) {
-        const auto& tanAcc = model.accessors[tanIt->second];
-        std::size_t tanStride = 0;
-        const std::uint8_t* tanPtr = GetAccessorDataPtr(model, tanAcc, tanStride);
-        if (tanPtr && tanAcc.count == posAcc.count) {
-            hasTangents = true;
-            for (std::size_t i = 0; i < posAcc.count; ++i) {
-                float xyzw[4]{};
-                std::memcpy(xyzw, tanPtr + i * tanStride, sizeof(xyzw));
-                outMesh.vertices[i].tangent = Vec4(xyzw[0], xyzw[1], xyzw[2], xyzw[3]);
+        if (const auto* tanAcc = TryGetAccessor(model, tanIt->second);
+            tanAcc && tanAcc->type == TINYGLTF_TYPE_VEC4 && tanAcc->componentType == TINYGLTF_COMPONENT_TYPE_FLOAT) {
+            std::size_t tanStride = 0;
+            const std::uint8_t* tanPtr = GetAccessorDataPtr(model, *tanAcc, tanStride);
+            if (tanPtr && tanAcc->count == posAcc.count) {
+                hasTangents = true;
+                for (std::size_t i = 0; i < posAcc.count; ++i) {
+                    float xyzw[4]{};
+                    std::memcpy(xyzw, tanPtr + i * tanStride, sizeof(xyzw));
+                    outMesh.vertices[i].tangent = Vec4(xyzw[0], xyzw[1], xyzw[2], xyzw[3]);
+                }
             }
         }
     }
 
-    // 解析蒙皮骨骼索引（JOINTS_0）与权重（WEIGHTS_0）
-    if (auto jIt = prim.attributes.find("JOINTS_0"); jIt != prim.attributes.end()) {
-        const auto& jAcc = model.accessors[jIt->second];
-        std::size_t jStride = 0;
-        const std::uint8_t* jPtr = GetAccessorDataPtr(model, jAcc, jStride);
-        if (jPtr && jAcc.count == posAcc.count) {
-            for (std::size_t i = 0; i < posAcc.count; ++i) {
-                const std::uint8_t* p = jPtr + i * jStride;
-                UVec4 j(0u);
-                if (jAcc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE) {
-                    j = UVec4(p[0], p[1], p[2], p[3]);
-                } else if (jAcc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT) {
-                    std::uint16_t v[4]{}; std::memcpy(v, p, sizeof(v));
-                    j = UVec4(v[0], v[1], v[2], v[3]);
-                } else if (jAcc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT) {
-                    std::uint32_t v[4]{}; std::memcpy(v, p, sizeof(v));
-                    j = UVec4(v[0], v[1], v[2], v[3]);
+    // 解析蒙皮骨骼索引（JOINTS_0）与权重（WEIGHTS_0）；先读权重以便越界骨骼索引清零而非强行归并到最后一根骨骼
+    std::vector<Vec4> parsedWeights(posAcc.count, Vec4(0.0f));
+    bool hasWeights = false;
+    if (auto wIt = prim.attributes.find("WEIGHTS_0"); wIt != prim.attributes.end()) {
+        if (const auto* wAcc = TryGetAccessor(model, wIt->second); wAcc && wAcc->type == TINYGLTF_TYPE_VEC4) {
+            std::size_t wStride = 0;
+            const std::uint8_t* wPtr = GetAccessorDataPtr(model, *wAcc, wStride);
+            if (wPtr && wAcc->count == posAcc.count) {
+                hasWeights = true;
+                for (std::size_t i = 0; i < posAcc.count; ++i) {
+                    const std::uint8_t* p = wPtr + i * wStride;
+                    Vec4 w(0.0f);
+                    if (wAcc->componentType == TINYGLTF_COMPONENT_TYPE_FLOAT) {
+                        std::memcpy(&w.x, p, sizeof(float) * 4);
+                    } else if (wAcc->componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE) {
+                        w = Vec4(p[0], p[1], p[2], p[3]) / 255.0f;
+                    } else if (wAcc->componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT) {
+                        std::uint16_t v[4]{}; std::memcpy(v, p, sizeof(v));
+                        w = Vec4(v[0], v[1], v[2], v[3]) / 65535.0f;
+                    }
+                    parsedWeights[i] = w;
                 }
-                outMesh.vertices[i].joints = glm::min(j, UVec4(kMaxBones - 1));
             }
         }
     }
-    if (auto wIt = prim.attributes.find("WEIGHTS_0"); wIt != prim.attributes.end()) {
-        const auto& wAcc = model.accessors[wIt->second];
-        std::size_t wStride = 0;
-        const std::uint8_t* wPtr = GetAccessorDataPtr(model, wAcc, wStride);
-        if (wPtr && wAcc.count == posAcc.count) {
-            for (std::size_t i = 0; i < posAcc.count; ++i) {
-                const std::uint8_t* p = wPtr + i * wStride;
-                Vec4 w(0.0f);
-                if (wAcc.componentType == TINYGLTF_COMPONENT_TYPE_FLOAT) {
-                    std::memcpy(&w.x, p, sizeof(float) * 4);
-                } else if (wAcc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE) {
-                    w = Vec4(p[0], p[1], p[2], p[3]) / 255.0f;
-                } else if (wAcc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT) {
-                    std::uint16_t v[4]{}; std::memcpy(v, p, sizeof(v));
-                    w = Vec4(v[0], v[1], v[2], v[3]) / 65535.0f;
+    if (auto jIt = prim.attributes.find("JOINTS_0"); jIt != prim.attributes.end()) {
+        if (const auto* jAcc = TryGetAccessor(model, jIt->second); jAcc && jAcc->type == TINYGLTF_TYPE_VEC4) {
+            std::size_t jStride = 0;
+            const std::uint8_t* jPtr = GetAccessorDataPtr(model, *jAcc, jStride);
+            if (jPtr && jAcc->count == posAcc.count) {
+                for (std::size_t i = 0; i < posAcc.count; ++i) {
+                    const std::uint8_t* p = jPtr + i * jStride;
+                    UVec4 j(0u);
+                    if (jAcc->componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE) {
+                        j = UVec4(p[0], p[1], p[2], p[3]);
+                    } else if (jAcc->componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT) {
+                        std::uint16_t v[4]{}; std::memcpy(v, p, sizeof(v));
+                        j = UVec4(v[0], v[1], v[2], v[3]);
+                    } else if (jAcc->componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT) {
+                        std::uint32_t v[4]{}; std::memcpy(v, p, sizeof(v));
+                        j = UVec4(v[0], v[1], v[2], v[3]);
+                    }
+                    for (int c = 0; c < 4; ++c) {
+                        if (j[c] >= kMaxBones) {
+                            j[c] = 0u;
+                            parsedWeights[i][c] = 0.0f;
+                        }
+                    }
+                    outMesh.vertices[i].joints = j;
                 }
-                const float sum = w.x + w.y + w.z + w.w;
-                outMesh.vertices[i].weights = (sum > 1e-5f) ? (w / sum) : Vec4(0.0f);
             }
+        }
+    }
+    if (hasWeights) {
+        for (std::size_t i = 0; i < posAcc.count; ++i) {
+            const Vec4 w = parsedWeights[i];
+            const float sum = w.x + w.y + w.z + w.w;
+            outMesh.vertices[i].weights = (sum > 1e-5f) ? (w / sum) : Vec4(0.0f);
         }
     }
 
     // 解析可选顶点颜色（COLOR_0，支持 VEC3/VEC4 及 float/u8/u16）
     if (auto cIt = prim.attributes.find("COLOR_0"); cIt != prim.attributes.end()) {
-        const auto& cAcc = model.accessors[cIt->second];
-        std::size_t cStride = 0;
-        const std::uint8_t* cPtr = GetAccessorDataPtr(model, cAcc, cStride);
-        const int compCount = (cAcc.type == TINYGLTF_TYPE_VEC3) ? 3 : 4;
-        if (cPtr && cAcc.count == posAcc.count &&
-            (cAcc.type == TINYGLTF_TYPE_VEC3 || cAcc.type == TINYGLTF_TYPE_VEC4)) {
-            for (std::size_t i = 0; i < posAcc.count; ++i) {
-                const std::uint8_t* p = cPtr + i * cStride;
-                Vec4 col(1.0f);
-                if (cAcc.componentType == TINYGLTF_COMPONENT_TYPE_FLOAT) {
-                    float v[4]{1.0f, 1.0f, 1.0f, 1.0f};
-                    std::memcpy(v, p, sizeof(float) * static_cast<std::size_t>(compCount));
-                    col = Vec4(v[0], v[1], v[2], v[3]);
-                } else if (cAcc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE) {
-                    col.r = static_cast<float>(p[0]) / 255.0f;
-                    col.g = static_cast<float>(p[1]) / 255.0f;
-                    col.b = static_cast<float>(p[2]) / 255.0f;
-                    col.a = (compCount == 4) ? (static_cast<float>(p[3]) / 255.0f) : 1.0f;
-                } else if (cAcc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT) {
-                    std::uint16_t v[4]{65535, 65535, 65535, 65535};
-                    std::memcpy(v, p, sizeof(std::uint16_t) * static_cast<std::size_t>(compCount));
-                    col = Vec4(v[0], v[1], v[2], v[3]) / 65535.0f;
+        if (const auto* cAcc = TryGetAccessor(model, cIt->second);
+            cAcc && (cAcc->type == TINYGLTF_TYPE_VEC3 || cAcc->type == TINYGLTF_TYPE_VEC4)) {
+            std::size_t cStride = 0;
+            const std::uint8_t* cPtr = GetAccessorDataPtr(model, *cAcc, cStride);
+            const int compCount = (cAcc->type == TINYGLTF_TYPE_VEC3) ? 3 : 4;
+            if (cPtr && cAcc->count == posAcc.count) {
+                for (std::size_t i = 0; i < posAcc.count; ++i) {
+                    const std::uint8_t* p = cPtr + i * cStride;
+                    Vec4 col(1.0f);
+                    if (cAcc->componentType == TINYGLTF_COMPONENT_TYPE_FLOAT) {
+                        float v[4]{1.0f, 1.0f, 1.0f, 1.0f};
+                        std::memcpy(v, p, sizeof(float) * static_cast<std::size_t>(compCount));
+                        col = Vec4(v[0], v[1], v[2], v[3]);
+                    } else if (cAcc->componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE) {
+                        col.r = static_cast<float>(p[0]) / 255.0f;
+                        col.g = static_cast<float>(p[1]) / 255.0f;
+                        col.b = static_cast<float>(p[2]) / 255.0f;
+                        col.a = (compCount == 4) ? (static_cast<float>(p[3]) / 255.0f) : 1.0f;
+                    } else if (cAcc->componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT) {
+                        std::uint16_t v[4]{65535, 65535, 65535, 65535};
+                        std::memcpy(v, p, sizeof(std::uint16_t) * static_cast<std::size_t>(compCount));
+                        col = Vec4(v[0], v[1], v[2], v[3]) / 65535.0f;
+                    }
+                    outMesh.vertices[i].color = col;
                 }
-                outMesh.vertices[i].color = col;
             }
         }
     }
@@ -284,26 +357,30 @@ bool ExtractPrimitiveMesh(const tinygltf::Model& model, const tinygltf::Primitiv
         MorphTargetDelta mt;
         mt.name = "Target_" + std::to_string(ti);
         if (auto pIt = targetMap.find("POSITION"); pIt != targetMap.end()) {
-            const auto& acc = model.accessors[pIt->second];
-            std::size_t stride = 0;
-            const std::uint8_t* ptr = GetAccessorDataPtr(model, acc, stride);
-            if (ptr && acc.count == posAcc.count) {
-                mt.positionDeltas.resize(acc.count);
-                for (std::size_t i = 0; i < acc.count; ++i) {
-                    float xyz[3]{}; std::memcpy(xyz, ptr + i * stride, sizeof(xyz));
-                    mt.positionDeltas[i] = Vec3(xyz[0], xyz[1], xyz[2]);
+            if (const auto* acc = TryGetAccessor(model, pIt->second);
+                acc && acc->type == TINYGLTF_TYPE_VEC3 && acc->componentType == TINYGLTF_COMPONENT_TYPE_FLOAT) {
+                std::size_t stride = 0;
+                const std::uint8_t* ptr = GetAccessorDataPtr(model, *acc, stride);
+                if (ptr && acc->count == posAcc.count) {
+                    mt.positionDeltas.resize(acc->count);
+                    for (std::size_t i = 0; i < acc->count; ++i) {
+                        float xyz[3]{}; std::memcpy(xyz, ptr + i * stride, sizeof(xyz));
+                        mt.positionDeltas[i] = Vec3(xyz[0], xyz[1], xyz[2]);
+                    }
                 }
             }
         }
         if (auto nIt = targetMap.find("NORMAL"); nIt != targetMap.end()) {
-            const auto& acc = model.accessors[nIt->second];
-            std::size_t stride = 0;
-            const std::uint8_t* ptr = GetAccessorDataPtr(model, acc, stride);
-            if (ptr && acc.count == posAcc.count) {
-                mt.normalDeltas.resize(acc.count);
-                for (std::size_t i = 0; i < acc.count; ++i) {
-                    float xyz[3]{}; std::memcpy(xyz, ptr + i * stride, sizeof(xyz));
-                    mt.normalDeltas[i] = Vec3(xyz[0], xyz[1], xyz[2]);
+            if (const auto* acc = TryGetAccessor(model, nIt->second);
+                acc && acc->type == TINYGLTF_TYPE_VEC3 && acc->componentType == TINYGLTF_COMPONENT_TYPE_FLOAT) {
+                std::size_t stride = 0;
+                const std::uint8_t* ptr = GetAccessorDataPtr(model, *acc, stride);
+                if (ptr && acc->count == posAcc.count) {
+                    mt.normalDeltas.resize(acc->count);
+                    for (std::size_t i = 0; i < acc->count; ++i) {
+                        float xyz[3]{}; std::memcpy(xyz, ptr + i * stride, sizeof(xyz));
+                        mt.normalDeltas[i] = Vec3(xyz[0], xyz[1], xyz[2]);
+                    }
                 }
             }
         }
@@ -311,21 +388,22 @@ bool ExtractPrimitiveMesh(const tinygltf::Model& model, const tinygltf::Primitiv
     }
 
     if (prim.indices >= 0) {
-        const auto& idxAcc = model.accessors[prim.indices];
-        std::size_t idxStride = 0;
-        const std::uint8_t* idxPtr = GetAccessorDataPtr(model, idxAcc, idxStride);
-        if (idxPtr && idxAcc.count > 0) {
-            outMesh.indices.resize(idxAcc.count);
-            for (std::size_t i = 0; i < idxAcc.count; ++i) {
-                const std::uint8_t* p = idxPtr + i * idxStride;
-                if (idxAcc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT) {
-                    std::uint32_t v = 0; std::memcpy(&v, p, 4);
-                    outMesh.indices[i] = v;
-                } else if (idxAcc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT) {
-                    std::uint16_t v = 0; std::memcpy(&v, p, 2);
-                    outMesh.indices[i] = static_cast<std::uint32_t>(v);
-                } else if (idxAcc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE) {
-                    outMesh.indices[i] = static_cast<std::uint32_t>(*p);
+        if (const auto* idxAcc = TryGetAccessor(model, prim.indices); idxAcc && idxAcc->type == TINYGLTF_TYPE_SCALAR) {
+            std::size_t idxStride = 0;
+            const std::uint8_t* idxPtr = GetAccessorDataPtr(model, *idxAcc, idxStride);
+            if (idxPtr && idxAcc->count > 0) {
+                outMesh.indices.resize(idxAcc->count);
+                for (std::size_t i = 0; i < idxAcc->count; ++i) {
+                    const std::uint8_t* p = idxPtr + i * idxStride;
+                    if (idxAcc->componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT) {
+                        std::uint32_t v = 0; std::memcpy(&v, p, 4);
+                        outMesh.indices[i] = v;
+                    } else if (idxAcc->componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT) {
+                        std::uint16_t v = 0; std::memcpy(&v, p, 2);
+                        outMesh.indices[i] = static_cast<std::uint32_t>(v);
+                    } else if (idxAcc->componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE) {
+                        outMesh.indices[i] = static_cast<std::uint32_t>(*p);
+                    }
                 }
             }
         }
@@ -366,6 +444,40 @@ bool GltfLoader::LoadFromFile(const std::string& path, GltfAsset& outAsset, std:
     }
 
     tinygltf::TinyGLTF loader;
+    tinygltf::FsCallbacks fsCb{};
+    fsCb.FileExists = [](const std::string& absFilename, void*) -> bool {
+        return FileSystem::Exists(absFilename);
+    };
+    fsCb.ExpandFilePath = [](const std::string& filePath, void*) -> std::string {
+        return fs::u8path(filePath).lexically_normal().u8string();
+    };
+    fsCb.ReadWholeFile = [](std::vector<unsigned char>* out, std::string* errOut, const std::string& absFilename, void*) -> bool {
+        if (!out) return false;
+        if (!FileSystem::ReadBinaryFile(absFilename, *out)) {
+            if (errOut) *errOut = "Failed to read file via FileSystem: " + absFilename;
+            return false;
+        }
+        return true;
+    };
+    fsCb.WriteWholeFile = [](std::string* errOut, const std::string& absFilename, const std::vector<unsigned char>& contents, void*) -> bool {
+        if (!FileSystem::WriteBinaryFile(absFilename, contents.data(), contents.size())) {
+            if (errOut) *errOut = "Failed to write file via FileSystem: " + absFilename;
+            return false;
+        }
+        return true;
+    };
+    fsCb.GetFileSizeInBytes = [](size_t* filesizeOut, std::string* errOut, const std::string& absFilename, void*) -> bool {
+        std::error_code ec;
+        const auto sz = fs::file_size(fs::u8path(absFilename), ec);
+        if (ec) {
+            if (errOut) *errOut = ec.message();
+            return false;
+        }
+        if (filesizeOut) *filesizeOut = static_cast<size_t>(sz);
+        return true;
+    };
+    loader.SetFsCallbacks(fsCb);
+
     tinygltf::Model model;
     std::string err, warn;
 
@@ -424,22 +536,46 @@ bool GltfLoader::LoadFromFile(const std::string& path, GltfAsset& outAsset, std:
         GltfNode dst;
         dst.name = srcNode.name.empty() ? ("Node_" + std::to_string(ni)) : srcNode.name;
 
-        if (srcNode.translation.size() == 3) {
-            dst.position = Vec3(static_cast<float>(srcNode.translation[0]),
-                                static_cast<float>(srcNode.translation[1]),
-                                static_cast<float>(srcNode.translation[2]));
-        }
-        if (srcNode.rotation.size() == 4) {
-            // glTF 四元数顺序为 (x, y, z, w)，GLM 构造顺序为 (w, x, y, z)
-            dst.rotation = Quat(static_cast<float>(srcNode.rotation[3]),
-                                static_cast<float>(srcNode.rotation[0]),
-                                static_cast<float>(srcNode.rotation[1]),
-                                static_cast<float>(srcNode.rotation[2]));
-        }
-        if (srcNode.scale.size() == 3) {
-            dst.scale = Vec3(static_cast<float>(srcNode.scale[0]),
-                             static_cast<float>(srcNode.scale[1]),
-                             static_cast<float>(srcNode.scale[2]));
+        if (srcNode.matrix.size() == 16) {
+            Mat4 m(1.0f);
+            for (int col = 0; col < 4; ++col) {
+                for (int row = 0; row < 4; ++row) {
+                    m[col][row] = static_cast<float>(srcNode.matrix[static_cast<std::size_t>(col * 4 + row)]);
+                }
+            }
+            dst.position = Vec3(m[3]);
+            Vec3 c0(m[0]), c1(m[1]), c2(m[2]);
+            float sx = glm::length(c0);
+            float sy = glm::length(c1);
+            float sz = glm::length(c2);
+            if (sx > 1e-6f) c0 /= sx; else c0 = Vec3(1.0f, 0.0f, 0.0f);
+            if (sy > 1e-6f) c1 /= sy; else c1 = Vec3(0.0f, 1.0f, 0.0f);
+            if (sz > 1e-6f) c2 /= sz; else c2 = Vec3(0.0f, 0.0f, 1.0f);
+            Mat3 rotMat(c0, c1, c2);
+            if (glm::determinant(rotMat) < 0.0f) {
+                sx = -sx;
+                rotMat[0] = -rotMat[0];
+            }
+            dst.scale = Vec3(sx, sy, sz);
+            dst.rotation = glm::normalize(glm::quat_cast(rotMat));
+        } else {
+            if (srcNode.translation.size() == 3) {
+                dst.position = Vec3(static_cast<float>(srcNode.translation[0]),
+                                    static_cast<float>(srcNode.translation[1]),
+                                    static_cast<float>(srcNode.translation[2]));
+            }
+            if (srcNode.rotation.size() == 4) {
+                // glTF 四元数顺序为 (x, y, z, w)，GLM 构造顺序为 (w, x, y, z)
+                dst.rotation = Quat(static_cast<float>(srcNode.rotation[3]),
+                                    static_cast<float>(srcNode.rotation[0]),
+                                    static_cast<float>(srcNode.rotation[1]),
+                                    static_cast<float>(srcNode.rotation[2]));
+            }
+            if (srcNode.scale.size() == 3) {
+                dst.scale = Vec3(static_cast<float>(srcNode.scale[0]),
+                                 static_cast<float>(srcNode.scale[1]),
+                                 static_cast<float>(srcNode.scale[2]));
+            }
         }
         if (srcNode.mesh >= 0 && srcNode.mesh < static_cast<int>(meshToPrims.size())) {
             dst.primitiveIndices = meshToPrims[srcNode.mesh];
@@ -464,12 +600,12 @@ bool GltfLoader::LoadFromFile(const std::string& path, GltfAsset& outAsset, std:
         skel.name = srcSkin.name.empty() ? ("Skeleton_" + std::to_string(si)) : srcSkin.name;
 
         std::vector<Mat4> invBindMats(srcSkin.joints.size(), Mat4(1.0f));
-        if (srcSkin.inverseBindMatrices >= 0 && srcSkin.inverseBindMatrices < static_cast<int>(model.accessors.size())) {
-            const auto& ibmAcc = model.accessors[srcSkin.inverseBindMatrices];
+        if (const auto* ibmAcc = TryGetAccessor(model, srcSkin.inverseBindMatrices);
+            ibmAcc && ibmAcc->type == TINYGLTF_TYPE_MAT4 && ibmAcc->componentType == TINYGLTF_COMPONENT_TYPE_FLOAT) {
             std::size_t stride = 0;
-            const std::uint8_t* ptr = GetAccessorDataPtr(model, ibmAcc, stride);
-            if (ptr && ibmAcc.componentType == TINYGLTF_COMPONENT_TYPE_FLOAT) {
-                const std::size_t copyCount = std::min<std::size_t>(invBindMats.size(), ibmAcc.count);
+            const std::uint8_t* ptr = GetAccessorDataPtr(model, *ibmAcc, stride);
+            if (ptr) {
+                const std::size_t copyCount = std::min<std::size_t>(invBindMats.size(), ibmAcc->count);
                 for (std::size_t bi = 0; bi < copyCount; ++bi) {
                     std::memcpy(&invBindMats[bi][0][0], ptr + bi * stride, sizeof(float) * 16);
                 }
@@ -531,33 +667,41 @@ bool GltfLoader::LoadFromFile(const std::string& path, GltfAsset& outAsset, std:
             else if (sampler.interpolation == "CUBICSPLINE") ch.interpolation = AnimInterpolation::CubicSpline;
             else ch.interpolation = AnimInterpolation::Linear;
 
-            const auto& tAcc = model.accessors[sampler.input];
+            const auto* tAcc = TryGetAccessor(model, sampler.input);
+            if (!tAcc || tAcc->type != TINYGLTF_TYPE_SCALAR || tAcc->componentType != TINYGLTF_COMPONENT_TYPE_FLOAT) continue;
             std::size_t tStride = 0;
-            const std::uint8_t* tPtr = GetAccessorDataPtr(model, tAcc, tStride);
-            if (!tPtr || tAcc.count == 0) continue;
-            ch.times.resize(tAcc.count);
-            for (std::size_t ti = 0; ti < tAcc.count; ++ti) {
+            const std::uint8_t* tPtr = GetAccessorDataPtr(model, *tAcc, tStride);
+            if (!tPtr || tAcc->count == 0) continue;
+            ch.times.resize(tAcc->count);
+            for (std::size_t ti = 0; ti < tAcc->count; ++ti) {
                 std::memcpy(&ch.times[ti], tPtr + ti * tStride, sizeof(float));
                 clip.duration = std::max(clip.duration, ch.times[ti]);
             }
 
-            const auto& vAcc = model.accessors[sampler.output];
+            const auto* vAcc = TryGetAccessor(model, sampler.output);
+            if (!vAcc) continue;
             std::size_t vStride = 0;
-            const std::uint8_t* vPtr = GetAccessorDataPtr(model, vAcc, vStride);
-            if (!vPtr || vAcc.count == 0) continue;
-            const int numComps = tinygltf::GetNumComponentsInType(vAcc.type);
-            ch.values.resize(vAcc.count * static_cast<std::size_t>(numComps));
-            for (std::size_t vi = 0; vi < vAcc.count; ++vi) {
+            const std::uint8_t* vPtr = GetAccessorDataPtr(model, *vAcc, vStride);
+            const int numComps = tinygltf::GetNumComponentsInType(static_cast<std::uint32_t>(vAcc->type));
+            if (!vPtr || vAcc->count == 0 || numComps <= 0) continue;
+            ch.values.resize(vAcc->count * static_cast<std::size_t>(numComps));
+            for (std::size_t vi = 0; vi < vAcc->count; ++vi) {
                 const std::uint8_t* p = vPtr + vi * vStride;
                 for (int c = 0; c < numComps; ++c) {
                     const std::size_t dstIdx = vi * static_cast<std::size_t>(numComps) + static_cast<std::size_t>(c);
-                    if (vAcc.componentType == TINYGLTF_COMPONENT_TYPE_FLOAT) {
+                    if (vAcc->componentType == TINYGLTF_COMPONENT_TYPE_FLOAT) {
                         std::memcpy(&ch.values[dstIdx], p + c * sizeof(float), sizeof(float));
-                    } else if (vAcc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE) {
+                    } else if (vAcc->componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE) {
                         ch.values[dstIdx] = static_cast<float>(p[c]) / 255.0f;
-                    } else if (vAcc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT) {
+                    } else if (vAcc->componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT) {
                         std::uint16_t sv = 0; std::memcpy(&sv, p + c * 2, 2);
                         ch.values[dstIdx] = static_cast<float>(sv) / 65535.0f;
+                    } else if (vAcc->componentType == TINYGLTF_COMPONENT_TYPE_BYTE) {
+                        const std::int8_t sv = static_cast<std::int8_t>(p[c]);
+                        ch.values[dstIdx] = std::max(static_cast<float>(sv) / 127.0f, -1.0f);
+                    } else if (vAcc->componentType == TINYGLTF_COMPONENT_TYPE_SHORT) {
+                        std::int16_t sv = 0; std::memcpy(&sv, p + c * 2, 2);
+                        ch.values[dstIdx] = std::max(static_cast<float>(sv) / 32767.0f, -1.0f);
                     }
                 }
             }

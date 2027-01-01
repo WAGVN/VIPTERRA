@@ -45,11 +45,11 @@ public:
     bool IsInitialized() const noexcept { return m_initialized.load(std::memory_order_acquire); }
     std::uint32_t GetWorkerCount() const noexcept { return m_workerCount.load(std::memory_order_acquire); }
 
-    /// 零 future 分配的无锁计数器派发（支持 High / Normal / Low 三级优先级）
-    void Dispatch(JobPriority priority, std::function<void()> fn, std::atomic<int>* counter = nullptr);
+    /// 零 future 分配的无锁计数器派发（支持 High / Normal / Low 三级优先级，停止期返回 false）
+    bool Dispatch(JobPriority priority, std::function<void()> fn, std::atomic<int>* counter = nullptr);
 
-    /// 单锁批量派发多个任务（消除 Jolt 等高频物理作业的逐个加锁与 future 分配）
-    void DispatchBatch(JobPriority priority, std::vector<std::function<void()>>& tasks, std::atomic<int>* counter = nullptr);
+    /// 单锁批量派发多个任务（消除 Jolt 等高频物理作业的逐个加锁与 future 分配；停止期返回 false）
+    bool DispatchBatch(JobPriority priority, std::vector<std::function<void()>>& tasks, std::atomic<int>* counter = nullptr);
 
     /// 协同等待计数器归零（等待期间调用线程协助消费队列，杜绝嵌套等待死锁）
     void WaitCounter(std::atomic<int>& counter);
@@ -62,12 +62,14 @@ public:
 
         auto task = std::make_shared<std::packaged_task<R()>>(std::forward<Fn>(fn));
         std::future<R> fut = task->get_future();
-        Enqueue(priority, [task = std::move(task)]() { (*task)(); });
+        if (!Enqueue(priority, [task]() { (*task)(); })) {
+            (*task)();
+        }
         return fut;
     }
 
-    /// 协助从高到低优先级队列弹出并执行一个任务（若全空立即返回 false）
-    bool HelpExecuteOne();
+    /// 协助从高到指定优先级队列弹出并执行一个任务（若全空立即返回 false）
+    bool HelpExecuteOne(JobPriority maxPriority = JobPriority::Low);
 
     /// 调用线程协同执行 [0, count) 区间并按 grainSize 分块；捕获并重抛工作线程首个异常
     void ParallelFor(
@@ -84,14 +86,15 @@ private:
     JobSystem& operator=(const JobSystem&) = delete;
 
     void EnsureStarted();
-    void Enqueue(JobPriority priority, std::function<void()> task);
-    bool PopNextTaskLocked(std::function<void()>& outTask);
+    bool Enqueue(JobPriority priority, std::function<void()> task);
+    bool PopNextTaskLocked(std::function<void()>& outTask, JobPriority maxPriority = JobPriority::Low);
     void WorkerLoop();
 
     std::atomic<bool> m_initialized{false};
     std::atomic<bool> m_stopping{false};
     std::atomic<std::uint32_t> m_workerCount{0};
 
+    std::mutex m_lifecycleMutex;
     std::mutex m_mutex;
     std::condition_variable m_cv;
     std::mutex m_waitMutex;

@@ -12,6 +12,7 @@
 namespace vipterra {
 
 void PlayZoneState::StartShrink(const Vec2& newTargetCenter, float newTargetRadius, float durationSec, float dps) {
+    currentRadius = std::max(0.0f, currentRadius);
     startCenter = currentCenter;
     startRadius = currentRadius;
     targetCenter = newTargetCenter;
@@ -23,11 +24,17 @@ void PlayZoneState::StartShrink(const Vec2& newTargetCenter, float newTargetRadi
 }
 
 void PlayZoneState::Update(float dt) {
-    if (!active || dt <= 0.0f) return;
+    if (!active || !std::isfinite(dt) || dt <= 0.0f) return;
+    if (shrinkDuration <= 1e-4f) {
+        elapsed = shrinkDuration;
+        currentCenter = targetCenter;
+        currentRadius = std::max(0.0f, targetRadius);
+        return;
+    }
     elapsed = std::min(shrinkDuration, elapsed + dt);
     const float t = std::clamp(elapsed / shrinkDuration, 0.0f, 1.0f);
     currentCenter = glm::mix(startCenter, targetCenter, t);
-    currentRadius = startRadius + (targetRadius - startRadius) * t;
+    currentRadius = std::max(0.0f, startRadius + (targetRadius - startRadius) * t);
 }
 
 bool PlayZoneState::IsInside(const Vec3& worldPos) const noexcept {
@@ -76,15 +83,15 @@ std::uint32_t BallisticsSystem::SpawnProjectile(const ProjectileDesc& desc) {
     return p.id;
 }
 
-void BallisticsSystem::PushHitEvent(ProjectileHitEvent ev, EventBus* eventBus) {
+void BallisticsSystem::PushHitEvent(ProjectileHitEvent ev, std::vector<ProjectileHitEvent>* deferredPublish) {
     if (m_pendingHits.size() >= kMaxPendingHits) {
         m_pendingHits.pop_front();
         ++m_droppedHitCount;
     }
-    m_pendingHits.push_back(ev);
-    if (eventBus) {
-        eventBus->Publish(m_pendingHits.back());
+    if (deferredPublish) {
+        deferredPublish->push_back(ev);
     }
+    m_pendingHits.push_back(std::move(ev));
 }
 
 void BallisticsSystem::TriggerExplosion(
@@ -92,13 +99,16 @@ void BallisticsSystem::TriggerExplosion(
     const Vec3& center,
     World& world,
     PhysicsWorld& physics,
-    EventBus* eventBus
+    std::vector<ProjectileHitEvent>* deferredPublish
 ) {
     const float radius = std::max(0.1f, proj.desc.explosionRadius);
     const std::vector<Entity> nearby = physics.OverlapSphere(center, radius, proj.desc.collisionMask);
     bool publishedAny = false;
     for (Entity target : nearby) {
         if (!world.IsAlive(target) || target == proj.desc.instigator) continue;
+        if (const auto* col = world.GetComponent<ColliderComponent>(target); col && col->isTrigger) {
+            continue;
+        }
         const auto* tf = world.GetComponent<TransformComponent>(target);
         if (!tf) continue;
         const Vec3 tPos = tf->dirty
@@ -111,7 +121,12 @@ void BallisticsSystem::TriggerExplosion(
         const float falloff = std::clamp(1.0f - (dist / radius), 0.0f, 1.0f);
         const Vec3 dir = (dist > 1e-4f) ? (delta / dist) : Vec3(0.0f, 1.0f, 0.0f);
         if (proj.desc.explosionImpulse > 0.0f) {
-            physics.AddImpulse(target, (dir + Vec3(0.0f, 0.35f, 0.0f)) * (proj.desc.explosionImpulse * falloff));
+            const Vec3 imp = (dir + Vec3(0.0f, 0.35f, 0.0f)) * (proj.desc.explosionImpulse * falloff);
+            if (const auto* cc = world.GetComponent<CharacterControllerComponent>(target)) {
+                physics.ApplyCharacterKnockback(world, target, imp / std::max(10.0f, cc->mass));
+            } else {
+                physics.AddImpulse(target, imp);
+            }
         }
 
         ProjectileHitEvent ev;
@@ -126,7 +141,7 @@ void BallisticsSystem::TriggerExplosion(
         ev.finalDamage = proj.desc.baseDamage * falloff;
         ev.travelDistance = proj.travelDistance;
         ev.exploded = true;
-        PushHitEvent(std::move(ev), eventBus);
+        PushHitEvent(std::move(ev), deferredPublish);
         publishedAny = true;
     }
 
@@ -136,30 +151,34 @@ void BallisticsSystem::TriggerExplosion(
         ev.instigator = proj.desc.instigator;
         ev.hitPoint = center;
         ev.exploded = true;
-        PushHitEvent(std::move(ev), eventBus);
+        PushHitEvent(std::move(ev), deferredPublish);
     }
 }
 
 void BallisticsSystem::Update(World& world, PhysicsWorld& physics, EventBus* eventBus, float deltaTime) {
     m_traces.clear();
+    if (!std::isfinite(deltaTime)) return;
+    deltaTime = std::clamp(deltaTime, 0.0f, 0.25f);
     m_playZone.Update(deltaTime);
     if (deltaTime <= 0.0f || m_projectiles.empty()) return;
 
     const Vec3 gravity = physics.GetGravity();
     constexpr float kMaxSubStepDt = 1.0f / 240.0f;
     constexpr float kMaxChordError = 0.01f;
+    std::vector<ProjectileHitEvent> framePublish;
 
     auto resolveImpact = [&](ActiveProjectile& proj, const RaycastHit& hit) -> bool {
         proj.travelDistance += hit.distance;
         if (proj.bouncesRemaining > 0) {
             --proj.bouncesRemaining;
-            const Vec3 n = glm::normalize(hit.normal);
+            const float nLen2 = glm::length2(hit.normal);
+            const Vec3 n = (nLen2 > 1e-8f) ? (hit.normal / std::sqrt(nLen2)) : Vec3(0.0f, 1.0f, 0.0f);
             proj.position = hit.point + n * 0.02f;
             proj.velocity = glm::reflect(proj.velocity, n) * std::clamp(proj.desc.bounciness, 0.0f, 0.95f);
             return false; // 反弹存活
         }
         if (proj.desc.isExplosive) {
-            TriggerExplosion(proj, hit.point, world, physics, eventBus);
+            TriggerExplosion(proj, hit.point, world, physics, eventBus ? &framePublish : nullptr);
         } else {
             const float mult = GetHitboxMultiplier(hit.hitboxTag);
             ProjectileHitEvent ev;
@@ -175,7 +194,7 @@ void BallisticsSystem::Update(World& world, PhysicsWorld& physics, EventBus* eve
             ev.travelDistance = proj.travelDistance;
             ev.wasHeadshot = (hit.hitboxTag == "Head");
             ev.exploded = false;
-            PushHitEvent(std::move(ev), eventBus);
+            PushHitEvent(std::move(ev), eventBus ? &framePublish : nullptr);
 
             if (!hit.entity.IsNull()) {
                 physics.AddImpulse(hit.entity, proj.velocity * proj.desc.mass);
@@ -194,7 +213,7 @@ void BallisticsSystem::Update(World& world, PhysicsWorld& physics, EventBus* eve
         const int subSteps = std::clamp(static_cast<int>(std::ceil(deltaTime / kMaxSubStepDt)), 1, 16);
         const float subDt = deltaTime / static_cast<float>(subSteps);
 
-        // 先用纯算术子步积分整帧曲线，计算弦偏离误差
+        // 先用纯算术子步积分整帧曲线（隐式阻力积分防高初速/大阻力数值反转），计算弦偏离误差
         bool expiredInFrame = false;
         Vec3 simPos = proj.position;
         Vec3 simVel = proj.velocity;
@@ -208,9 +227,9 @@ void BallisticsSystem::Update(World& world, PhysicsWorld& physics, EventBus* eve
                 break;
             }
             simAge += subDt;
-            const float speed = glm::length(simVel);
-            const Vec3 accel = gravity * proj.desc.gravityScale - simVel * (proj.desc.airDrag * speed);
-            simVel += accel * subDt;
+            simVel += gravity * (proj.desc.gravityScale * subDt);
+            const float dragK = std::max(0.0f, proj.desc.airDrag) * glm::length(simVel) * subDt;
+            simVel /= (1.0f + dragK);
             const Vec3 stepVec = simVel * subDt;
             simPos += stepVec;
             simPathDist += glm::length(stepVec);
@@ -267,15 +286,15 @@ void BallisticsSystem::Update(World& world, PhysicsWorld& physics, EventBus* eve
                 proj.age += subDt;
                 if (proj.age >= proj.desc.maxLifetime) {
                     if (proj.desc.isExplosive && proj.desc.fuseExplodeOnTimeout) {
-                        TriggerExplosion(proj, proj.position, world, physics, eventBus);
+                        TriggerExplosion(proj, proj.position, world, physics, eventBus ? &framePublish : nullptr);
                     }
                     dead = true;
                     break;
                 }
 
-                const float speed = glm::length(proj.velocity);
-                const Vec3 accel = gravity * proj.desc.gravityScale - proj.velocity * (proj.desc.airDrag * speed);
-                proj.velocity += accel * subDt;
+                proj.velocity += gravity * (proj.desc.gravityScale * subDt);
+                const float dragK = std::max(0.0f, proj.desc.airDrag) * glm::length(proj.velocity) * subDt;
+                proj.velocity /= (1.0f + dragK);
 
                 const Vec3 stepVec = proj.velocity * subDt;
                 const float stepDist = glm::length(stepVec);
@@ -304,6 +323,13 @@ void BallisticsSystem::Update(World& world, PhysicsWorld& physics, EventBus* eve
         } else {
             m_traces.push_back({proj.id, frameStart, proj.position, proj.velocity});
             ++idx;
+        }
+    }
+
+    // 统一在弹道主循环外派发事件，防止订阅者回调内部 SpawnProjectile/Clear 使迭代失效
+    if (eventBus && !framePublish.empty()) {
+        for (const ProjectileHitEvent& ev : framePublish) {
+            eventBus->Publish(ev);
         }
     }
 }

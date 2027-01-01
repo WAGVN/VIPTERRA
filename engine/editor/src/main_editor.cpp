@@ -80,6 +80,10 @@ int main(int argc, char** argv) {
             cfg.enableAudioNullFallback = true;
         } else if (arg == "--ai-port" && i + 1 < argc) {
             aiPort = std::atoi(argv[++i]);
+            if (aiPort < 1 || aiPort > 65535) {
+                std::cerr << "[VIPTERRA] Invalid --ai-port (expected 1..65535): " << argv[i] << "\n";
+                return 1;
+            }
         } else if (arg == "--max-fps" && i + 1 < argc) {
             cfg.maxFps = std::atoi(argv[++i]);
         } else if (arg == "--quality" && i + 1 < argc) {
@@ -89,13 +93,21 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!cfg.projectPath.empty() && FileSystem::Exists(FileSystem::ResolveAssetPath(cfg.projectPath))) {
+    if (!cfg.projectPath.empty()) {
         const std::string resolvedProj = FileSystem::ResolveAssetPath(cfg.projectPath);
+        if (!FileSystem::Exists(resolvedProj)) {
+            VIPTERRA_LOG_ERROR("Editor", "Explicit project file does not exist: ", cfg.projectPath);
+            return 1;
+        }
         const fs::path projParent = fs::u8path(resolvedProj).parent_path();
         if (!projParent.empty()) {
             FileSystem::SetProjectRoot(projParent.u8string());
         }
-        ProjectConfig::LoadFromFile(resolvedProj, cfg.project);
+        const Result loadRes = ProjectConfig::LoadFromFile(resolvedProj, cfg.project);
+        if (!loadRes.ok) {
+            VIPTERRA_LOG_ERROR("Editor", "Failed to load project config: ", loadRes.message);
+            return 1;
+        }
     }
 
     if (!qualityOverride.empty()) {

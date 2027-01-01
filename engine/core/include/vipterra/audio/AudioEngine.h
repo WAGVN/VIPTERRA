@@ -56,6 +56,9 @@ public:
     /// 停止并清理全部正在播放的实体声音句柄（场景切换时调用）
     void StopAll();
 
+    /// 世界浮点原点偏移时同步平移全部活跃 3D 一次性声源
+    void ShiftOrigin(const Vec3& shiftDelta);
+
     /// 预加载或异步预解码短音效模板进缓存（上限 128 项 LRU 淘汰）
     bool PreloadClip(const std::string& clipPath, bool async = true);
 

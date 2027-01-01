@@ -195,8 +195,14 @@ std::vector<Vec3> NavigationSystem::FindVoxelPath(
     int* outExpansions
 ) {
     if (outExpansions) *outExpansions = 0;
+    const auto chunkReadLock = voxels.LockChunksRead();
     if (start == goal) {
-        return { Vec3(start.x + 0.5f, static_cast<float>(start.y), start.z + 0.5f) };
+        const glm::dvec3 voxelOriginOff = voxels.GetWorldOriginOffsetD();
+        return { Vec3(
+            static_cast<float>(static_cast<double>(start.x) + 0.5 - voxelOriginOff.x),
+            static_cast<float>(static_cast<double>(start.y) - voxelOriginOff.y),
+            static_cast<float>(static_cast<double>(start.z) + 0.5 - voxelOriginOff.z)
+        ) };
     }
 
     thread_local VoxelAStarWorkspace ws;
@@ -243,6 +249,12 @@ std::vector<Vec3> NavigationSystem::FindVoxelPath(
 
     auto heuristic = [&](const IVec3& p) noexcept -> float {
         const IVec3 d = glm::abs(goal - p);
+        if (params.mode == VoxelMoveMode::Walk) {
+            const float vCost = (goal.y > p.y)
+                ? (0.4f * static_cast<float>(goal.y - p.y))
+                : (0.35f * static_cast<float>(p.y - goal.y));
+            return static_cast<float>(d.x + d.z) + vCost;
+        }
         return static_cast<float>(d.x + d.y + d.z);
     };
 
@@ -305,7 +317,7 @@ std::vector<Vec3> NavigationSystem::FindVoxelPath(
                 } else if (hasClearance(nx, curPos.y + 1, nz) && isSolid(nx, curPos.y, nz) &&
                            hasClearance(curPos.x, curPos.y + 1, curPos.z)) {
                     pushNeighbor(IVec3(nx, curPos.y + 1, nz), 1.4f);
-                } else {
+                } else if (hasClearance(nx, curPos.y, nz)) {
                     for (int drop = 1; drop <= params.maxDropHeight; ++drop) {
                         const int ny = curPos.y - drop;
                         if (ny < 1) break;
@@ -355,6 +367,11 @@ void NavigationSystem::RequestVoxelPath(
     const VoxelPathParams& params
 ) {
     if (!voxels || agent.IsNull() || !world.IsAlive(agent)) return;
+    if (auto it = m_asyncJobs.find(agent.Pack()); it != m_asyncJobs.end()) {
+        if (it->second.cancelled) it->second.cancelled->store(true, std::memory_order_release);
+        if (it->second.future.valid()) m_cancelledFutures.push_back(std::move(it->second.future));
+        m_asyncJobs.erase(it);
+    }
     if (auto* nav = world.GetComponent<NavAgentComponent>(agent)) {
         nav->pathPending = true;
     }
@@ -379,29 +396,42 @@ void NavigationSystem::RequestVoxelPathAsync(
     const VoxelPathParams& params
 ) {
     if (!voxels || agent.IsNull() || !world.IsAlive(agent)) return;
-    CancelPathRequest(agent);
+    CancelPathRequest(agent, &world);
     if (auto* nav = world.GetComponent<NavAgentComponent>(agent)) {
         nav->pathPending = true;
     }
     auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
     AsyncVoxelJob job;
     job.agent = agent;
+    job.voxels = voxels;
     job.cancelled = cancelFlag;
-    job.future = JobSystem::Instance().Submit([voxels, start, goal, params, cancelFlag]() -> std::vector<Vec3> {
-        if (cancelFlag->load(std::memory_order_acquire)) return {};
-        return FindVoxelPath(*voxels, start, goal, params, nullptr);
+    job.future = JobSystem::Instance().Submit([voxels, start, goal, params, cancelFlag]() -> AsyncVoxelResult {
+        AsyncVoxelResult res;
+        if (cancelFlag->load(std::memory_order_acquire)) return res;
+        const auto readLock = voxels->LockChunksRead();
+        res.capturedOriginOffset = voxels->GetWorldOriginOffsetD();
+        res.waypoints = FindVoxelPath(*voxels, start, goal, params, nullptr);
+        return res;
     });
     m_asyncJobs[agent.Pack()] = std::move(job);
 }
 
-void NavigationSystem::CancelPathRequest(Entity agent) {
+void NavigationSystem::CancelPathRequest(Entity agent, World* world) {
     for (auto it = m_pendingRequests.begin(); it != m_pendingRequests.end(); ) {
         if (it->agent == agent) it = m_pendingRequests.erase(it);
         else ++it;
     }
     if (auto it = m_asyncJobs.find(agent.Pack()); it != m_asyncJobs.end()) {
         if (it->second.cancelled) it->second.cancelled->store(true, std::memory_order_release);
+        if (it->second.future.valid()) {
+            m_cancelledFutures.push_back(std::move(it->second.future));
+        }
         m_asyncJobs.erase(it);
+    }
+    if (world && world->IsAlive(agent)) {
+        if (auto* nav = world->GetComponent<NavAgentComponent>(agent)) {
+            nav->pathPending = false;
+        }
     }
 }
 
@@ -423,7 +453,14 @@ void NavigationSystem::Clear() {
     for (auto& kv : m_asyncJobs) {
         if (kv.second.cancelled) kv.second.cancelled->store(true, std::memory_order_release);
     }
+    for (auto& kv : m_asyncJobs) {
+        if (kv.second.future.valid()) kv.second.future.wait();
+    }
     m_asyncJobs.clear();
+    for (auto& f : m_cancelledFutures) {
+        if (f.valid()) f.wait();
+    }
+    m_cancelledFutures.clear();
 }
 
 std::uint64_t StreamingNavWorld::PackTileKey(int tx, int tz, int layer) noexcept {
@@ -829,20 +866,36 @@ std::vector<Vec3> NavGrid::FindPath(const Vec3& startWorld, const Vec3& goalWorl
 }
 
 void NavigationSystem::Update(World& world, PhysicsWorld* physics, float deltaTime, int maxQueuedNodesPerFrame) {
-    // 0. 收集已完成的后台异步寻路请求
+    m_cancelledFutures.erase(
+        std::remove_if(m_cancelledFutures.begin(), m_cancelledFutures.end(),
+            [](const std::future<AsyncVoxelResult>& f) {
+                return !f.valid() || f.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+            }),
+        m_cancelledFutures.end()
+    );
+
+    // 0. 收集已完成的后台异步寻路请求，并按当前最新原点偏移补偿提交期间发生的 ShiftOrigin
     for (auto it = m_asyncJobs.begin(); it != m_asyncJobs.end(); ) {
         if (!it->second.future.valid() ||
             it->second.future.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
             ++it;
             continue;
         }
-        std::vector<Vec3> path = it->second.future.get();
+        AsyncVoxelResult res = it->second.future.get();
         const Entity agent = it->second.agent;
+        const VoxelWorld* voxels = it->second.voxels;
         const bool cancelled = it->second.cancelled && it->second.cancelled->load(std::memory_order_acquire);
         it = m_asyncJobs.erase(it);
         if (!cancelled && world.IsAlive(agent)) {
             if (auto* nav = world.GetComponent<NavAgentComponent>(agent)) {
-                nav->waypoints = std::move(path);
+                if (voxels && !res.waypoints.empty()) {
+                    const glm::dvec3 deltaOff = voxels->GetWorldOriginOffsetD() - res.capturedOriginOffset;
+                    if (glm::length2(deltaOff) > 1e-12) {
+                        const Vec3 dF(static_cast<float>(deltaOff.x), static_cast<float>(deltaOff.y), static_cast<float>(deltaOff.z));
+                        for (Vec3& wp : res.waypoints) wp -= dF;
+                    }
+                }
+                nav->waypoints = std::move(res.waypoints);
                 nav->currentWaypoint = 0;
                 nav->hasPath = !nav->waypoints.empty();
                 nav->pathPending = false;
@@ -850,20 +903,24 @@ void NavigationSystem::Update(World& world, PhysicsWorld* physics, float deltaTi
         }
     }
 
-    // 1. 按实际扩展节点数预算处理待求体素寻路队列
+    // 1. 按实际扩展节点数预算处理待求体素寻路队列（预算不足时推迟至下一帧，避免截断失败）
     int remainingBudget = std::max(128, maxQueuedNodesPerFrame);
+    bool servedAnyRequest = false;
     while (!m_pendingRequests.empty() && remainingBudget > 0) {
+        const QueuedVoxelRequest& peek = m_pendingRequests.front();
+        if (servedAnyRequest && remainingBudget < peek.params.maxExpansions) {
+            break;
+        }
         QueuedVoxelRequest req = std::move(m_pendingRequests.front());
         m_pendingRequests.pop_front();
         if (!req.voxels || !world.IsAlive(req.agent)) continue;
         auto* nav = world.GetComponent<NavAgentComponent>(req.agent);
         if (!nav) continue;
 
-        VoxelPathParams budgeted = req.params;
-        budgeted.maxExpansions = std::min(req.params.maxExpansions, remainingBudget);
         int actualExpansions = 0;
-        nav->waypoints = FindVoxelPath(*req.voxels, req.start, req.goal, budgeted, &actualExpansions);
+        nav->waypoints = FindVoxelPath(*req.voxels, req.start, req.goal, req.params, &actualExpansions);
         remainingBudget -= std::max(1, actualExpansions);
+        servedAnyRequest = true;
         nav->currentWaypoint = 0;
         nav->hasPath = !nav->waypoints.empty();
         nav->pathPending = false;
@@ -888,8 +945,10 @@ void NavigationSystem::Update(World& world, PhysicsWorld* physics, float deltaTi
     std::vector<AgentCrowdInfo> crowdAgents;
     std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> crowdGrid;
     crowdAgents.reserve(navPool->Size());
+    float maxAgentRadius = 0.5f;
     world.ForEach<TransformComponent, NavAgentComponent>([&](Entity e, TransformComponent& tf, NavAgentComponent& nav) {
         const std::uint32_t idx = static_cast<std::uint32_t>(crowdAgents.size());
+        maxAgentRadius = std::max(maxAgentRadius, nav.agentRadius);
         crowdAgents.push_back({e, tf.position, nav.currentVelocity, nav.agentRadius});
         const int gx = static_cast<int>(std::floor(tf.position.x / kCrowdCell));
         const int gz = static_cast<int>(std::floor(tf.position.z / kCrowdCell));
@@ -907,33 +966,39 @@ void NavigationSystem::Update(World& world, PhysicsWorld* physics, float deltaTi
             return;
         }
 
+        const auto* cc = world.GetComponent<CharacterControllerComponent>(e);
+        const bool isVertical3D = cc && (cc->movementMode == CharacterMovementMode::Swimming ||
+                                         cc->movementMode == CharacterMovementMode::Flying);
+
         const Vec3 target = nav->waypoints[nav->currentWaypoint];
         const Vec3 toTarget = target - tf->position;
         const Vec3 flatDelta(toTarget.x, 0.0f, toTarget.z);
-        const float dist = glm::length(flatDelta);
+        const float dist = isVertical3D ? glm::length(toTarget) : glm::length(flatDelta);
 
         if (dist <= std::max(0.05f, nav->stoppingDistance)) {
             ++nav->currentWaypoint;
             if (nav->currentWaypoint >= nav->waypoints.size()) {
                 nav->hasPath = false;
                 nav->currentVelocity = Vec3(0.0f);
-                if (physics && world.HasComponent<CharacterControllerComponent>(e)) {
+                if (physics && cc) {
                     physics->MoveCharacter(world, e, Vec3(0.0f), false);
                 }
             }
             return;
         }
 
-        const Vec3 prefDir = flatDelta / dist;
+        const Vec3 prefDir = (dist > 1e-6f) ? ((isVertical3D ? toTarget : flatDelta) / dist) : Vec3(0.0f, 0.0f, -1.0f);
         Vec3 desiredVel = prefDir * nav->moveSpeed;
 
-        // RVO 人群避让：对邻近代理施加相互速度排斥与切向侧滑转向
+        // RVO 人群避让：按代理半径动态扩充邻域搜索半径，同坐标重叠时按 entity.index 破对称
         if (nav->enableCrowdAvoidance && nav->avoidanceStrength > 0.001f && crowdAgents.size() > 1u) {
             const int gx = static_cast<int>(std::floor(tf->position.x / kCrowdCell));
             const int gz = static_cast<int>(std::floor(tf->position.z / kCrowdCell));
+            const float maxInteract = (nav->agentRadius + maxAgentRadius) * 1.15f * 2.5f;
+            const int searchRad = std::clamp(static_cast<int>(std::ceil(maxInteract / kCrowdCell)), 1, 6);
             Vec3 avoidSteer(0.0f);
-            for (int dz = -1; dz <= 1; ++dz) {
-                for (int dx = -1; dx <= 1; ++dx) {
+            for (int dz = -searchRad; dz <= searchRad; ++dz) {
+                for (int dx = -searchRad; dx <= searchRad; ++dx) {
                     auto gIt = crowdGrid.find(packCrowdCell(gx + dx, gz + dz));
                     if (gIt == crowdGrid.end()) continue;
                     for (std::uint32_t nbIdx : gIt->second) {
@@ -945,8 +1010,13 @@ void NavigationSystem::Update(World& world, PhysicsWorld* physics, float deltaTi
                         const float minSep = (nav->agentRadius + nb.radius) * 1.15f;
                         const float interactRange = minSep * 2.5f;
                         if (d < interactRange) {
-                            Vec3 pushDir = (d > 1e-4f) ? (diff / d) : Vec3(-prefDir.z, 0.0f, prefDir.x);
-                            // 加上微小右手侧滑分量防止正面死锁对撞
+                            Vec3 pushDir;
+                            if (d > 1e-4f) {
+                                pushDir = diff / d;
+                            } else {
+                                const float sign = (e.index < nb.e.index) ? 1.0f : -1.0f;
+                                pushDir = Vec3(sign, 0.0f, 0.0f);
+                            }
                             const Vec3 tangent(-pushDir.z, 0.0f, pushDir.x);
                             const float weight = (interactRange - d) / std::max(0.01f, interactRange);
                             avoidSteer += (pushDir + tangent * 0.45f) * (weight * nav->moveSpeed * 1.6f);
@@ -961,18 +1031,23 @@ void NavigationSystem::Update(World& world, PhysicsWorld* physics, float deltaTi
             }
         }
         nav->currentVelocity = desiredVel;
-        const Vec3 moveDir = (glm::length2(desiredVel) > 1e-6f) ? glm::normalize(desiredVel) : prefDir;
+        const Vec3 flatDesired(desiredVel.x, 0.0f, desiredVel.z);
+        const Vec3 yawDir = (glm::length2(flatDesired) > 1e-6f) ? glm::normalize(flatDesired) : Vec3(0.0f, 0.0f, -1.0f);
 
-        const float targetYaw = std::atan2(-moveDir.x, -moveDir.z);
+        const float targetYaw = std::atan2(-yawDir.x, -yawDir.z);
         tf->rotation = glm::slerp(tf->rotation, glm::angleAxis(targetYaw, Vec3(0.0f, 1.0f, 0.0f)), std::min(1.0f, deltaTime * 10.0f));
         tf->dirty = true;
 
-        if (physics && world.HasComponent<CharacterControllerComponent>(e)) {
+        if (physics && cc) {
             physics->MoveCharacter(world, e, desiredVel, false);
         } else {
-            const float step = std::min(dist, glm::length(desiredVel) * deltaTime);
-            tf->position += moveDir * step;
-            tf->position.y = glm::mix(tf->position.y, target.y, std::min(1.0f, deltaTime * 8.0f));
+            const float speedMag = glm::length(desiredVel);
+            const float step = std::min(dist, speedMag * deltaTime);
+            const Vec3 moveVec = (speedMag > 1e-6f) ? (desiredVel / speedMag) : prefDir;
+            tf->position += moveVec * step;
+            if (!isVertical3D) {
+                tf->position.y = glm::mix(tf->position.y, target.y, std::min(1.0f, deltaTime * 8.0f));
+            }
             if (world.GetParent(e).IsNull()) {
                 tf->worldMatrix = tf->GetLocalMatrix();
                 tf->RefreshLocalCache();

@@ -4,6 +4,7 @@
  */
 
 #include <doctest/doctest.h>
+#include "../TestSupport.h"
 
 #include "vipterra/asset/AssetManager.h"
 #include "vipterra/audio/AudioEngine.h"
@@ -16,6 +17,7 @@
 #include "vipterra/rhi/VulkanContext.h"
 #include "vipterra/ui/UiCanvas.h"
 
+#include <array>
 #include <cmath>
 #include <vector>
 
@@ -66,7 +68,7 @@ TEST_CASE("UiCanvas 2D HUD, ParticleSystem, Fog, and Bloom headless NVRHI render
     VulkanContextConfig vkc;
     vkc.headless = true;
     vkc.enableValidation = true;
-    REQUIRE(vk.Initialize(&win, vkc));
+    VIPTERRA_REQUIRE_VULKAN(vk.Initialize(&win, vkc));
 
     AssetManager assets;
     SceneRenderer renderer;
@@ -543,4 +545,254 @@ TEST_CASE("T3-08: 16 客户端权威复制、空间 AOI、带宽预算、预测�
 
     for (auto& cn : cliNets) cn->Disconnect();
     srvNet.Disconnect();
+}
+
+TEST_CASE("Net Regression: AEAD anti-reflection, oversized Unreliable rejection, and ACK baseline reconciliation") {
+    using namespace vipterra;
+
+    const std::array<std::uint8_t, 32> kPsk{
+        21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,
+        37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52
+    };
+
+    // 1. 双向加密信道隔离（无 nonce 冲突/重放误杀）+ 超大 Unreliable 包拒绝分片
+    {
+        NetworkManager srv, cli;
+        srv.SetPreSharedKey(kPsk);
+        cli.SetPreSharedKey(kPsk);
+        REQUIRE(srv.StartServer(0, 4));
+        REQUIRE(cli.Connect("127.0.0.1", srv.GetBoundPort()));
+        for (int i = 0; i < 40; ++i) {
+            srv.Poll(0.01f);
+            cli.Poll(0.01f);
+            if (srv.GetConnectedPeerCount() == 1u && cli.GetConnectedPeerCount() == 1u) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        REQUIRE(srv.GetConnectedPeerCount() == 1u);
+        const std::uint32_t cid = cli.GetLocalClientId();
+        (void)srv.DrainEvents();
+        (void)cli.DrainEvents();
+
+        std::vector<std::uint8_t> oversized(2048u, 0xABu);
+        CHECK_FALSE(cli.SendToServer(NetChannel::UnreliableSequenced, oversized.data(), oversized.size()));
+
+        for (std::uint8_t k = 0; k < 10u; ++k) {
+            const std::uint8_t cMsg[4] = {'C', 'L', 'I', k};
+            const std::uint8_t sMsg[4] = {'S', 'R', 'V', k};
+            CHECK(cli.SendToServer(NetChannel::UnreliableSequenced, cMsg, sizeof(cMsg)));
+            CHECK(srv.SendToClient(cid, NetChannel::UnreliableSequenced, sMsg, sizeof(sMsg)));
+        }
+        int srvRx = 0, cliRx = 0;
+        for (int i = 0; i < 30 && (srvRx < 10 || cliRx < 10); ++i) {
+            srv.Poll(0.01f);
+            cli.Poll(0.01f);
+            for (const auto& ev : srv.DrainEvents()) {
+                if (ev.type == NetEventType::Packet) ++srvRx;
+            }
+            for (const auto& ev : cli.DrainEvents()) {
+                if (ev.type == NetEventType::Packet) ++cliRx;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(srvRx == 10);
+        CHECK(cliRx == 10);
+        CHECK(srv.GetStats().droppedAuthPackets == 0u);
+        CHECK(cli.GetStats().droppedAuthPackets == 0u);
+        cli.Disconnect();
+        srv.Disconnect();
+    }
+
+    // 2. 紧带宽预算 + 丢包下快照 ACK 基线保持与客户端和解防双重步进
+    {
+        NetworkManager srvNet, cliNet;
+        srvNet.SetPreSharedKey(kPsk);
+        cliNet.SetPreSharedKey(kPsk);
+        REQUIRE(srvNet.StartServer(0, 4));
+        REQUIRE(cliNet.Connect("127.0.0.1", srvNet.GetBoundPort()));
+        for (int i = 0; i < 40; ++i) {
+            srvNet.Poll(0.01f);
+            cliNet.Poll(0.01f);
+            if (srvNet.GetConnectedPeerCount() == 1u && cliNet.GetConnectedPeerCount() == 1u) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        REQUIRE(srvNet.GetConnectedPeerCount() == 1u);
+
+        ReplicationConfig cfg;
+        cfg.tickRateHz = 30.0f;
+        cfg.aoiRadius = 60.0f;
+        cfg.maxBytesPerClientPerTick = 128u;
+        cfg.moveSpeed = 6.0f;
+
+        ReplicationServer repServer;
+        ReplicationClient repClient;
+        repServer.Configure(cfg);
+        repClient.Configure(cfg);
+
+        ReplicatedEntityState avatar;
+        avatar.netId = 1u;
+        repServer.RegisterEntity(avatar);
+        repServer.BindClientAvatar(cliNet.GetLocalClientId(), 1u);
+        for (std::uint32_t k = 2u; k <= 20u; ++k) {
+            ReplicatedEntityState prop;
+            prop.netId = k;
+            prop.position = Vec3(static_cast<float>(k), 0.0f, 0.0f);
+            repServer.RegisterEntity(prop);
+        }
+
+        NetFaultConfig fc;
+        fc.enabled = true;
+        fc.dropRate = 0.25f;
+        fc.seed = 9001u;
+        cliNet.SetFaultSimulation(fc);
+
+        for (std::uint32_t seq = 1u; seq <= 15u; ++seq) {
+            ClientInputCmd cmd;
+            cmd.seq = seq;
+            cmd.dt = 1.0f / 30.0f;
+            cmd.moveDir = Vec3(1.0f, 0.0f, 0.0f);
+            repClient.SendInput(cliNet, cmd);
+            srvNet.Poll(1.0f / 30.0f);
+            repServer.Step(srvNet, 1.0f / 30.0f);
+            cliNet.Poll(1.0f / 30.0f);
+            repClient.Step(cliNet, 1.0f / 30.0f);
+        }
+
+        cliNet.SetFaultSimulation(NetFaultConfig{});
+        for (int s = 0; s < 25; ++s) {
+            srvNet.Poll(1.0f / 30.0f);
+            repServer.Step(srvNet, 1.0f / 30.0f);
+            cliNet.Poll(1.0f / 30.0f);
+            repClient.Step(cliNet, 1.0f / 30.0f);
+        }
+
+        const auto* auth = repServer.GetEntityState(1u);
+        REQUIRE(auth != nullptr);
+        CHECK(auth->position.x > 1.0f);
+        CHECK(glm::distance(repClient.GetLocalState().position, auth->position) < 0.05f);
+        cliNet.Disconnect();
+        srvNet.Disconnect();
+    }
+}
+
+TEST_CASE("Net Regression: per-peer nonce isolation, SnapshotInterpolator RemoveEntity & Replication AOI/despawn/tick guards") {
+    using namespace vipterra;
+
+    const std::array<std::uint8_t, 32> kPsk{
+        1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,
+        17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32
+    };
+
+    // 1. 同服双客户端独立加密 Nonce 计数（互不干扰且 0 鉴权丢包），以及服务端按客户端并发收发
+    {
+        NetworkManager srv, cA, cB;
+        srv.SetPreSharedKey(kPsk);
+        cA.SetPreSharedKey(kPsk);
+        cB.SetPreSharedKey(kPsk);
+        REQUIRE(srv.StartServer(0, 8));
+        REQUIRE(cA.Connect("127.0.0.1", srv.GetBoundPort()));
+        REQUIRE(cB.Connect("127.0.0.1", srv.GetBoundPort()));
+        for (int i = 0; i < 40; ++i) {
+            srv.Poll(0.01f);
+            cA.Poll(0.01f);
+            cB.Poll(0.01f);
+            if (srv.GetConnectedPeerCount() == 2u && cA.GetConnectedPeerCount() == 1u && cB.GetConnectedPeerCount() == 1u) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        REQUIRE(srv.GetConnectedPeerCount() == 2u);
+        (void)srv.DrainEvents();
+        (void)cA.DrainEvents();
+        (void)cB.DrainEvents();
+
+        for (int m = 0; m < 8; ++m) {
+            const std::vector<std::uint8_t> msgA = {0xAAu, static_cast<std::uint8_t>(m)};
+            const std::vector<std::uint8_t> msgB = {0xBBu, static_cast<std::uint8_t>(m)};
+            CHECK(srv.SendToClient(cA.GetLocalClientId(), NetChannel::ReliableOrdered, msgA.data(), msgA.size()));
+            CHECK(srv.SendToClient(cB.GetLocalClientId(), NetChannel::ReliableOrdered, msgB.data(), msgB.size()));
+            CHECK(cA.SendToServer(NetChannel::ReliableOrdered, msgA.data(), msgA.size()));
+            CHECK(cB.SendToServer(NetChannel::ReliableOrdered, msgB.data(), msgB.size()));
+        }
+        int rxA = 0, rxB = 0, srvRx = 0;
+        for (int step = 0; step < 30; ++step) {
+            srv.Poll(0.01f);
+            cA.Poll(0.01f);
+            cB.Poll(0.01f);
+            for (const auto& ev : srv.DrainEvents()) if (ev.type == NetEventType::Packet) ++srvRx;
+            for (const auto& ev : cA.DrainEvents()) if (ev.type == NetEventType::Packet) ++rxA;
+            for (const auto& ev : cB.DrainEvents()) if (ev.type == NetEventType::Packet) ++rxB;
+            if (srvRx == 16 && rxA == 8 && rxB == 8) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(srvRx == 16);
+        CHECK(rxA == 8);
+        CHECK(rxB == 8);
+        CHECK(srv.GetStats().droppedAuthPackets == 0u);
+        CHECK(cA.GetStats().droppedAuthPackets == 0u);
+        CHECK(cB.GetStats().droppedAuthPackets == 0u);
+        cA.Disconnect();
+        cB.Disconnect();
+        srv.Disconnect();
+    }
+
+    // 2. SnapshotInterpolator RemoveEntity 立即清除历史，且 ReplicationServer UnregisterEntity 正确清理远端 Despawn
+    {
+        SnapshotInterpolator interp;
+        interp.PushSnapshot(55u, {1.0, Vec3(1, 2, 3), Quat(1, 0, 0, 0), Vec3(0)});
+        interp.PushSnapshot(55u, {2.0, Vec3(4, 5, 6), Quat(1, 0, 0, 0), Vec3(0)});
+        Vec3 posOut(0.0f);
+        Quat rotOut(1, 0, 0, 0);
+        CHECK(interp.Sample(55u, 1.5, posOut, rotOut));
+        interp.RemoveEntity(55u);
+        CHECK_FALSE(interp.Sample(55u, 1.5, posOut, rotOut));
+
+        NetworkManager srv, cli;
+        srv.SetPreSharedKey(kPsk);
+        cli.SetPreSharedKey(kPsk);
+        REQUIRE(srv.StartServer(0, 4));
+        REQUIRE(cli.Connect("127.0.0.1", srv.GetBoundPort()));
+        for (int i = 0; i < 40; ++i) {
+            srv.Poll(0.01f);
+            cli.Poll(0.01f);
+            if (srv.GetConnectedPeerCount() == 1u && cli.GetConnectedPeerCount() == 1u) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        REQUIRE(srv.GetConnectedPeerCount() == 1u);
+
+        ReplicationConfig cfg;
+        cfg.tickRateHz = 30.0f;
+        cfg.aoiRadius = 50.0f;
+        ReplicationServer repSrv;
+        ReplicationClient repCli;
+        repSrv.Configure(cfg);
+        repCli.Configure(cfg);
+
+        ReplicatedEntityState avatar;
+        avatar.netId = 1u;
+        repSrv.RegisterEntity(avatar);
+        repSrv.BindClientAvatar(cli.GetLocalClientId(), 1u);
+
+        ReplicatedEntityState npc;
+        npc.netId = 2u;
+        npc.position = Vec3(5.0f, 0.0f, 0.0f);
+        repSrv.RegisterEntity(npc);
+
+        for (int s = 0; s < 10; ++s) {
+            srv.Poll(1.0f / 30.0f);
+            repSrv.Step(srv, 1.0f / 30.0f);
+            cli.Poll(1.0f / 30.0f);
+            repCli.Step(cli, 1.0f / 30.0f);
+        }
+        CHECK(repCli.HasRemoteEntity(2u));
+
+        // 服务端销毁实体 2 -> 下发的 Despawn 应使客户端立刻清除远端实体与插值记录
+        repSrv.UnregisterEntity(2u);
+        for (int s = 0; s < 10; ++s) {
+            srv.Poll(1.0f / 30.0f);
+            repSrv.Step(srv, 1.0f / 30.0f);
+            cli.Poll(1.0f / 30.0f);
+            repCli.Step(cli, 1.0f / 30.0f);
+        }
+        CHECK_FALSE(repCli.HasRemoteEntity(2u));
+        cli.Disconnect();
+        srv.Disconnect();
+    }
 }

@@ -13,23 +13,30 @@ namespace vipterra {
 bool DialogueGraph::LoadFromJson(const nlohmann::json& j) {
     if (!j.is_object() || !j.contains("nodes") || !j["nodes"].is_object()) return false;
     m_nodes.clear();
-    for (const auto& [nodeId, val] : j["nodes"].items()) {
-        DialogueNode n;
-        n.id = nodeId;
-        n.speaker = val.value("speaker", "");
-        n.text = val.value("text", "");
-        if (val.contains("choices") && val["choices"].is_array()) {
-            for (const auto& c : val["choices"]) {
-                DialogueChoice ch;
-                ch.text = c.value("text", "");
-                ch.nextNodeId = c.value("next", "");
-                ch.conditionFlag = c.value("conditionFlag", "");
-                ch.grantFlag = c.value("grantFlag", "");
-                ch.triggerEvent = c.value("event", "");
-                n.choices.push_back(std::move(ch));
+    try {
+        for (const auto& [nodeId, val] : j["nodes"].items()) {
+            if (!val.is_object()) continue;
+            DialogueNode n;
+            n.id = nodeId;
+            if (val.contains("speaker") && val["speaker"].is_string()) n.speaker = val["speaker"].get<std::string>();
+            if (val.contains("text") && val["text"].is_string()) n.text = val["text"].get<std::string>();
+            if (val.contains("choices") && val["choices"].is_array()) {
+                for (const auto& c : val["choices"]) {
+                    if (!c.is_object()) continue;
+                    DialogueChoice ch;
+                    if (c.contains("text") && c["text"].is_string()) ch.text = c["text"].get<std::string>();
+                    if (c.contains("next") && c["next"].is_string()) ch.nextNodeId = c["next"].get<std::string>();
+                    if (c.contains("conditionFlag") && c["conditionFlag"].is_string()) ch.conditionFlag = c["conditionFlag"].get<std::string>();
+                    if (c.contains("grantFlag") && c["grantFlag"].is_string()) ch.grantFlag = c["grantFlag"].get<std::string>();
+                    if (c.contains("event") && c["event"].is_string()) ch.triggerEvent = c["event"].get<std::string>();
+                    n.choices.push_back(std::move(ch));
+                }
             }
+            m_nodes[nodeId] = std::move(n);
         }
-        m_nodes[nodeId] = std::move(n);
+    } catch (...) {
+        m_nodes.clear();
+        return false;
     }
     return !m_nodes.empty();
 }
@@ -59,11 +66,15 @@ const DialogueNode* DialogueGraph::Choose(
     std::unordered_map<std::string, bool>& worldFlags,
     std::string* outTriggeredEvent
 ) const {
+    if (outTriggeredEvent) outTriggeredEvent->clear();
     const DialogueNode* cur = GetNode(currentNodeId);
     if (!cur || choiceIndex >= cur->choices.size()) return nullptr;
     const DialogueChoice& ch = cur->choices[choiceIndex];
-    if (!ch.conditionFlag.empty() && !worldFlags[ch.conditionFlag]) {
-        return cur;
+    if (!ch.conditionFlag.empty()) {
+        auto fIt = worldFlags.find(ch.conditionFlag);
+        if (fIt == worldFlags.end() || !fIt->second) {
+            return cur;
+        }
     }
     if (!ch.grantFlag.empty()) worldFlags[ch.grantFlag] = true;
     if (outTriggeredEvent) *outTriggeredEvent = ch.triggerEvent;
@@ -73,7 +84,14 @@ const DialogueNode* DialogueGraph::Choose(
 void QuestSystem::RegisterQuest(QuestDef quest) {
     if (quest.id.empty()) return;
     if (!quest.prerequisiteQuests.empty() && quest.state == QuestState::Available) {
-        quest.state = QuestState::Locked;
+        bool prereqOk = true;
+        for (const auto& pre : quest.prerequisiteQuests) {
+            if (GetQuestState(pre) != QuestState::Completed) {
+                prereqOk = false;
+                break;
+            }
+        }
+        quest.state = prereqOk ? QuestState::Available : QuestState::Locked;
     }
     m_quests[quest.id] = std::move(quest);
 }
@@ -81,6 +99,7 @@ void QuestSystem::RegisterQuest(QuestDef quest) {
 bool QuestSystem::StartQuest(const std::string& questId) {
     auto it = m_quests.find(questId);
     if (it == m_quests.end()) return false;
+    if (it->second.state != QuestState::Available) return false;
     for (const auto& pre : it->second.prerequisiteQuests) {
         if (GetQuestState(pre) != QuestState::Completed) return false;
     }
@@ -97,9 +116,11 @@ bool QuestSystem::UpdateObjective(const std::string& questId, const std::string&
     bool updated = false;
     bool allDone = true;
     for (auto& obj : it->second.objectives) {
+        const int req = std::max(0, obj.requiredCount);
         if (obj.id == objectiveId) {
-            obj.currentCount = std::clamp(obj.currentCount + addCount, 0, obj.requiredCount);
-            obj.completed = (obj.currentCount >= obj.requiredCount);
+            const std::int64_t sum = static_cast<std::int64_t>(obj.currentCount) + static_cast<std::int64_t>(addCount);
+            obj.currentCount = static_cast<int>(std::clamp<std::int64_t>(sum, 0, req));
+            obj.completed = (obj.currentCount >= req);
             updated = true;
         }
         if (!obj.completed) allDone = false;
@@ -143,18 +164,38 @@ nlohmann::json QuestSystem::SerializeProgress() const {
 
 void QuestSystem::DeserializeProgress(const nlohmann::json& j) {
     if (!j.is_object()) return;
-    for (const auto& [qid, qVal] : j.items()) {
-        auto it = m_quests.find(qid);
-        if (it == m_quests.end()) continue;
-        if (qVal.contains("state")) it->second.state = static_cast<QuestState>(qVal["state"].get<int>());
-        if (qVal.contains("objectives") && qVal["objectives"].is_object()) {
-            for (auto& o : it->second.objectives) {
-                if (qVal["objectives"].contains(o.id)) {
-                    o.currentCount = qVal["objectives"][o.id].get<int>();
-                    o.completed = (o.currentCount >= o.requiredCount);
+    try {
+        for (const auto& [qid, qVal] : j.items()) {
+            if (!qVal.is_object()) continue;
+            auto it = m_quests.find(qid);
+            if (it == m_quests.end()) continue;
+            if (qVal.contains("state") && qVal["state"].is_number_integer()) {
+                const int rawState = qVal["state"].get<int>();
+                it->second.state = static_cast<QuestState>(
+                    std::clamp(rawState, 0, static_cast<int>(QuestState::Completed))
+                );
+            }
+            if (qVal.contains("objectives") && qVal["objectives"].is_object()) {
+                const auto& objs = qVal["objectives"];
+                for (auto& o : it->second.objectives) {
+                    if (objs.contains(o.id) && objs[o.id].is_number_integer()) {
+                        const int req = std::max(0, o.requiredCount);
+                        o.currentCount = std::clamp(objs[o.id].get<int>(), 0, req);
+                        o.completed = (o.currentCount >= req);
+                    }
                 }
             }
         }
+        // 反序列化后重新检查前置已完成的 Locked 任务并解锁
+        for (auto& qkv : m_quests) {
+            if (qkv.second.state != QuestState::Locked) continue;
+            bool prereqOk = true;
+            for (const auto& pre : qkv.second.prerequisiteQuests) {
+                if (GetQuestState(pre) != QuestState::Completed) { prereqOk = false; break; }
+            }
+            if (prereqOk) qkv.second.state = QuestState::Available;
+        }
+    } catch (...) {
     }
 }
 

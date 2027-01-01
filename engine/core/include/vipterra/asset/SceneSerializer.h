@@ -47,6 +47,13 @@ public:
                                     const std::string& nameOverride = {},
                                     bool updateTransforms = true);
 
+    /// 线程安全预热预制体原型缓存（供后台流式线程预先解析 JSON 与构建原型实体）
+    static bool PrewarmPrefabCache(
+        const std::string& prefabPath,
+        std::size_t* outEstimatedBytes = nullptr,
+        std::uint32_t* outEntityCount = nullptr
+    );
+
     /// 清空全部内存预制体原型缓存
     static void ClearPrefabCache();
 };

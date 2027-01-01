@@ -9,6 +9,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cmath>
 
 namespace vipterra {
 
@@ -27,10 +28,10 @@ Result ProjectConfig::LoadFromFile(const std::string& path, ProjectConfig& outCo
         outConfig.version = j.value("version", outConfig.version);
         outConfig.entryScene = j.value("entryScene", outConfig.entryScene);
         outConfig.defaultHdri = j.value("defaultHdri", outConfig.defaultHdri);
-        outConfig.windowWidth = j.value("windowWidth", outConfig.windowWidth);
-        outConfig.windowHeight = j.value("windowHeight", outConfig.windowHeight);
+        outConfig.windowWidth = std::clamp(j.value("windowWidth", outConfig.windowWidth), 1, 16384);
+        outConfig.windowHeight = std::clamp(j.value("windowHeight", outConfig.windowHeight), 1, 16384);
         outConfig.vsync = j.value("vsync", outConfig.vsync);
-        outConfig.maxFps = j.value("maxFps", outConfig.maxFps);
+        outConfig.maxFps = std::clamp(j.value("maxFps", outConfig.maxFps), 0, 1000);
 
         if (j.contains("render") && j["render"].is_object()) {
             const auto& r = j["render"];
@@ -51,7 +52,7 @@ Result ProjectConfig::LoadFromFile(const std::string& path, ProjectConfig& outCo
             d.targetFrameMs = std::max(4.0f, r.value("targetFrameMs", d.targetFrameMs));
 
             d.enableShadows = r.value("enableShadows", d.enableShadows);
-            d.shadowMapResolution = r.value("shadowMapResolution", d.shadowMapResolution);
+            d.shadowMapResolution = std::clamp(r.value("shadowMapResolution", d.shadowMapResolution), 256u, 8192u);
             d.csmCascadeCount = std::clamp(r.value("csmCascadeCount", d.csmCascadeCount), 1, 4);
             d.shadowOrthoSize = r.value("shadowOrthoSize", d.shadowOrthoSize);
             d.shadowBias = r.value("shadowBias", d.shadowBias);
@@ -79,12 +80,16 @@ Result ProjectConfig::LoadFromFile(const std::string& path, ProjectConfig& outCo
             d.fogStart = r.value("fogStart", d.fogStart);
             d.fogHeightFalloff = r.value("fogHeightFalloff", d.fogHeightFalloff);
 
-            d.exposure = r.value("exposure", d.exposure);
-            d.gamma = r.value("gamma", d.gamma);
-            d.saturation = r.value("saturation", d.saturation);
-            d.contrast = r.value("contrast", d.contrast);
+            const float rawExp = r.value("exposure", d.exposure);
+            d.exposure = std::isfinite(rawExp) ? std::clamp(rawExp, 0.01f, 32.0f) : d.exposure;
+            const float rawGamma = r.value("gamma", d.gamma);
+            d.gamma = std::isfinite(rawGamma) ? std::clamp(rawGamma, 0.5f, 4.0f) : d.gamma;
+            const float rawSat = r.value("saturation", d.saturation);
+            d.saturation = std::isfinite(rawSat) ? std::clamp(rawSat, 0.0f, 3.0f) : d.saturation;
+            const float rawCon = r.value("contrast", d.contrast);
+            d.contrast = std::isfinite(rawCon) ? std::clamp(rawCon, 0.0f, 3.0f) : d.contrast;
             d.tonemapMode = static_cast<TonemapMode>(
-                r.value("tonemapMode", static_cast<int>(d.tonemapMode))
+                std::clamp(r.value("tonemapMode", static_cast<int>(d.tonemapMode)), 0, static_cast<int>(TonemapMode::Neutral))
             );
         }
         if (j.contains("streaming") && j["streaming"].is_object()) {

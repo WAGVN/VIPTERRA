@@ -39,6 +39,8 @@ struct EditorStateRefs {
     Vec3* editorCamPos = nullptr;
     float* editorCamYaw = nullptr;
     float* editorCamPitch = nullptr;
+    bool* isPlaying = nullptr;
+    bool* isPaused = nullptr;
 };
 
 class EditorCommandRegistry {

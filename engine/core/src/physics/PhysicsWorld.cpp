@@ -43,6 +43,7 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -147,11 +148,16 @@ protected:
     void QueueJob(Job* inJob) override {
         inJob->AddRef();
         m_inFlightJobs.fetch_add(1, std::memory_order_relaxed);
-        ::vipterra::JobSystem::Instance().Dispatch(::vipterra::JobPriority::High, [this, inJob]() {
+        const bool queued = ::vipterra::JobSystem::Instance().Dispatch(::vipterra::JobPriority::High, [this, inJob]() {
             inJob->Execute();
             inJob->Release();
             m_inFlightJobs.fetch_sub(1, std::memory_order_release);
         });
+        if (!queued) {
+            inJob->Execute();
+            inJob->Release();
+            m_inFlightJobs.fetch_sub(1, std::memory_order_release);
+        }
     }
 
     void QueueJobs(Job** inJobs, JPH::uint inNumJobs) override {
@@ -168,7 +174,11 @@ protected:
                 m_inFlightJobs.fetch_sub(1, std::memory_order_release);
             });
         }
-        ::vipterra::JobSystem::Instance().DispatchBatch(::vipterra::JobPriority::High, batch);
+        if (!::vipterra::JobSystem::Instance().DispatchBatch(::vipterra::JobPriority::High, batch)) {
+            for (auto& fn : batch) {
+                if (fn) fn();
+            }
+        }
     }
 
     void FreeJob(Job* inJob) override {
@@ -179,7 +189,15 @@ private:
     std::atomic<int> m_inFlightJobs{0};
 };
 
+struct JoltGlobalsPin {
+    JoltGlobalsPin();
+    ~JoltGlobalsPin();
+    JoltGlobalsPin(const JoltGlobalsPin&) = delete;
+    JoltGlobalsPin& operator=(const JoltGlobalsPin&) = delete;
+};
+
 struct OpaqueJoltShape {
+    std::shared_ptr<JoltGlobalsPin> joltPin;
     JPH::ShapeRefC shape;
 };
 
@@ -217,11 +235,34 @@ JPH::RefConst<JPH::Shape> MakeCharacterCapsuleShape(float radius, float totalHei
     return rt.Create().Get();
 }
 
-std::uint64_t HashQuantized3(float a, float b, float c) noexcept {
-    const auto qa = static_cast<std::uint64_t>(std::llround(a * 1000.0f)) & 0xFFFFFu;
-    const auto qb = static_cast<std::uint64_t>(std::llround(b * 1000.0f)) & 0xFFFFFu;
-    const auto qc = static_cast<std::uint64_t>(std::llround(c * 1000.0f)) & 0xFFFFFu;
-    return (qa << 40) | (qb << 20) | qc;
+struct QuantizedKey {
+    std::int64_t a = 0;
+    std::int64_t b = 0;
+    std::int64_t c = 0;
+    bool operator==(const QuantizedKey& o) const noexcept {
+        return a == o.a && b == o.b && c == o.c;
+    }
+};
+
+struct QuantizedKeyHash {
+    std::size_t operator()(const QuantizedKey& k) const noexcept {
+        std::uint64_t h = 14695981039346656037ULL;
+        auto mix = [&](std::int64_t v) noexcept {
+            h ^= static_cast<std::uint64_t>(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        };
+        mix(k.a);
+        mix(k.b);
+        mix(k.c);
+        return static_cast<std::size_t>(h);
+    }
+};
+
+QuantizedKey MakeQuantizedKey(float a, float b, float c) noexcept {
+    return QuantizedKey{
+        static_cast<std::int64_t>(std::llround(static_cast<double>(a) * 1000.0)),
+        static_cast<std::int64_t>(std::llround(static_cast<double>(b) * 1000.0)),
+        static_cast<std::int64_t>(std::llround(static_cast<double>(c) * 1000.0))
+    };
 }
 
 std::mutex s_joltInitMutex;
@@ -245,6 +286,9 @@ void ReleaseJoltGlobals() {
         JPH::Factory::sInstance = nullptr;
     }
 }
+
+JoltGlobalsPin::JoltGlobalsPin() { AcquireJoltGlobals(); }
+JoltGlobalsPin::~JoltGlobalsPin() { ReleaseJoltGlobals(); }
 
 } // namespace
 
@@ -270,8 +314,9 @@ struct CharacterRuntime {
 
 struct VehicleRuntime {
     JPH::BodyID chassisBodyId;
-    JPH::Ref<JPH::VehicleConstraint> constraint;
+    std::unique_ptr<JPH::BodyFilter> wheelBodyFilter;
     JPH::Ref<JPH::VehicleCollisionTesterRay> tester;
+    JPH::Ref<JPH::VehicleConstraint> constraint;
 };
 
 struct PhysicsWorld::Impl {
@@ -299,6 +344,7 @@ struct PhysicsWorld::Impl {
     std::vector<BodySlot> bodySlots;
     std::unordered_map<std::uint64_t, JPH::BodyID> entityToBody;
     std::unordered_map<std::uint64_t, SyncedBodyState> bodyStates;
+    std::unordered_set<std::uint64_t> customCompoundEntities;
     std::vector<std::uint64_t> kinematicEntities;
     std::unordered_map<std::uint64_t, CharacterRuntime> characters;
     std::unordered_map<std::uint64_t, std::uint64_t> characterConfigHashes;
@@ -378,10 +424,22 @@ struct PhysicsWorld::Impl {
         HashBytes(h, &vc.maxSteerAngleDeg, sizeof(vc.maxSteerAngleDeg));
         HashBytes(h, &vc.collisionLayer, sizeof(vc.collisionLayer));
         HashBytes(h, &vc.collisionMask, sizeof(vc.collisionMask));
+        for (const auto& wc : vc.wheels) {
+            HashBytes(h, &wc.position, sizeof(wc.position));
+            HashBytes(h, &wc.radius, sizeof(wc.radius));
+            HashBytes(h, &wc.width, sizeof(wc.width));
+            HashBytes(h, &wc.suspensionMinLength, sizeof(wc.suspensionMinLength));
+            HashBytes(h, &wc.suspensionMaxLength, sizeof(wc.suspensionMaxLength));
+            HashBytes(h, &wc.suspensionFrequency, sizeof(wc.suspensionFrequency));
+            HashBytes(h, &wc.suspensionDamping, sizeof(wc.suspensionDamping));
+            HashBytes(h, &wc.steerable, sizeof(wc.steerable));
+            HashBytes(h, &wc.driven, sizeof(wc.driven));
+            HashBytes(h, &wc.hasHandbrake, sizeof(wc.hasHandbrake));
+        }
         return h;
     }
 
-    void SyncKinematicBodiesImpl(World& world) {
+    void SyncKinematicBodiesImpl(World& world, bool useMoveKinematic, float fixedDt) {
         if (kinematicEntities.empty()) return;
         auto& bi = BodyIface();
         for (std::uint64_t packed : kinematicEntities) {
@@ -404,7 +462,11 @@ struct PhysicsWorld::Impl {
             const Vec3 curP = FromJph(curPos);
             const Quat curQ = FromJph(curRot);
             if (glm::length2(finalPos - curP) > 1e-8f || std::abs(glm::dot(worldRot, curQ)) < 0.999999f) {
-                bi.SetPositionAndRotation(bIt->second, ToJph(finalPos), ToJph(worldRot), JPH::EActivation::Activate);
+                if (useMoveKinematic) {
+                    bi.MoveKinematic(bIt->second, ToJph(finalPos), ToJph(worldRot), fixedDt);
+                } else {
+                    bi.SetPositionAndRotation(bIt->second, ToJph(finalPos), ToJph(worldRot), JPH::EActivation::Activate);
+                }
             }
         }
     }
@@ -429,10 +491,10 @@ struct PhysicsWorld::Impl {
         JPH::ShapeRefC unitShape;
     };
     std::unordered_map<std::string, CachedMeshShape> meshShapeCache;
-    std::unordered_map<std::uint64_t, JPH::ShapeRefC> boxShapeCache;
-    std::unordered_map<std::uint64_t, JPH::ShapeRefC> sphereShapeCache;
-    std::unordered_map<std::uint64_t, JPH::ShapeRefC> capsuleShapeCache;
-    std::unordered_map<std::uint64_t, JPH::ShapeRefC> cylinderShapeCache;
+    std::unordered_map<QuantizedKey, JPH::ShapeRefC, QuantizedKeyHash> boxShapeCache;
+    std::unordered_map<QuantizedKey, JPH::ShapeRefC, QuantizedKeyHash> sphereShapeCache;
+    std::unordered_map<QuantizedKey, JPH::ShapeRefC, QuantizedKeyHash> capsuleShapeCache;
+    std::unordered_map<QuantizedKey, JPH::ShapeRefC, QuantizedKeyHash> cylinderShapeCache;
 
     std::mutex eventMutex;
     std::vector<PhysicsContactEvent> pendingEvents;
@@ -503,40 +565,102 @@ struct PhysicsWorld::Impl {
         void OnContactAdded(const JPH::Body& b1, const JPH::Body& b2,
                             const JPH::ContactManifold& manifold,
                             JPH::ContactSettings& /*settings*/) override {
+            const JPH::BodyID idA = b1.GetID();
+            const JPH::BodyID idB = b2.GetID();
+            const BodySlot* sA = m_owner->LookupSlot(idA);
+            const BodySlot* sB = m_owner->LookupSlot(idB);
+            if (!sA || !sB) return;
+
             const bool isTrigger = b1.IsSensor() || b2.IsSensor();
-            PushEvent(isTrigger ? PhysicsEventType::TriggerEnter : PhysicsEventType::CollisionEnter,
-                      b1.GetID(), b2.GetID(),
-                      FromJph(manifold.GetWorldSpaceContactPointOn1(0)),
-                      FromJphVec(manifold.mWorldSpaceNormal));
+            const Entity eA = Entity::Unpack(sA->entityPacked);
+            const Entity eB = Entity::Unpack(sB->entityPacked);
+            {
+                const SubShapePairKey k = MakePairKey(idA, manifold.mSubShapeID1, idB, manifold.mSubShapeID2);
+                std::lock_guard<std::mutex> lock(m_contactMutex);
+                m_activeContacts[k] = ActiveContactEntry{eA, eB, isTrigger};
+            }
+            const PhysicsEventType enterType = isTrigger ? PhysicsEventType::TriggerEnter : PhysicsEventType::CollisionEnter;
+            const Vec3 pt = FromJph(manifold.GetWorldSpaceContactPointOn1(0));
+            const Vec3 nrm = FromJphVec(manifold.mWorldSpaceNormal);
+            std::lock_guard<std::mutex> lock(m_owner->eventMutex);
+            m_owner->pendingEvents.push_back({enterType, eA, eB, pt, nrm});
         }
 
         void OnContactRemoved(const JPH::SubShapeIDPair& subShapePair) override {
             const JPH::BodyID idA = subShapePair.GetBody1ID();
             const JPH::BodyID idB = subShapePair.GetBody2ID();
-            const BodySlot* sA = m_owner->LookupSlot(idA);
-            const BodySlot* sB = m_owner->LookupSlot(idB);
-            if (!sA || !sB) return;
+            ActiveContactEntry entry{};
+            bool found = false;
+            {
+                const SubShapePairKey k = MakePairKey(idA, subShapePair.GetSubShapeID1(), idB, subShapePair.GetSubShapeID2());
+                std::lock_guard<std::mutex> lock(m_contactMutex);
+                if (auto it = m_activeContacts.find(k); it != m_activeContacts.end()) {
+                    entry = it->second;
+                    m_activeContacts.erase(it);
+                    found = true;
+                }
+            }
+            if (!found) {
+                const BodySlot* sA = m_owner->LookupSlot(idA);
+                const BodySlot* sB = m_owner->LookupSlot(idB);
+                if (!sA || !sB) return;
+                entry.eA = Entity::Unpack(sA->entityPacked);
+                entry.eB = Entity::Unpack(sB->entityPacked);
+                entry.isTrigger = sA->isTrigger || sB->isTrigger;
+            }
 
-            const PhysicsEventType exitType = (sA->isTrigger || sB->isTrigger)
+            const PhysicsEventType exitType = entry.isTrigger
                 ? PhysicsEventType::TriggerExit
                 : PhysicsEventType::CollisionExit;
-            const Entity eA = Entity::Unpack(sA->entityPacked);
-            const Entity eB = Entity::Unpack(sB->entityPacked);
             std::lock_guard<std::mutex> lock(m_owner->eventMutex);
-            m_owner->pendingEvents.push_back({exitType, eA, eB, Vec3(0.0f), Vec3(0.0f, 1.0f, 0.0f)});
+            m_owner->pendingEvents.push_back({exitType, entry.eA, entry.eB, Vec3(0.0f), Vec3(0.0f, 1.0f, 0.0f)});
+        }
+
+        void ClearActiveContacts() {
+            std::lock_guard<std::mutex> lock(m_contactMutex);
+            m_activeContacts.clear();
         }
 
     private:
-        void PushEvent(PhysicsEventType type, JPH::BodyID idA, JPH::BodyID idB, const Vec3& pt, const Vec3& nrm) {
-            const BodySlot* sA = m_owner->LookupSlot(idA);
-            const BodySlot* sB = m_owner->LookupSlot(idB);
-            if (!sA || !sB) return;
-            const Entity eA = Entity::Unpack(sA->entityPacked);
-            const Entity eB = Entity::Unpack(sB->entityPacked);
-            std::lock_guard<std::mutex> lock(m_owner->eventMutex);
-            m_owner->pendingEvents.push_back({type, eA, eB, pt, nrm});
+        struct SubShapePairKey {
+            std::uint32_t b1 = 0;
+            std::uint32_t s1 = 0;
+            std::uint32_t b2 = 0;
+            std::uint32_t s2 = 0;
+            bool operator==(const SubShapePairKey& o) const noexcept {
+                return b1 == o.b1 && s1 == o.s1 && b2 == o.b2 && s2 == o.s2;
+            }
+        };
+        struct SubShapePairKeyHash {
+            std::size_t operator()(const SubShapePairKey& k) const noexcept {
+                std::uint64_t h = 14695981039346656037ULL;
+                auto mix = [&](std::uint32_t v) noexcept {
+                    h ^= static_cast<std::uint64_t>(v) + 0x9e3779b9u + (h << 6) + (h >> 2);
+                };
+                mix(k.b1); mix(k.s1); mix(k.b2); mix(k.s2);
+                return static_cast<std::size_t>(h);
+            }
+        };
+        struct ActiveContactEntry {
+            Entity eA = Entity::Null();
+            Entity eB = Entity::Null();
+            bool isTrigger = false;
+        };
+        static SubShapePairKey MakePairKey(const JPH::BodyID& id1, const JPH::SubShapeID& sub1,
+                                            const JPH::BodyID& id2, const JPH::SubShapeID& sub2) noexcept {
+            const std::uint32_t a = id1.GetIndexAndSequenceNumber();
+            const std::uint32_t sa = sub1.GetValue();
+            const std::uint32_t b = id2.GetIndexAndSequenceNumber();
+            const std::uint32_t sb = sub2.GetValue();
+            if (b < a || (b == a && sb < sa)) {
+                return SubShapePairKey{b, sb, a, sa};
+            }
+            return SubShapePairKey{a, sa, b, sb};
         }
+
         Impl* m_owner = nullptr;
+        std::mutex m_contactMutex;
+        std::unordered_map<SubShapePairKey, ActiveContactEntry, SubShapePairKeyHash> m_activeContacts;
     };
 
     std::unique_ptr<ActivationListenerImpl> activationListener;
@@ -550,7 +674,7 @@ struct PhysicsWorld::Impl {
         switch (col.shapeType) {
             case ColliderShapeType::Box: {
                 const Vec3 he = glm::max(col.boxHalfExtents * absScale, Vec3(0.01f));
-                const std::uint64_t key = HashQuantized3(he.x, he.y, he.z);
+                const QuantizedKey key = MakeQuantizedKey(he.x, he.y, he.z);
                 if (auto it = boxShapeCache.find(key); it != boxShapeCache.end()) return it->second;
                 JPH::ShapeRefC s = new JPH::BoxShape(ToJphVec(he));
                 if (boxShapeCache.size() < 2048) boxShapeCache.emplace(key, s);
@@ -558,16 +682,16 @@ struct PhysicsWorld::Impl {
             }
             case ColliderShapeType::Sphere: {
                 const float r = std::max(0.01f, col.sphereRadius * std::max({absScale.x, absScale.y, absScale.z}));
-                const std::uint64_t key = HashQuantized3(r, 0.0f, 0.0f);
+                const QuantizedKey key = MakeQuantizedKey(r, 0.0f, 0.0f);
                 if (auto it = sphereShapeCache.find(key); it != sphereShapeCache.end()) return it->second;
                 JPH::ShapeRefC s = new JPH::SphereShape(r);
                 if (sphereShapeCache.size() < 2048) sphereShapeCache.emplace(key, s);
                 return s;
             }
             case ColliderShapeType::Capsule: {
-                const float r = std::max(0.01f, col.capsuleRadius);
-                const float hh = std::max(0.01f, col.capsuleHalfHeight);
-                const std::uint64_t key = HashQuantized3(r, hh, 0.0f);
+                const float r = std::max(0.01f, col.capsuleRadius * std::max(absScale.x, absScale.z));
+                const float hh = std::max(0.01f, col.capsuleHalfHeight * absScale.y);
+                const QuantizedKey key = MakeQuantizedKey(r, hh, 0.0f);
                 if (auto it = capsuleShapeCache.find(key); it != capsuleShapeCache.end()) return it->second;
                 JPH::ShapeRefC s = new JPH::CapsuleShape(hh, r);
                 if (capsuleShapeCache.size() < 2048) capsuleShapeCache.emplace(key, s);
@@ -576,7 +700,7 @@ struct PhysicsWorld::Impl {
             case ColliderShapeType::Cylinder: {
                 const float r = std::max(0.02f, col.cylinderRadius * std::max(absScale.x, absScale.z));
                 const float hh = std::max(0.02f, col.cylinderHalfHeight * absScale.y);
-                const std::uint64_t key = HashQuantized3(r, hh, 0.0f);
+                const QuantizedKey key = MakeQuantizedKey(r, hh, 0.0f);
                 if (auto it = cylinderShapeCache.find(key); it != cylinderShapeCache.end()) return it->second;
                 JPH::ShapeRefC s = new JPH::CylinderShape(hh, r);
                 if (cylinderShapeCache.size() < 2048) cylinderShapeCache.emplace(key, s);
@@ -690,10 +814,15 @@ void PhysicsWorld::ResetBodies() {
         m_impl->justDeactivatedWords[i].store(0, std::memory_order_relaxed);
     }
     m_impl->bodyStates.clear();
+    m_impl->customCompoundEntities.clear();
+    m_impl->meshShapeCache.clear();
     m_impl->kinematicEntities.clear();
     m_impl->characterConfigHashes.clear();
     m_impl->vehicleConfigHashes.clear();
     m_impl->failedMeshColVersions.clear();
+    if (m_impl->contactListener) {
+        m_impl->contactListener->ClearActiveContacts();
+    }
     m_impl->needsSync = true;
     {
         std::lock_guard<std::mutex> lock(m_impl->eventMutex);
@@ -827,7 +956,7 @@ void PhysicsWorld::SyncBodies(World& world) {
         vehVer == m_impl->syncedVehVer &&
         terrainVer == m_impl->syncedTerrainVer &&
         assetGen == m_impl->syncedAssetGen) {
-        m_impl->SyncKinematicBodiesImpl(world);
+        m_impl->SyncKinematicBodiesImpl(world, false, m_fixedTimeStep);
         return;
     }
 
@@ -836,12 +965,14 @@ void PhysicsWorld::SyncBodies(World& world) {
     for (auto it = m_impl->entityToBody.begin(); it != m_impl->entityToBody.end(); ) {
         const Entity e = Entity::Unpack(it->first);
         const bool keepHeightField = world.IsAlive(e) && world.HasComponent<TerrainComponent>(e);
+        const bool keepCompound = world.IsAlive(e) && (m_impl->customCompoundEntities.find(it->first) != m_impl->customCompoundEntities.end());
         const bool keepStandard = world.IsAlive(e) && world.HasComponent<RigidBodyComponent>(e) && world.HasComponent<ColliderComponent>(e);
-        if (!keepStandard && !keepHeightField) {
+        if (!keepStandard && !keepHeightField && !keepCompound) {
             if (!it->second.IsInvalid()) {
                 m_impl->ClearSlot(it->second);
                 removeIds.push_back(it->second);
             }
+            m_impl->customCompoundEntities.erase(it->first);
             m_impl->failedMeshColVersions.erase(it->first);
             m_impl->bodyStates.erase(it->first);
             it = m_impl->entityToBody.erase(it);
@@ -1005,7 +1136,7 @@ void PhysicsWorld::SyncBodies(World& world) {
             }
             if (col->shapeType == ColliderShapeType::Mesh && motion != JPH::EMotionType::Static) {
                 motion = JPH::EMotionType::Static;
-                layer = Layers::NON_MOVING;
+                if (!col->isTrigger) layer = Layers::NON_MOVING;
             }
 
             const Vec3 finalPos = worldPos + worldRot * col->centerOffset;
@@ -1038,10 +1169,13 @@ void PhysicsWorld::SyncBodies(World& world) {
             } else {
                 addActiveIds.push_back(id);
             }
+            const BodyMotionType actualMotion = (motion == JPH::EMotionType::Static)
+                ? BodyMotionType::Static
+                : ((motion == JPH::EMotionType::Kinematic) ? BodyMotionType::Kinematic : BodyMotionType::Dynamic);
             m_impl->entityToBody[packed] = id;
             m_impl->bodyStates[packed] = Impl::SyncedBodyState{
                 Impl::ComputeBodyConfigHash(*rb, *col, glm::abs(worldScale), meshRev),
-                rb->motionType,
+                actualMotion,
                 col->isTrigger,
                 col->centerOffset
             };
@@ -1189,8 +1323,33 @@ void PhysicsWorld::SyncBodies(World& world) {
             }
             vs.mController = ctrl;
 
+            class VehicleWheelBodyFilter final : public JPH::BodyFilter {
+            public:
+                VehicleWheelBodyFilter(const Impl* impl, JPH::BodyID chassisId, std::uint16_t layer, std::uint16_t mask)
+                    : m_impl(impl), m_chassisId(chassisId), m_layer(layer), m_mask(mask) {}
+                bool ShouldCollide(const JPH::BodyID& id) const override {
+                    if (id == m_chassisId) return false;
+                    if (const auto* b = m_impl->physicsSystem->GetBodyLockInterfaceNoLock().TryGetBody(id)) {
+                        if (b->IsSensor()) return false;
+                    }
+                    if (const BodySlot* s = m_impl->LookupSlot(id)) {
+                        return ((s->layer & m_mask) != 0) && ((m_layer & s->mask) != 0);
+                    }
+                    return true;
+                }
+            private:
+                const Impl* m_impl;
+                JPH::BodyID m_chassisId;
+                std::uint16_t m_layer;
+                std::uint16_t m_mask;
+            };
+
+            auto wheelFilter = std::make_unique<VehicleWheelBodyFilter>(
+                m_impl.get(), chassisId, vc->collisionLayer, vc->collisionMask
+            );
             JPH::Ref<JPH::VehicleConstraint> constraint = new JPH::VehicleConstraint(*chassis, vs);
             JPH::Ref<JPH::VehicleCollisionTesterRay> tester = new JPH::VehicleCollisionTesterRay(Layers::MOVING);
+            tester->SetBodyFilter(wheelFilter.get());
             constraint->SetVehicleCollisionTester(tester);
 
             m_impl->physicsSystem->AddConstraint(constraint);
@@ -1198,8 +1357,9 @@ void PhysicsWorld::SyncBodies(World& world) {
 
             VehicleRuntime vr;
             vr.chassisBodyId = chassisId;
-            vr.constraint = std::move(constraint);
+            vr.wheelBodyFilter = std::move(wheelFilter);
             vr.tester = std::move(tester);
+            vr.constraint = std::move(constraint);
             m_impl->vehicles.emplace(packed, std::move(vr));
             m_impl->vehicleConfigHashes[packed] = Impl::ComputeVehicleConfigHash(*vc);
         }
@@ -1211,7 +1371,7 @@ void PhysicsWorld::SyncBodies(World& world) {
             m_impl->kinematicEntities.push_back(kv.first);
         }
     }
-    m_impl->SyncKinematicBodiesImpl(world);
+    m_impl->SyncKinematicBodiesImpl(world, false, m_fixedTimeStep);
 
     m_impl->syncedRbVer = rbVer;
     m_impl->syncedColVer = colVer;
@@ -1235,6 +1395,7 @@ bool PhysicsWorld::InvalidateBody(Entity entity) {
         }
         m_impl->entityToBody.erase(it);
         m_impl->bodyStates.erase(packed);
+        m_impl->customCompoundEntities.erase(packed);
         removedAny = true;
     }
     if (auto cit = m_impl->characters.find(packed); cit != m_impl->characters.end()) {
@@ -1272,8 +1433,8 @@ int PhysicsWorld::Step(World& world, float deltaTime) {
     const JPH::Vec3 gravity = m_impl->physicsSystem->GetGravity();
 
     while (m_accumulator >= m_fixedTimeStep && steps < kMaxSubSteps) {
-        // 0. 每步推进前同步 Kinematic 刚体（确保移动平台位姿变化实时生效）
-        m_impl->SyncKinematicBodiesImpl(world);
+        // 0. 每步推进前同步 Kinematic 刚体（使用 MoveKinematic 赋予正确接触线/角速度）
+        m_impl->SyncKinematicBodiesImpl(world, true, m_fixedTimeStep);
 
         // 1. 推进全部载具控制器输入
         for (auto& kv : m_impl->vehicles) {
@@ -1303,9 +1464,12 @@ int PhysicsWorld::Step(World& world, float deltaTime) {
                 const float dy = curPos.y - kv.second.prevY;
                 if (!grounded && dy < 0.0f && cc->movementMode == CharacterMovementMode::Walking) {
                     cc->fallDistance += (-dy);
-                } else if (cc->movementMode == CharacterMovementMode::Swimming || cc->movementMode == CharacterMovementMode::Flying) {
+                } else if (cc->movementMode == CharacterMovementMode::Swimming ||
+                           cc->movementMode == CharacterMovementMode::Flying ||
+                           cc->movementMode == CharacterMovementMode::Gliding ||
+                           cc->movementMode == CharacterMovementMode::Climbing) {
                     cc->fallDistance = 0.0f;
-                } else if (grounded && kv.second.wasGrounded) {
+                } else if (steps == 0 && grounded && kv.second.wasGrounded) {
                     cc->fallDistance = 0.0f;
                 }
             }
@@ -1325,27 +1489,30 @@ int PhysicsWorld::Step(World& world, float deltaTime) {
             JPH::CharacterVirtual::ExtendedUpdateSettings extSettings;
             extSettings.mWalkStairsStepUp = JPH::Vec3(0.0f, cc->maxStepHeight, 0.0f);
             extSettings.mStickToFloorStepDown = JPH::Vec3(0.0f, -0.35f, 0.0f);
+            const Vec3 groundVel = grounded ? FromJphVec(cv->GetGroundVelocity()) : Vec3(0.0f);
 
             switch (cc->movementMode) {
                 case CharacterMovementMode::Climbing: {
                     extSettings.mWalkStairsStepUp = JPH::Vec3::sZero();
                     extSettings.mStickToFloorStepDown = JPH::Vec3::sZero();
-                    Vec3 fwdProbe = glm::length2(Vec3(cc->desiredVelocity.x, 0.0f, cc->desiredVelocity.z)) > 1e-4f
-                        ? glm::normalize(Vec3(cc->desiredVelocity.x, 0.0f, cc->desiredVelocity.z))
-                        : -Vec3(cc->wallNormal.x, 0.0f, cc->wallNormal.z);
-                    if (glm::length2(fwdProbe) < 1e-4f) fwdProbe = Vec3(0.0f, 0.0f, -1.0f);
+                    const Vec3 horizWall(cc->wallNormal.x, 0.0f, cc->wallNormal.z);
+                    const Vec3 horizDes(cc->desiredVelocity.x, 0.0f, cc->desiredVelocity.z);
+                    Vec3 fwdProbe = (glm::length2(horizWall) > 1e-6f)
+                        ? -glm::normalize(horizWall)
+                        : ((glm::length2(horizDes) > 1e-4f) ? glm::normalize(horizDes) : Vec3(0.0f, 0.0f, -1.0f));
                     const RaycastHit wallHit = Raycast(
                         curPos + Vec3(0.0f, cc->radius * 2.0f, 0.0f),
                         fwdProbe, cc->radius + 0.45f, true, cc->collisionMask, e
                     );
-                    if (wallHit.hit && std::abs(wallHit.normal.y) < 0.5f) {
+                    if (wallHit.hit && std::abs(wallHit.normal.y) < 0.5f && glm::length2(wallHit.normal) > 1e-6f) {
                         cc->wallNormal = glm::normalize(wallHit.normal);
                         const Vec3 wallUp(0.0f, 1.0f, 0.0f);
-                        const Vec3 wallRight = glm::normalize(glm::cross(wallUp, cc->wallNormal));
+                        const Vec3 rawRight = glm::cross(wallUp, cc->wallNormal);
+                        const Vec3 wallRight = (glm::length2(rawRight) > 1e-6f) ? glm::normalize(rawRight) : Vec3(1.0f, 0.0f, 0.0f);
                         const float climbUp = (cc->desiredVerticalVelocity != 0.0f)
                             ? cc->desiredVerticalVelocity
-                            : (glm::dot(Vec3(cc->desiredVelocity.x, 0.0f, cc->desiredVelocity.z), -cc->wallNormal) > 0.0f ? cc->climbSpeed : 0.0f);
-                        const float strafe = glm::dot(Vec3(cc->desiredVelocity.x, 0.0f, cc->desiredVelocity.z), wallRight);
+                            : (glm::dot(horizDes, -cc->wallNormal) > 0.0f ? cc->climbSpeed : 0.0f);
+                        const float strafe = glm::dot(horizDes, wallRight);
                         wishVel = wallRight * strafe + wallUp * climbUp - cc->wallNormal * 0.6f;
                         if (cc->jumpBufferTimer > 0.0f) {
                             wishVel = cc->wallNormal * cc->climbSpeed + Vec3(0.0f, cc->jumpSpeed * 0.9f, 0.0f);
@@ -1361,10 +1528,11 @@ int PhysicsWorld::Step(World& world, float deltaTime) {
                 }
                 case CharacterMovementMode::Gliding: {
                     extSettings.mStickToFloorStepDown = JPH::Vec3::sZero();
+                    cc->fallDistance = 0.0f;
                     if (grounded && cc->windVelocity.y <= 0.5f) {
                         cc->movementMode = CharacterMovementMode::Walking;
                         cc->verticalVelocity = 0.0f;
-                        wishVel = Vec3(cc->desiredVelocity.x, 0.0f, cc->desiredVelocity.z);
+                        wishVel = Vec3(cc->desiredVelocity.x, 0.0f, cc->desiredVelocity.z) + groundVel;
                     } else {
                         cc->verticalVelocity += gravity.GetY() * cc->glideGravityScale * m_fixedTimeStep;
                         cc->verticalVelocity = std::max(cc->verticalVelocity, -std::max(0.2f, cc->glideMaxFallSpeed));
@@ -1402,26 +1570,35 @@ int PhysicsWorld::Step(World& world, float deltaTime) {
                         cc->coyoteTimer = 0.0f;
                         cc->fallDistance = 0.0f;
                     }
-                    if (cc->verticalVelocity > 0.01f) {
-                        extSettings.mStickToFloorStepDown = JPH::Vec3::sZero();
-                    }
                     if (!grounded) {
                         cc->verticalVelocity += gravity.GetY() * cc->gravityScale * m_fixedTimeStep;
                     }
                     Vec3 horizWish(cc->desiredVelocity.x, 0.0f, cc->desiredVelocity.z);
                     if (cc->sneakEdgeClamp && grounded && glm::length2(horizWish) > 1e-4f) {
-                        const Vec3 stepProbe = curPos + glm::normalize(horizWish) * (cc->radius + 0.15f) + Vec3(0.0f, 0.25f, 0.0f);
-                        const RaycastHit floorProbe = Raycast(stepProbe, Vec3(0.0f, -1.0f, 0.0f), 0.75f, true, cc->collisionMask, e);
-                        if (!floorProbe.hit) {
-                            horizWish = Vec3(0.0f);
+                        const float probeOff = cc->radius + 0.15f;
+                        if (std::abs(horizWish.x) > 1e-4f) {
+                            const Vec3 sx = curPos + Vec3(horizWish.x > 0.0f ? probeOff : -probeOff, 0.25f, 0.0f);
+                            if (!Raycast(sx, Vec3(0.0f, -1.0f, 0.0f), 0.75f, true, cc->collisionMask, e).hit) {
+                                horizWish.x = 0.0f;
+                            }
+                        }
+                        if (std::abs(horizWish.z) > 1e-4f) {
+                            const Vec3 sz = curPos + Vec3(0.0f, 0.25f, horizWish.z > 0.0f ? probeOff : -probeOff);
+                            if (!Raycast(sz, Vec3(0.0f, -1.0f, 0.0f), 0.75f, true, cc->collisionMask, e).hit) {
+                                horizWish.z = 0.0f;
+                            }
                         }
                     }
-                    wishVel = Vec3(horizWish.x, cc->verticalVelocity, horizWish.z);
+                    wishVel = Vec3(horizWish.x + groundVel.x, cc->verticalVelocity + groundVel.y, horizWish.z + groundVel.z);
                     break;
                 }
             }
 
+            const float extVy = cc->knockbackVelocity.y + cc->windVelocity.y;
             wishVel += cc->knockbackVelocity + cc->windVelocity;
+            if (wishVel.y > 0.01f) {
+                extSettings.mStickToFloorStepDown = JPH::Vec3::sZero();
+            }
             const float kbDecay = std::exp(-8.0f * m_fixedTimeStep);
             cc->knockbackVelocity *= kbDecay;
             if (glm::length2(cc->knockbackVelocity) < 1e-4f) cc->knockbackVelocity = Vec3(0.0f);
@@ -1457,7 +1634,13 @@ int PhysicsWorld::Step(World& world, float deltaTime) {
             cv->ExtendedUpdate(
                 m_fixedTimeStep, effGravity, extSettings, bpFilter, olFilter, charFilter, {}, *m_impl->tempAllocator
             );
-            cc->verticalVelocity = cv->GetLinearVelocity().GetY();
+            // 从实际物理速度中剥离外部击退/上升气流叠加量，阻断 extVy 反吹入 cc->verticalVelocity 的自激正反馈
+            const float actualVy = cv->GetLinearVelocity().GetY();
+            float baseVyAfter = actualVy - extVy;
+            if (cv->GetGroundState() == JPH::CharacterVirtual::EGroundState::OnGround && baseVyAfter < 0.0f) {
+                baseVyAfter = 0.0f;
+            }
+            cc->verticalVelocity = baseVyAfter;
         }
 
         // 3. 推进 Jolt 物理世界主步长
@@ -1465,6 +1648,9 @@ int PhysicsWorld::Step(World& world, float deltaTime) {
         m_accumulator -= m_fixedTimeStep;
         ++steps;
     }
+
+    // 防止单帧极端卡顿后积累过多未消费时间导致后续连续长时间慢动作/快进
+    m_accumulator = std::min(m_accumulator, m_fixedTimeStep * static_cast<float>(kMaxSubSteps));
 
     // 若本帧未推进任何固定步长，直接跳过刚体/角色/载具 ECS 回写
     if (steps == 0) {
@@ -1475,7 +1661,7 @@ int PhysicsWorld::Step(World& world, float deltaTime) {
     const auto& noLock = m_impl->physicsSystem->GetBodyLockInterfaceNoLock();
     auto writeBackBodyId = [&](const JPH::BodyID& id) {
         const BodySlot* slot = m_impl->LookupSlot(id);
-        if (!slot) return;
+        if (!slot || slot->isTrigger) return;
         const Entity e = Entity::Unpack(slot->entityPacked);
         if (!world.IsAlive(e)) return;
         auto* rb = world.GetComponent<RigidBodyComponent>(e);
@@ -1485,14 +1671,25 @@ int PhysicsWorld::Step(World& world, float deltaTime) {
         const JPH::Body* b = noLock.TryGetBody(id);
         if (!b) return;
 
-        const Quat q = FromJph(b->GetRotation());
-        tf->position = FromJph(b->GetPosition()) - q * col->centerOffset;
-        tf->rotation = q;
-        tf->dirty = true;
-        if (world.GetParent(e).IsNull()) {
+        const Quat worldRot = FromJph(b->GetRotation());
+        const Vec3 worldPos = FromJph(b->GetPosition()) - worldRot * col->centerOffset;
+        const Entity parent = world.GetParent(e);
+        if (parent.IsNull()) {
+            tf->position = worldPos;
+            tf->rotation = worldRot;
+            tf->dirty = true;
             tf->RefreshLocalCache();
             tf->worldMatrix = tf->cachedLocalMatrix;
             tf->dirty = false;
+        } else {
+            const Mat4 parentWorld = TransformSystem::ComputeWorldMatrix(world, parent);
+            tf->position = Vec3(glm::inverse(parentWorld) * Vec4(worldPos, 1.0f));
+            Vec3 pPos{0.0f}, pScale{1.0f};
+            Quat pRot{1.0f, 0.0f, 0.0f, 0.0f};
+            TransformSystem::DecomposeMatrix(parentWorld, pPos, pRot, pScale);
+            tf->rotation = glm::normalize(glm::inverse(pRot) * worldRot);
+            tf->InvalidateLocalCache();
+            tf->worldMatrix = parentWorld * tf->GetLocalMatrix();
         }
         rb->isAwake = b->IsActive();
     };
@@ -1545,7 +1742,6 @@ int PhysicsWorld::Step(World& world, float deltaTime) {
         }
         cc->isGrounded = (cv->GetGroundState() == JPH::CharacterVirtual::EGroundState::OnGround);
         cc->groundNormal = FromJphVec(cv->GetGroundNormal());
-        cc->verticalVelocity = cv->GetLinearVelocity().GetY();
     }
 
     auto& bi = m_impl->BodyIface();
@@ -1558,13 +1754,25 @@ int PhysicsWorld::Step(World& world, float deltaTime) {
         JPH::RVec3 cPos;
         JPH::Quat cRot;
         bi.GetPositionAndRotation(kv.second.chassisBodyId, cPos, cRot);
-        tf->position = FromJph(cPos);
-        tf->rotation = FromJph(cRot);
-        tf->dirty = true;
-        if (world.GetParent(e).IsNull()) {
+        const Vec3 worldPos = FromJph(cPos);
+        const Quat worldRot = FromJph(cRot);
+        const Entity parent = world.GetParent(e);
+        if (parent.IsNull()) {
+            tf->position = worldPos;
+            tf->rotation = worldRot;
+            tf->dirty = true;
             tf->RefreshLocalCache();
             tf->worldMatrix = tf->cachedLocalMatrix;
             tf->dirty = false;
+        } else {
+            const Mat4 parentWorld = TransformSystem::ComputeWorldMatrix(world, parent);
+            tf->position = Vec3(glm::inverse(parentWorld) * Vec4(worldPos, 1.0f));
+            Vec3 pPos{0.0f}, pScale{1.0f};
+            Quat pRot{1.0f, 0.0f, 0.0f, 0.0f};
+            TransformSystem::DecomposeMatrix(parentWorld, pPos, pRot, pScale);
+            tf->rotation = glm::normalize(glm::inverse(pRot) * worldRot);
+            tf->InvalidateLocalCache();
+            tf->worldMatrix = parentWorld * tf->GetLocalMatrix();
         }
 
         const Vec3 linVel = FromJphVec(bi.GetLinearVelocity(kv.second.chassisBodyId));
@@ -1632,77 +1840,131 @@ void PhysicsWorld::ShiftOrigin(const Vec3& shiftDelta) {
             bi.SetPosition(kv.second.chassisBodyId, oldPos - deltaJph, JPH::EActivation::DontActivate);
         }
     }
+    {
+        std::lock_guard<std::mutex> lock(m_impl->eventMutex);
+        for (auto& ev : m_impl->pendingEvents) {
+            ev.contactPoint -= shiftDelta;
+        }
+    }
     m_impl->physicsSystem->OptimizeBroadPhase();
 }
 
+namespace {
+inline JPH::BodyID FindRigidOrVehicleBody(
+    const std::unordered_map<std::uint64_t, JPH::BodyID>& bodies,
+    const std::unordered_map<std::uint64_t, VehicleRuntime>& vehicles,
+    Entity entity
+) {
+    const std::uint64_t packed = entity.Pack();
+    if (auto it = bodies.find(packed); it != bodies.end()) return it->second;
+    if (auto vit = vehicles.find(packed); vit != vehicles.end()) return vit->second.chassisBodyId;
+    return JPH::BodyID();
+}
+} // namespace
+
 bool PhysicsWorld::AddForce(Entity entity, const Vec3& force) {
     if (!m_impl->initialized) return false;
-    auto it = m_impl->entityToBody.find(entity.Pack());
-    if (it == m_impl->entityToBody.end()) return false;
-    m_impl->BodyIface().ActivateBody(it->second);
-    m_impl->BodyIface().AddForce(it->second, ToJphVec(force));
+    const JPH::BodyID bid = FindRigidOrVehicleBody(m_impl->entityToBody, m_impl->vehicles, entity);
+    if (bid.IsInvalid()) return false;
+    m_impl->BodyIface().ActivateBody(bid);
+    m_impl->BodyIface().AddForce(bid, ToJphVec(force));
     return true;
 }
 
 bool PhysicsWorld::AddImpulse(Entity entity, const Vec3& impulse) {
     if (!m_impl->initialized) return false;
-    auto it = m_impl->entityToBody.find(entity.Pack());
-    if (it == m_impl->entityToBody.end()) return false;
-    m_impl->BodyIface().ActivateBody(it->second);
-    m_impl->BodyIface().AddImpulse(it->second, ToJphVec(impulse));
+    const JPH::BodyID bid = FindRigidOrVehicleBody(m_impl->entityToBody, m_impl->vehicles, entity);
+    if (bid.IsInvalid()) return false;
+    m_impl->BodyIface().ActivateBody(bid);
+    m_impl->BodyIface().AddImpulse(bid, ToJphVec(impulse));
     return true;
 }
 
 bool PhysicsWorld::AddTorque(Entity entity, const Vec3& torque) {
     if (!m_impl->initialized) return false;
-    auto it = m_impl->entityToBody.find(entity.Pack());
-    if (it == m_impl->entityToBody.end()) return false;
-    m_impl->BodyIface().ActivateBody(it->second);
-    m_impl->BodyIface().AddTorque(it->second, ToJphVec(torque));
+    const JPH::BodyID bid = FindRigidOrVehicleBody(m_impl->entityToBody, m_impl->vehicles, entity);
+    if (bid.IsInvalid()) return false;
+    m_impl->BodyIface().ActivateBody(bid);
+    m_impl->BodyIface().AddTorque(bid, ToJphVec(torque));
     return true;
 }
 
 bool PhysicsWorld::SetLinearVelocity(Entity entity, const Vec3& velocity) {
     if (!m_impl->initialized) return false;
-    auto it = m_impl->entityToBody.find(entity.Pack());
-    if (it == m_impl->entityToBody.end()) return false;
-    m_impl->BodyIface().SetLinearVelocity(it->second, ToJphVec(velocity));
-    m_impl->BodyIface().ActivateBody(it->second);
+    const JPH::BodyID bid = FindRigidOrVehicleBody(m_impl->entityToBody, m_impl->vehicles, entity);
+    if (bid.IsInvalid()) return false;
+    m_impl->BodyIface().SetLinearVelocity(bid, ToJphVec(velocity));
+    m_impl->BodyIface().ActivateBody(bid);
     return true;
 }
 
 Vec3 PhysicsWorld::GetLinearVelocity(Entity entity) const {
     if (!m_impl->initialized) return Vec3(0.0f);
-    auto it = m_impl->entityToBody.find(entity.Pack());
-    if (it == m_impl->entityToBody.end()) return Vec3(0.0f);
-    return FromJphVec(m_impl->BodyIface().GetLinearVelocity(it->second));
+    const JPH::BodyID bid = FindRigidOrVehicleBody(m_impl->entityToBody, m_impl->vehicles, entity);
+    if (bid.IsInvalid()) return Vec3(0.0f);
+    return FromJphVec(m_impl->BodyIface().GetLinearVelocity(bid));
 }
 
 bool PhysicsWorld::SetAngularVelocity(Entity entity, const Vec3& velocity) {
     if (!m_impl->initialized) return false;
-    auto it = m_impl->entityToBody.find(entity.Pack());
-    if (it == m_impl->entityToBody.end()) return false;
-    m_impl->BodyIface().SetAngularVelocity(it->second, ToJphVec(velocity));
+    const JPH::BodyID bid = FindRigidOrVehicleBody(m_impl->entityToBody, m_impl->vehicles, entity);
+    if (bid.IsInvalid()) return false;
+    m_impl->BodyIface().SetAngularVelocity(bid, ToJphVec(velocity));
     return true;
 }
 
 Vec3 PhysicsWorld::GetAngularVelocity(Entity entity) const {
     if (!m_impl->initialized) return Vec3(0.0f);
-    auto it = m_impl->entityToBody.find(entity.Pack());
-    if (it == m_impl->entityToBody.end()) return Vec3(0.0f);
-    return FromJphVec(m_impl->BodyIface().GetAngularVelocity(it->second));
+    const JPH::BodyID bid = FindRigidOrVehicleBody(m_impl->entityToBody, m_impl->vehicles, entity);
+    if (bid.IsInvalid()) return Vec3(0.0f);
+    return FromJphVec(m_impl->BodyIface().GetAngularVelocity(bid));
 }
 
 bool PhysicsWorld::TeleportBody(World& world, Entity entity, const Vec3& position, const Quat& rotation) {
     if (!m_impl->initialized || !world.IsAlive(entity)) return false;
-    if (auto* tf = world.GetComponent<TransformComponent>(entity)) {
-        tf->position = position;
-        tf->rotation = glm::normalize(rotation);
-        tf->dirty = true;
+    const Quat normRot = (glm::length2(rotation) > 1e-8f) ? glm::normalize(rotation) : Quat(1.0f, 0.0f, 0.0f, 0.0f);
+    if (auto cit = m_impl->characters.find(entity.Pack()); cit != m_impl->characters.end()) {
+        if (auto* tf = world.GetComponent<TransformComponent>(entity)) {
+            const Entity parent = world.GetParent(entity);
+            if (parent.IsNull()) {
+                tf->rotation = normRot;
+            } else {
+                const Mat4 pw = TransformSystem::ComputeWorldMatrix(world, parent);
+                Vec3 pPos{0.0f}, pScale{1.0f};
+                Quat pRot{1.0f, 0.0f, 0.0f, 0.0f};
+                TransformSystem::DecomposeMatrix(pw, pPos, pRot, pScale);
+                tf->rotation = glm::normalize(glm::inverse(pRot) * normRot);
+            }
+            tf->InvalidateLocalCache();
+        }
+        return TeleportCharacter(world, entity, position);
     }
-    auto it = m_impl->entityToBody.find(entity.Pack());
-    if (it == m_impl->entityToBody.end()) return false;
-    m_impl->BodyIface().SetPositionAndRotation(it->second, ToJph(position), ToJph(rotation), JPH::EActivation::Activate);
+
+    if (auto* tf = world.GetComponent<TransformComponent>(entity)) {
+        const Entity parent = world.GetParent(entity);
+        if (parent.IsNull()) {
+            tf->position = position;
+            tf->rotation = normRot;
+        } else {
+            const Mat4 pw = TransformSystem::ComputeWorldMatrix(world, parent);
+            tf->position = Vec3(glm::inverse(pw) * Vec4(position, 1.0f));
+            Vec3 pPos{0.0f}, pScale{1.0f};
+            Quat pRot{1.0f, 0.0f, 0.0f, 0.0f};
+            TransformSystem::DecomposeMatrix(pw, pPos, pRot, pScale);
+            tf->rotation = glm::normalize(glm::inverse(pRot) * normRot);
+        }
+        tf->InvalidateLocalCache();
+    }
+
+    const JPH::BodyID bid = FindRigidOrVehicleBody(m_impl->entityToBody, m_impl->vehicles, entity);
+    if (bid.IsInvalid()) return false;
+    Vec3 bodyPos = position;
+    if (auto stIt = m_impl->bodyStates.find(entity.Pack()); stIt != m_impl->bodyStates.end()) {
+        bodyPos += normRot * stIt->second.centerOffset;
+    } else if (const auto* col = world.GetComponent<ColliderComponent>(entity)) {
+        bodyPos += normRot * col->centerOffset;
+    }
+    m_impl->BodyIface().SetPositionAndRotation(bid, ToJph(bodyPos), ToJph(normRot), JPH::EActivation::Activate);
     return true;
 }
 
@@ -1712,6 +1974,7 @@ std::shared_ptr<void> PhysicsWorld::BuildHeightFieldShapeOpaque(
     const Vec3& scale
 ) {
     if (!worldSpaceHeights || sampleCount < 16) return nullptr;
+    auto pin = std::make_shared<JoltGlobalsPin>();
     JPH::HeightFieldShapeSettings hfs(worldSpaceHeights, JPH::Vec3(0.0f, 0.0f, 0.0f), ToJphVec(scale), sampleCount);
     hfs.mBlockSize = 4;
     auto res = hfs.Create();
@@ -1719,7 +1982,10 @@ std::shared_ptr<void> PhysicsWorld::BuildHeightFieldShapeOpaque(
         VIPTERRA_LOG_ERROR("Physics", "Failed to bake Jolt HeightFieldShape async: ", res.GetError().c_str());
         return nullptr;
     }
-    return std::make_shared<JPH::ShapeRefC>(res.Get());
+    auto wrapper = std::make_shared<OpaqueJoltShape>();
+    wrapper->joltPin = std::move(pin);
+    wrapper->shape = res.Get();
+    return wrapper;
 }
 
 bool PhysicsWorld::SetEntityHeightFieldShape(
@@ -1729,9 +1995,9 @@ bool PhysicsWorld::SetEntityHeightFieldShape(
     std::uint16_t collisionLayer,
     std::uint16_t collisionMask
 ) {
-    if (!m_impl->initialized || !opaqueShape) return false;
-    const auto* shapePtr = static_cast<const JPH::ShapeRefC*>(opaqueShape.get());
-    if (!shapePtr || !(*shapePtr)) return false;
+    if (!m_impl->initialized || entity.IsNull() || !opaqueShape) return false;
+    const auto wrapper = std::static_pointer_cast<OpaqueJoltShape>(opaqueShape);
+    if (!wrapper || !wrapper->shape) return false;
 
     auto& bi = m_impl->BodyIface();
     const std::uint64_t packed = entity.Pack();
@@ -1744,9 +2010,10 @@ bool PhysicsWorld::SetEntityHeightFieldShape(
         m_impl->entityToBody.erase(it);
     }
     m_impl->bodyStates.erase(packed);
+    m_impl->customCompoundEntities.erase(packed);
 
     JPH::BodyCreationSettings bcs(
-        *shapePtr, ToJph(originOffset), JPH::Quat::sIdentity(),
+        wrapper->shape, ToJph(originOffset), JPH::Quat::sIdentity(),
         JPH::EMotionType::Static, Layers::NON_MOVING
     );
     bcs.mFriction = 0.85f;
@@ -1778,6 +2045,7 @@ bool PhysicsWorld::SetEntityHeightField(
 
 std::shared_ptr<void> PhysicsWorld::BuildCompoundMeshShapeOpaque(const std::vector<CollisionSectionData>& sections) {
     if (sections.empty()) return nullptr;
+    auto pin = std::make_shared<JoltGlobalsPin>();
     std::vector<JPH::ShapeRefC> subShapes;
     subShapes.reserve(sections.size());
 
@@ -1809,6 +2077,7 @@ std::shared_ptr<void> PhysicsWorld::BuildCompoundMeshShapeOpaque(const std::vect
 
     if (subShapes.empty()) return nullptr;
     auto wrapper = std::make_shared<OpaqueJoltShape>();
+    wrapper->joltPin = std::move(pin);
     if (subShapes.size() == 1) {
         wrapper->shape = subShapes[0];
         return wrapper;
@@ -1846,6 +2115,7 @@ bool PhysicsWorld::SetEntityCompoundShape(
         m_impl->entityToBody.erase(it);
     }
     m_impl->bodyStates.erase(packed);
+    m_impl->customCompoundEntities.erase(packed);
 
     auto wrapper = std::static_pointer_cast<OpaqueJoltShape>(opaqueShape);
     if (!wrapper || !wrapper->shape) {
@@ -1863,6 +2133,7 @@ bool PhysicsWorld::SetEntityCompoundShape(
     const JPH::BodyID id = body->GetID();
     bi.AddBody(id, JPH::EActivation::DontActivate);
     m_impl->entityToBody[packed] = id;
+    m_impl->customCompoundEntities.insert(packed);
     m_impl->RegisterSlot(id, BodySlot{
         packed, id.GetSequenceNumber(), collisionLayer, collisionMask, false, true, "Voxel"
     });
@@ -1889,9 +2160,15 @@ bool PhysicsWorld::SetCharacterMovementMode(World& world, Entity entity, Charact
     cc->movementMode = mode;
     if (mode == CharacterMovementMode::Swimming) {
         cc->isInWater = true;
+        cc->fallDistance = 0.0f;
         SetCharacterStance(world, entity, CharacterStance::Swimming);
     } else if (cc->stance == CharacterStance::Swimming) {
-        SetCharacterStance(world, entity, CharacterStance::Standing);
+        cc->isInWater = false;
+        if (!SetCharacterStance(world, entity, CharacterStance::Standing)) {
+            if (!SetCharacterStance(world, entity, CharacterStance::Crouching)) {
+                SetCharacterStance(world, entity, CharacterStance::Prone);
+            }
+        }
     }
     return true;
 }
@@ -1901,9 +2178,6 @@ bool PhysicsWorld::ApplyCharacterKnockback(World& world, Entity entity, const Ve
     auto* cc = world.GetComponent<CharacterControllerComponent>(entity);
     if (!cc) return false;
     cc->knockbackVelocity += velocity;
-    if (velocity.y > 0.1f) {
-        cc->verticalVelocity = std::max(cc->verticalVelocity, velocity.y);
-    }
     return true;
 }
 
@@ -2186,6 +2460,8 @@ std::vector<Entity> PhysicsWorld::OverlapCone(
             bid = it->second;
         } else if (auto cit = m_impl->characters.find(e.Pack()); cit != m_impl->characters.end() && cit->second.virtualChar) {
             bid = cit->second.virtualChar->GetInnerBodyID();
+        } else if (auto vit = m_impl->vehicles.find(e.Pack()); vit != m_impl->vehicles.end()) {
+            bid = vit->second.chassisBodyId;
         }
         if (bid.IsInvalid()) continue;
         if (const JPH::Body* b = bi.TryGetBody(bid)) {
@@ -2201,7 +2477,9 @@ std::vector<Entity> PhysicsWorld::OverlapCone(
 }
 
 bool PhysicsWorld::HasBody(Entity entity) const {
-    return m_impl->entityToBody.find(entity.Pack()) != m_impl->entityToBody.end();
+    const std::uint64_t packed = entity.Pack();
+    return m_impl->entityToBody.find(packed) != m_impl->entityToBody.end() ||
+           m_impl->vehicles.find(packed) != m_impl->vehicles.end();
 }
 
 std::size_t PhysicsWorld::GetBodyCount() const {

@@ -29,10 +29,12 @@
 #include "vipterra/voxel/VoxelWorld.h"
 #include "vipterra/world/WorldStreamer.h"
 
+#include <nlohmann/json.hpp>
 #include <sol/sol.hpp>
 #include <algorithm>
 #include <cmath>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace vipterra {
 
@@ -71,6 +73,7 @@ struct ScriptEngine::Impl {
     };
 
     std::unordered_map<std::uint64_t, ScriptInstance> instances;
+    std::unordered_map<std::uint64_t, std::uint64_t> failedScriptHashes;
     std::vector<std::uint64_t> updateKeys;
     std::vector<std::uint64_t> fixedUpdateKeys;
     std::vector<std::uint64_t> iterScratch;
@@ -121,12 +124,27 @@ struct ScriptEngine::Impl {
         hookListsDirty = false;
     }
 
-    bool CallCachedFn(ScriptInstance& inst, const sol::protected_function& fn, const char* hookName,
-                      ScriptEngine& owner, sol::object arg1 = sol::nil) {
-        if (!fn.valid()) return true;
-        sol::protected_function_result res = (arg1.valid() && arg1 != sol::nil)
-            ? fn(inst.self, arg1)
-            : fn(inst.self);
+    std::string SafeToString(const sol::object& obj) {
+        if (!obj.valid() || obj == sol::lua_nil) return {};
+        sol::object tsObj = lua["tostring"];
+        if (!tsObj.is<sol::protected_function>()) return {};
+        sol::protected_function ts = tsObj.as<sol::protected_function>();
+        sol::protected_function_result r = ts(obj);
+        if (r.valid() && r.get_type() == sol::type::string) {
+            return r.get<std::string>();
+        }
+        return {};
+    }
+
+    // 调用前按值拷贝函数句柄与 self 表，防止脚本回调内销毁实体或重置 instances 导致悬垂 UAF
+    bool CallCachedFn(const ScriptInstance& inst, const sol::protected_function& fn, const char* hookName,
+                      ScriptEngine& owner, sol::object arg1 = sol::lua_nil) {
+        if (!fn.valid() || !inst.self.valid()) return true;
+        sol::protected_function fnCopy = fn;
+        sol::table selfCopy = inst.self;
+        sol::protected_function_result res = (arg1.valid() && arg1 != sol::lua_nil)
+            ? fnCopy(selfCopy, arg1)
+            : fnCopy(selfCopy);
         if (!res.valid()) {
             sol::error err = res;
             owner.m_lastError = err.what();
@@ -137,14 +155,15 @@ struct ScriptEngine::Impl {
         return true;
     }
 
-    bool CallDynamicHook(ScriptInstance& inst, const char* hookName, ScriptEngine& owner) {
+    bool CallDynamicHook(const ScriptInstance& inst, const char* hookName, ScriptEngine& owner) {
         if (!inst.self.valid()) return false;
-        sol::object fnObj = inst.self[hookName];
+        sol::table selfCopy = inst.self;
+        sol::object fnObj = selfCopy[hookName];
         if (!fnObj.is<sol::protected_function>()) return true;
         return CallCachedFn(inst, fnObj.as<sol::protected_function>(), hookName, owner);
     }
 
-    bool CallPhysicsHook(ScriptInstance& inst, PhysicsEventType type, ScriptEngine& owner,
+    bool CallPhysicsHook(const ScriptInstance& inst, PhysicsEventType type, ScriptEngine& owner,
                          Entity other, const Vec3& point, const Vec3& normal) {
         const sol::protected_function* fn = nullptr;
         const char* hookName = nullptr;
@@ -154,8 +173,10 @@ struct ScriptEngine::Impl {
             case PhysicsEventType::TriggerEnter:   fn = &inst.fnTriggerEnter;   hookName = "on_trigger_enter"; break;
             case PhysicsEventType::TriggerExit:    fn = &inst.fnTriggerExit;    hookName = "on_trigger_exit"; break;
         }
-        if (!fn || !fn->valid()) return true;
-        sol::protected_function_result res = (*fn)(inst.self, other, point, normal);
+        if (!fn || !fn->valid() || !inst.self.valid()) return true;
+        sol::protected_function fnCopy = *fn;
+        sol::table selfCopy = inst.self;
+        sol::protected_function_result res = fnCopy(selfCopy, other, point, normal);
         if (!res.valid()) {
             sol::error err = res;
             owner.m_lastError = err.what();
@@ -164,6 +185,27 @@ struct ScriptEngine::Impl {
             return false;
         }
         return true;
+    }
+
+    void NotifySubtreeDestroyed(ScriptEngine& owner, Entity root) {
+        World* w = owner.m_ctx.world;
+        if (!w || !w->IsAlive(root)) return;
+        std::vector<Entity> stack{root};
+        std::vector<Entity> order;
+        while (!stack.empty()) {
+            Entity cur = stack.back();
+            stack.pop_back();
+            if (!w->IsAlive(cur)) continue;
+            order.push_back(cur);
+            for (Entity child : w->GetChildrenRaw(cur)) {
+                stack.push_back(child);
+            }
+        }
+        for (auto it = order.rbegin(); it != order.rend(); ++it) {
+            if (owner.m_ctx.world && owner.m_ctx.world->IsAlive(*it)) {
+                owner.NotifyEntityDestroyed(*it);
+            }
+        }
     }
 };
 
@@ -183,6 +225,35 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
         sol::lib::os,
         sol::lib::utf8
     );
+
+    // 沙盒加固：剔除系统命令执行与任意文件写入/删除原语；保留只读时间函数与 os.getenv（兼容 MiniCraft 截图目录变量）
+    if (sol::object osObj = lua["os"]; osObj.is<sol::table>()) {
+        sol::table osTbl = osObj.as<sol::table>();
+        for (const char* banned : {"execute", "remove", "rename", "exit", "tmpname", "setlocale"}) {
+            osTbl[banned] = sol::lua_nil;
+        }
+    }
+    lua["dofile"] = sol::lua_nil;
+    lua["loadfile"] = sol::lua_nil;
+    if (sol::object origLoadObj = lua["load"]; origLoadObj.is<sol::protected_function>()) {
+        sol::protected_function origLoad = origLoadObj.as<sol::protected_function>();
+        lua.set_function("load", [origLoad](sol::object chunk, sol::optional<std::string> chunkname,
+                                            sol::optional<std::string> /*mode*/, sol::optional<sol::object> env) -> sol::variadic_results {
+            sol::variadic_results out;
+            if (!chunk.is<std::string>()) {
+                out.push_back(sol::make_object(origLoad.lua_state(), sol::lua_nil));
+                out.push_back(sol::make_object(origLoad.lua_state(), "sandbox: only text chunks are allowed"));
+                return out;
+            }
+            sol::protected_function_result r = env.has_value()
+                ? origLoad(chunk, chunkname.value_or("=(load)"), std::string("t"), *env)
+                : origLoad(chunk, chunkname.value_or("=(load)"), std::string("t"));
+            for (auto it = r.begin(); it != r.end(); ++it) {
+                out.push_back(sol::object(*it));
+            }
+            return out;
+        });
+    }
 
     // -------------------------------------------------------------------------
     // 1. Math 模块（Vec2 / Vec3 / Vec4 / Quat 完整运算元方法与安全归一化/除法）
@@ -306,6 +377,9 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
                  "Crouching", CharacterStance::Crouching, "Prone", CharacterStance::Prone,
                  "Swimming", CharacterStance::Swimming);
     lua.new_enum("CharacterMovementMode", "Walking", CharacterMovementMode::Walking,
+                 "Climbing", CharacterMovementMode::Climbing, "Gliding", CharacterMovementMode::Gliding,
+                 "Swimming", CharacterMovementMode::Swimming, "Flying", CharacterMovementMode::Flying);
+    lua.new_enum("MovementMode", "Walking", CharacterMovementMode::Walking,
                  "Climbing", CharacterMovementMode::Climbing, "Gliding", CharacterMovementMode::Gliding,
                  "Swimming", CharacterMovementMode::Swimming, "Flying", CharacterMovementMode::Flying);
     lua.new_enum("ShadingModel", "PBR", ShadingModel::PBR, "Toon", ShadingModel::Toon,
@@ -463,6 +537,7 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
         "clip_path", &AudioSourceComponent::clipPath,
         "volume", &AudioSourceComponent::volume,
         "pitch", &AudioSourceComponent::pitch,
+        "rolloff_factor", &AudioSourceComponent::rolloffFactor,
         "loop", &AudioSourceComponent::loop,
         "spatial_3d", &AudioSourceComponent::spatial3D,
         "is_playing", &AudioSourceComponent::isPlaying,
@@ -497,49 +572,136 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
         },
         "destroy", [this](const Entity& e) {
             if (m_ctx.world && m_ctx.world->IsAlive(e)) {
-                NotifyEntityDestroyed(e);
+                m_impl->NotifySubtreeDestroyed(*this, e);
                 m_ctx.world->DestroyEntity(e, true);
             }
         },
         // Transform
-        "get_transform", [worldPtr](const Entity& e) -> TransformComponent* { return worldPtr() ? worldPtr()->GetComponent<TransformComponent>(e) : nullptr; },
+        "get_transform", [worldPtr](const Entity& e) -> TransformComponent* {
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? w->GetComponent<TransformComponent>(e) : nullptr;
+        },
         // Tag
-        "get_tag", [worldPtr](const Entity& e) -> TagComponent* { return worldPtr() ? worldPtr()->GetComponent<TagComponent>(e) : nullptr; },
+        "get_tag", [worldPtr](const Entity& e) -> TagComponent* {
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? w->GetComponent<TagComponent>(e) : nullptr;
+        },
         // Camera
-        "add_camera", [worldPtr](const Entity& e) -> CameraComponent& { return worldPtr()->GetOrAddComponent<CameraComponent>(e); },
-        "get_camera", [worldPtr](const Entity& e) -> CameraComponent* { return worldPtr()->GetComponent<CameraComponent>(e); },
-        "has_camera", [worldPtr](const Entity& e) { return worldPtr()->HasComponent<CameraComponent>(e); },
-        "remove_camera", [worldPtr](const Entity& e) { worldPtr()->RemoveComponent<CameraComponent>(e); },
+        "add_camera", [worldPtr](const Entity& e) -> CameraComponent* {
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? &w->GetOrAddComponent<CameraComponent>(e) : nullptr;
+        },
+        "get_camera", [worldPtr](const Entity& e) -> CameraComponent* {
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? w->GetComponent<CameraComponent>(e) : nullptr;
+        },
+        "has_camera", [worldPtr](const Entity& e) {
+            auto* w = worldPtr();
+            return w && w->IsAlive(e) && w->HasComponent<CameraComponent>(e);
+        },
+        "remove_camera", [worldPtr](const Entity& e) {
+            auto* w = worldPtr();
+            if (w && w->IsAlive(e)) w->RemoveComponent<CameraComponent>(e);
+        },
         // MeshRenderer
-        "add_mesh_renderer", [worldPtr](const Entity& e) -> MeshRendererComponent& { return worldPtr()->GetOrAddComponent<MeshRendererComponent>(e); },
-        "get_mesh_renderer", [worldPtr](const Entity& e) -> MeshRendererComponent* { return worldPtr()->GetComponent<MeshRendererComponent>(e); },
-        "has_mesh_renderer", [worldPtr](const Entity& e) { return worldPtr()->HasComponent<MeshRendererComponent>(e); },
-        "remove_mesh_renderer", [worldPtr](const Entity& e) { worldPtr()->RemoveComponent<MeshRendererComponent>(e); },
+        "add_mesh_renderer", [worldPtr](const Entity& e) -> MeshRendererComponent* {
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? &w->GetOrAddComponent<MeshRendererComponent>(e) : nullptr;
+        },
+        "get_mesh_renderer", [worldPtr](const Entity& e) -> MeshRendererComponent* {
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? w->GetComponent<MeshRendererComponent>(e) : nullptr;
+        },
+        "has_mesh_renderer", [worldPtr](const Entity& e) {
+            auto* w = worldPtr();
+            return w && w->IsAlive(e) && w->HasComponent<MeshRendererComponent>(e);
+        },
+        "remove_mesh_renderer", [worldPtr](const Entity& e) {
+            auto* w = worldPtr();
+            if (w && w->IsAlive(e)) w->RemoveComponent<MeshRendererComponent>(e);
+        },
         // Light
-        "add_light", [worldPtr](const Entity& e) -> LightComponent& { return worldPtr()->GetOrAddComponent<LightComponent>(e); },
-        "get_light", [worldPtr](const Entity& e) -> LightComponent* { return worldPtr()->GetComponent<LightComponent>(e); },
-        "has_light", [worldPtr](const Entity& e) { return worldPtr()->HasComponent<LightComponent>(e); },
-        "remove_light", [worldPtr](const Entity& e) { worldPtr()->RemoveComponent<LightComponent>(e); },
+        "add_light", [worldPtr](const Entity& e) -> LightComponent* {
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? &w->GetOrAddComponent<LightComponent>(e) : nullptr;
+        },
+        "get_light", [worldPtr](const Entity& e) -> LightComponent* {
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? w->GetComponent<LightComponent>(e) : nullptr;
+        },
+        "has_light", [worldPtr](const Entity& e) {
+            auto* w = worldPtr();
+            return w && w->IsAlive(e) && w->HasComponent<LightComponent>(e);
+        },
+        "remove_light", [worldPtr](const Entity& e) {
+            auto* w = worldPtr();
+            if (w && w->IsAlive(e)) w->RemoveComponent<LightComponent>(e);
+        },
         // Environment
-        "add_environment", [worldPtr](const Entity& e) -> EnvironmentComponent& { return worldPtr()->GetOrAddComponent<EnvironmentComponent>(e); },
-        "get_environment", [worldPtr](const Entity& e) -> EnvironmentComponent* { return worldPtr()->GetComponent<EnvironmentComponent>(e); },
+        "add_environment", [worldPtr](const Entity& e) -> EnvironmentComponent* {
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? &w->GetOrAddComponent<EnvironmentComponent>(e) : nullptr;
+        },
+        "get_environment", [worldPtr](const Entity& e) -> EnvironmentComponent* {
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? w->GetComponent<EnvironmentComponent>(e) : nullptr;
+        },
         // RigidBody
-        "add_rigidbody", [worldPtr](const Entity& e) -> RigidBodyComponent& { return worldPtr()->GetOrAddComponent<RigidBodyComponent>(e); },
-        "get_rigidbody", [worldPtr](const Entity& e) -> RigidBodyComponent* { return worldPtr()->GetComponent<RigidBodyComponent>(e); },
-        "has_rigidbody", [worldPtr](const Entity& e) { return worldPtr()->HasComponent<RigidBodyComponent>(e); },
-        "remove_rigidbody", [worldPtr](const Entity& e) { worldPtr()->RemoveComponent<RigidBodyComponent>(e); },
+        "add_rigidbody", [worldPtr](const Entity& e) -> RigidBodyComponent* {
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? &w->GetOrAddComponent<RigidBodyComponent>(e) : nullptr;
+        },
+        "get_rigidbody", [worldPtr](const Entity& e) -> RigidBodyComponent* {
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? w->GetComponent<RigidBodyComponent>(e) : nullptr;
+        },
+        "has_rigidbody", [worldPtr](const Entity& e) {
+            auto* w = worldPtr();
+            return w && w->IsAlive(e) && w->HasComponent<RigidBodyComponent>(e);
+        },
+        "remove_rigidbody", [worldPtr](const Entity& e) {
+            auto* w = worldPtr();
+            if (w && w->IsAlive(e)) w->RemoveComponent<RigidBodyComponent>(e);
+        },
         // Collider
-        "add_collider", [worldPtr](const Entity& e) -> ColliderComponent& { return worldPtr()->GetOrAddComponent<ColliderComponent>(e); },
-        "get_collider", [worldPtr](const Entity& e) -> ColliderComponent* { return worldPtr()->GetComponent<ColliderComponent>(e); },
-        "has_collider", [worldPtr](const Entity& e) { return worldPtr()->HasComponent<ColliderComponent>(e); },
-        "remove_collider", [worldPtr](const Entity& e) { worldPtr()->RemoveComponent<ColliderComponent>(e); },
+        "add_collider", [worldPtr](const Entity& e) -> ColliderComponent* {
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? &w->GetOrAddComponent<ColliderComponent>(e) : nullptr;
+        },
+        "get_collider", [worldPtr](const Entity& e) -> ColliderComponent* {
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? w->GetComponent<ColliderComponent>(e) : nullptr;
+        },
+        "has_collider", [worldPtr](const Entity& e) {
+            auto* w = worldPtr();
+            return w && w->IsAlive(e) && w->HasComponent<ColliderComponent>(e);
+        },
+        "remove_collider", [worldPtr](const Entity& e) {
+            auto* w = worldPtr();
+            if (w && w->IsAlive(e)) w->RemoveComponent<ColliderComponent>(e);
+        },
         // AudioSource / AudioListener
-        "add_audio_source", [worldPtr](const Entity& e) -> AudioSourceComponent& { return worldPtr()->GetOrAddComponent<AudioSourceComponent>(e); },
-        "get_audio_source", [worldPtr](const Entity& e) -> AudioSourceComponent* { return worldPtr()->GetComponent<AudioSourceComponent>(e); },
-        "add_audio_listener", [worldPtr](const Entity& e) -> AudioListenerComponent& { return worldPtr()->GetOrAddComponent<AudioListenerComponent>(e); },
+        "add_audio_source", [worldPtr](const Entity& e) -> AudioSourceComponent* {
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? &w->GetOrAddComponent<AudioSourceComponent>(e) : nullptr;
+        },
+        "get_audio_source", [worldPtr](const Entity& e) -> AudioSourceComponent* {
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? w->GetComponent<AudioSourceComponent>(e) : nullptr;
+        },
+        "add_audio_listener", [worldPtr](const Entity& e) -> AudioListenerComponent* {
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? &w->GetOrAddComponent<AudioListenerComponent>(e) : nullptr;
+        },
         // Script
-        "add_script", [worldPtr](const Entity& e) -> ScriptComponent& { return worldPtr()->GetOrAddComponent<ScriptComponent>(e); },
-        "get_script", [worldPtr](const Entity& e) -> ScriptComponent* { return worldPtr()->GetComponent<ScriptComponent>(e); },
+        "add_script", [worldPtr](const Entity& e) -> ScriptComponent* {
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? &w->GetOrAddComponent<ScriptComponent>(e) : nullptr;
+        },
+        "get_script", [worldPtr](const Entity& e) -> ScriptComponent* {
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? w->GetComponent<ScriptComponent>(e) : nullptr;
+        },
         // Animator & BoneAttachment
         "play_anim", [worldPtr](const Entity& e, const std::string& clip, sol::optional<bool> loop, sol::optional<float> speed) {
             auto* w = worldPtr();
@@ -572,7 +734,7 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
         },
         "set_morph_weight", [worldPtr](const Entity& e, std::size_t idx, float weight) {
             auto* w = worldPtr();
-            if (!w || !w->IsAlive(e)) return false;
+            if (!w || !w->IsAlive(e) || idx >= 256u) return false;
             auto* ac = w->GetComponent<AnimatorComponent>(e);
             if (!ac) return false;
             if (ac->morphWeights.size() <= idx) ac->morphWeights.resize(idx + 1, 0.0f);
@@ -614,8 +776,9 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
             const auto* ac = w->GetComponent<AnimatorComponent>(e);
             return ac ? ac->firedEvents : std::vector<std::string>{};
         },
-        "add_attribute_set", [worldPtr](const Entity& e) -> AttributeSetComponent& {
-            return worldPtr()->GetOrAddComponent<AttributeSetComponent>(e);
+        "add_attribute_set", [worldPtr](const Entity& e) -> AttributeSetComponent* {
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? &w->GetOrAddComponent<AttributeSetComponent>(e) : nullptr;
         },
         "set_attr_base", [worldPtr](const Entity& e, const std::string& name, float val) {
             if (auto* w = worldPtr(); w && w->IsAlive(e)) {
@@ -632,20 +795,24 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
         },
         "add_inventory", [worldPtr](const Entity& e, std::size_t slots) {
             if (auto* w = worldPtr(); w && w->IsAlive(e)) {
-                w->GetOrAddComponent<InventoryComponent>(e).Resize(slots);
+                w->GetOrAddComponent<InventoryComponent>(e).Resize(std::min<std::size_t>(slots, 1024u));
             }
         },
-        "add_character_controller", [worldPtr](const Entity& e) -> CharacterControllerComponent& {
-            return worldPtr()->GetOrAddComponent<CharacterControllerComponent>(e);
+        "add_character_controller", [worldPtr](const Entity& e) -> CharacterControllerComponent* {
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? &w->GetOrAddComponent<CharacterControllerComponent>(e) : nullptr;
         },
         "get_character_controller", [worldPtr](const Entity& e) -> CharacterControllerComponent* {
-            return worldPtr() ? worldPtr()->GetComponent<CharacterControllerComponent>(e) : nullptr;
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? w->GetComponent<CharacterControllerComponent>(e) : nullptr;
         },
-        "add_particle_emitter", [worldPtr](const Entity& e) -> ParticleEmitterComponent& {
-            return worldPtr()->GetOrAddComponent<ParticleEmitterComponent>(e);
+        "add_particle_emitter", [worldPtr](const Entity& e) -> ParticleEmitterComponent* {
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? &w->GetOrAddComponent<ParticleEmitterComponent>(e) : nullptr;
         },
         "get_particle_emitter", [worldPtr](const Entity& e) -> ParticleEmitterComponent* {
-            return worldPtr() ? worldPtr()->GetComponent<ParticleEmitterComponent>(e) : nullptr;
+            auto* w = worldPtr();
+            return (w && w->IsAlive(e)) ? w->GetComponent<ParticleEmitterComponent>(e) : nullptr;
         },
         "add_trail", [worldPtr](const Entity& e, float width, float lifetime, const Vec4& startCol, const Vec4& endCol) {
             if (auto* w = worldPtr(); w && w->IsAlive(e)) {
@@ -673,7 +840,7 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
     };
     worldMod["destroy_entity"] = [this](Entity e) {
         if (m_ctx.world && m_ctx.world->IsAlive(e)) {
-            NotifyEntityDestroyed(e);
+            m_impl->NotifySubtreeDestroyed(*this, e);
             m_ctx.world->DestroyEntity(e, true);
         }
     };
@@ -921,9 +1088,12 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
 
         const Mat4 worldMat = TransformSystem::ComputeWorldMatrix(*m_ctx.world, camEnt);
         const Vec3 camPos(worldMat[3]);
-        const Vec3 camRight = glm::normalize(Mat3(worldMat) * Vec3(1.0f, 0.0f, 0.0f));
-        const Vec3 camUp    = glm::normalize(Mat3(worldMat) * Vec3(0.0f, 1.0f, 0.0f));
-        const Vec3 camFwd   = glm::normalize(Mat3(worldMat) * Vec3(0.0f, 0.0f, -1.0f));
+        const Vec3 rawRight = Mat3(worldMat) * Vec3(1.0f, 0.0f, 0.0f);
+        const Vec3 rawUp    = Mat3(worldMat) * Vec3(0.0f, 1.0f, 0.0f);
+        const Vec3 rawFwd   = Mat3(worldMat) * Vec3(0.0f, 0.0f, -1.0f);
+        const Vec3 camRight = glm::length2(rawRight) > 1e-8f ? glm::normalize(rawRight) : Vec3(1.0f, 0.0f, 0.0f);
+        const Vec3 camUp    = glm::length2(rawUp)    > 1e-8f ? glm::normalize(rawUp)    : Vec3(0.0f, 1.0f, 0.0f);
+        const Vec3 camFwd   = glm::length2(rawFwd)   > 1e-8f ? glm::normalize(rawFwd)   : Vec3(0.0f, 0.0f, -1.0f);
 
         if (cam->projectionType == ProjectionType::Orthographic) {
             const float halfH = cam->orthoSize * 0.5f;
@@ -932,8 +1102,9 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
             tbl["direction"] = camFwd;
         } else {
             const float tanHalfFov = std::tan(glm::radians(cam->fovDegrees) * 0.5f);
+            const Vec3 rawRay = camFwd + camRight * (ndcX * tanHalfFov * aspect) + camUp * (ndcY * tanHalfFov);
             tbl["origin"] = camPos;
-            tbl["direction"] = glm::normalize(camFwd + camRight * (ndcX * tanHalfFov * aspect) + camUp * (ndcY * tanHalfFov));
+            tbl["direction"] = glm::length2(rawRay) > 1e-8f ? glm::normalize(rawRay) : camFwd;
         }
         return tbl;
     };
@@ -1305,6 +1476,7 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
         pd.muzzleSpeed = speed;
         pd.airDrag = 0.01f;
         pd.isExplosive = true;
+        pd.fuseExplodeOnTimeout = true;
         pd.maxBounces = 2;
         pd.explosionRadius = radius;
         pd.explosionImpulse = 120.0f;
@@ -1411,7 +1583,9 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
         float w = 1280.0f, h = 720.0f;
         if (m_ctx.ui) { w = m_ctx.ui->GetScreenWidth(); h = m_ctx.ui->GetScreenHeight(); }
         const float aspect = std::max(0.01f, w / std::max(1.0f, h));
-        const Mat4 view = glm::inverse(TransformSystem::ComputeWorldMatrix(*m_ctx.world, camEnt));
+        const Mat4 camWorld = TransformSystem::ComputeWorldMatrix(*m_ctx.world, camEnt);
+        if (std::fabs(glm::determinant(camWorld)) < 1e-6f) return res;
+        const Mat4 view = glm::inverse(camWorld);
         const Mat4 proj = (cam->projectionType == ProjectionType::Perspective)
             ? SceneRenderer::BuildVulkanPerspective(cam->fovDegrees, aspect, cam->nearPlane, cam->farPlane)
             : SceneRenderer::BuildVulkanOrtho(-cam->orthoSize * 0.5f * aspect, cam->orthoSize * 0.5f * aspect,
@@ -1501,13 +1675,70 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
         if (speed.has_value()) nav.moveSpeed = *speed;
         return nav.hasPath;
     };
+    navMod["set_nav_target"] = [this](Entity e, const Vec3& targetPos, sol::optional<float> speed) {
+        if (!m_ctx.world || !m_ctx.world->IsAlive(e)) return false;
+        auto& nav = m_ctx.world->GetOrAddComponent<NavAgentComponent>(e);
+        if (speed.has_value()) nav.moveSpeed = *speed;
+        nav.autoMove = true;
+        nav.waypoints.clear();
+        if (m_ctx.voxels && m_ctx.voxels->GetChunkCount() > 0) {
+            Vec3 curPos(0.0f);
+            if (const auto* tf = m_ctx.world->GetComponent<TransformComponent>(e)) {
+                curPos = tf->dirty ? Vec3(TransformSystem::ComputeWorldMatrix(*m_ctx.world, e)[3]) : tf->GetWorldPosition();
+            }
+            const glm::dvec3 off = m_ctx.voxels->GetWorldOriginOffsetD();
+            const IVec3 sCell(
+                static_cast<int>(std::floor(static_cast<double>(curPos.x) + off.x)),
+                static_cast<int>(std::floor(static_cast<double>(curPos.y) + off.y)),
+                static_cast<int>(std::floor(static_cast<double>(curPos.z) + off.z))
+            );
+            const IVec3 gCell(
+                static_cast<int>(std::floor(static_cast<double>(targetPos.x) + off.x)),
+                static_cast<int>(std::floor(static_cast<double>(targetPos.y) + off.y)),
+                static_cast<int>(std::floor(static_cast<double>(targetPos.z) + off.z))
+            );
+            nav.waypoints = NavigationSystem::FindVoxelPath(*m_ctx.voxels, sCell, gCell);
+        }
+        if (nav.waypoints.empty()) {
+            nav.waypoints.push_back(targetPos);
+        }
+        nav.currentWaypoint = 0;
+        nav.hasPath = !nav.waypoints.empty();
+        nav.pathPending = false;
+        return nav.hasPath;
+    };
+    navMod["stop_agent"] = [this](Entity e) {
+        if (!m_ctx.world || !m_ctx.world->IsAlive(e)) return;
+        if (m_ctx.navigation) m_ctx.navigation->CancelPathRequest(e);
+        if (auto* nav = m_ctx.world->GetComponent<NavAgentComponent>(e)) {
+            nav->waypoints.clear();
+            nav->currentWaypoint = 0;
+            nav->hasPath = false;
+            nav->pathPending = false;
+            nav->currentVelocity = Vec3(0.0f);
+        }
+    };
 
     auto aiMod = lua.create_named_table("AI");
     aiMod["register_schedule"] = [this](const std::string& role, float start01, float end01, const std::string& activity) {
-        if (m_ctx.ai) m_ctx.ai->RegisterSchedule(role, {{start01, end01, activity}});
+        if (m_ctx.ai) m_ctx.ai->AppendScheduleEntry(role, {start01, end01, activity});
     };
     aiMod["query_schedule"] = [this](const std::string& role, float time01) {
         return m_ctx.ai ? m_ctx.ai->QueryScheduleActivity(role, time01) : std::string{};
+    };
+    aiMod["set_bb_string"] = [this](Entity e, const std::string& key, const std::string& val) {
+        if (m_ctx.ai && m_ctx.world && m_ctx.world->IsAlive(e)) m_ctx.ai->GetBlackboard(e).Set<std::string>(key, val);
+    };
+    aiMod["set_bb_number"] = [this](Entity e, const std::string& key, float val) {
+        if (m_ctx.ai && m_ctx.world && m_ctx.world->IsAlive(e)) m_ctx.ai->GetBlackboard(e).Set<float>(key, val);
+    };
+    aiMod["get_bb_string"] = [this](Entity e, const std::string& key, sol::optional<std::string> fallback) {
+        if (!m_ctx.ai || !m_ctx.world || !m_ctx.world->IsAlive(e)) return fallback.value_or(std::string{});
+        return m_ctx.ai->GetBlackboard(e).Get<std::string>(key, fallback.value_or(std::string{}));
+    };
+    aiMod["get_bb_number"] = [this](Entity e, const std::string& key, sol::optional<float> fallback) {
+        if (!m_ctx.ai || !m_ctx.world || !m_ctx.world->IsAlive(e)) return fallback.value_or(0.0f);
+        return m_ctx.ai->GetBlackboard(e).Get<float>(key, fallback.value_or(0.0f));
     };
     aiMod["get_primary_target"] = [this](Entity e) {
         if (!m_ctx.world || !m_ctx.world->IsAlive(e)) return Entity::Null();
@@ -1607,6 +1838,78 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
         ResetInstances();
         return SceneSerializer::DeserializeWorld(*m_ctx.world, j).ok;
     };
+    saveMod["save_json"] = [this](const std::string& path, sol::optional<sol::object> valOpt) -> bool {
+        if (!valOpt.has_value() || *valOpt == sol::lua_nil) {
+            return m_ctx.world && SaveSystem::SaveJson(path, 1u, SceneSerializer::SerializeWorld(*m_ctx.world)).ok;
+        }
+        std::function<nlohmann::json(const sol::object&, int)> toJson = [&](const sol::object& obj, int depth) -> nlohmann::json {
+            if (depth > 16 || !obj.valid() || obj == sol::lua_nil) return nullptr;
+            switch (obj.get_type()) {
+                case sol::type::boolean: return obj.as<bool>();
+                case sol::type::number: return obj.as<double>();
+                case sol::type::string: return obj.as<std::string>();
+                case sol::type::table: {
+                    sol::table tbl = obj.as<sol::table>();
+                    const std::size_t n = tbl.size();
+                    bool isArray = (n > 0);
+                    if (isArray) {
+                        for (const auto& kv : tbl) {
+                            if (!kv.first.is<lua_Integer>()) { isArray = false; break; }
+                            const lua_Integer idx = kv.first.as<lua_Integer>();
+                            if (idx < 1 || idx > static_cast<lua_Integer>(n)) { isArray = false; break; }
+                        }
+                    }
+                    if (isArray) {
+                        nlohmann::json arr = nlohmann::json::array();
+                        for (std::size_t i = 1; i <= n; ++i) arr.push_back(toJson(tbl[i], depth + 1));
+                        return arr;
+                    }
+                    nlohmann::json objJson = nlohmann::json::object();
+                    for (const auto& kv : tbl) {
+                        if (kv.first.is<std::string>()) objJson[kv.first.as<std::string>()] = toJson(kv.second, depth + 1);
+                    }
+                    return objJson;
+                }
+                default: return nullptr;
+            }
+        };
+        const sol::object& val = *valOpt;
+        nlohmann::json doc;
+        if (val.is<std::string>()) {
+            try {
+                doc = nlohmann::json::parse(val.as<std::string>());
+            } catch (...) {
+                doc = val.as<std::string>();
+            }
+        } else {
+            doc = toJson(val, 0);
+        }
+        return SaveSystem::SaveJson(path, 1u, doc).ok;
+    };
+    saveMod["load_json"] = [this](const std::string& path) -> sol::object {
+        std::uint32_t ver = 0;
+        nlohmann::json doc;
+        if (!SaveSystem::LoadJson(path, ver, doc).ok) return sol::make_object(m_impl->lua, sol::lua_nil);
+        std::function<sol::object(const nlohmann::json&)> toLua = [&](const nlohmann::json& v) -> sol::object {
+            if (v.is_null()) return sol::make_object(m_impl->lua, sol::lua_nil);
+            if (v.is_boolean()) return sol::make_object(m_impl->lua, v.get<bool>());
+            if (v.is_number()) return sol::make_object(m_impl->lua, v.get<double>());
+            if (v.is_string()) return sol::make_object(m_impl->lua, v.get<std::string>());
+            if (v.is_array()) {
+                sol::table arr = m_impl->lua.create_table();
+                int idx = 1;
+                for (const auto& el : v) arr[idx++] = toLua(el);
+                return arr;
+            }
+            if (v.is_object()) {
+                sol::table objTbl = m_impl->lua.create_table();
+                for (const auto& [k, el] : v.items()) objTbl[k] = toLua(el);
+                return objTbl;
+            }
+            return sol::make_object(m_impl->lua, sol::lua_nil);
+        };
+        return toLua(doc);
+    };
     saveMod["save_voxel_region"] = [this](const std::string& path, int minCx, int minCz, int maxCx, int maxCz) {
         if (!m_ctx.voxels) return false;
         std::vector<IVec2> coords;
@@ -1649,7 +1952,13 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
     streamMod["is_cell_loaded"] = [this](int cx, int cz) {
         return m_ctx.streamer ? m_ctx.streamer->IsCellLoaded(cx, cz) : false;
     };
+    streamMod["bind_prefab"] = [this](int cx, int cz, const std::string& prefabPath) {
+        if (m_ctx.streamer) m_ctx.streamer->BindCellPrefab(cx, cz, prefabPath);
+    };
     streamMod["get_loaded_count"] = [this]() {
+        return m_ctx.streamer ? m_ctx.streamer->GetLoadedCellCount() : 0u;
+    };
+    streamMod["loaded_count"] = [this]() {
         return m_ctx.streamer ? m_ctx.streamer->GetLoadedCellCount() : 0u;
     };
 
@@ -1737,7 +2046,7 @@ bool ScriptEngine::Initialize(const ScriptContext& ctx) {
         if (argsTbl.has_value()) {
             for (const auto& kv : *argsTbl) {
                 if (kv.first.is<std::string>()) {
-                    const std::string valStr = m_impl->lua["tostring"](kv.second).get<std::string>();
+                    const std::string valStr = m_impl->SafeToString(kv.second);
                     args[kv.first.as<std::string>()] = valStr;
                 }
             }
@@ -1763,10 +2072,11 @@ void ScriptEngine::SyncScripts() {
     if (!m_initialized || !m_ctx.world) return;
     auto& world = *m_ctx.world;
 
-    // 清理已销毁或已卸载 ScriptComponent 的脚本实例
+    // 清理已销毁或已卸载/禁用的 ScriptComponent 脚本实例与失败缓存
     for (auto it = m_impl->instances.begin(); it != m_impl->instances.end(); ) {
         const Entity e = Entity::Unpack(it->first);
         if (!world.IsAlive(e) || !world.HasComponent<ScriptComponent>(e)) {
+            m_impl->failedScriptHashes.erase(it->first);
             it = m_impl->instances.erase(it);
             m_impl->hookListsDirty = true;
         } else {
@@ -1790,7 +2100,14 @@ void ScriptEngine::SyncScripts() {
 
             const bool isInline = !sc.inlineSource.empty();
             const std::size_t srcLen = isInline ? sc.inlineSource.size() : 0;
-            const std::uint64_t srcHash = isInline ? FileSystem::HashString64(sc.inlineSource) : 0;
+            const std::uint64_t srcHash = isInline
+                ? FileSystem::HashString64(sc.inlineSource)
+                : FileSystem::HashString64(sc.scriptPath);
+
+            if (auto failIt = m_impl->failedScriptHashes.find(e.Pack());
+                failIt != m_impl->failedScriptHashes.end() && failIt->second == srcHash) {
+                continue;
+            }
 
             const auto instIt = m_impl->instances.find(e.Pack());
             if (instIt != m_impl->instances.end() && instIt->second.created) {
@@ -1807,59 +2124,80 @@ void ScriptEngine::SyncScripts() {
 
         for (Entity e : pendingToLoad) {
             if (!world.IsAlive(e)) continue;
-            auto* sc = world.GetComponent<ScriptComponent>(e);
+            const auto* sc = world.GetComponent<ScriptComponent>(e);
             if (!sc || !sc->enabled) continue;
             if (sc->scriptPath.empty() && sc->inlineSource.empty()) continue;
 
             const bool isInline = !sc->inlineSource.empty();
-            const std::size_t srcLen = isInline ? sc->inlineSource.size() : 0;
-            const std::uint64_t srcHash = isInline ? FileSystem::HashString64(sc->inlineSource) : 0;
-            auto& inst = m_impl->instances[e.Pack()];
+            const std::string inlineCopy = isInline ? sc->inlineSource : std::string{};
+            const std::string pathCopy = isInline ? std::string{} : sc->scriptPath;
+            const std::size_t srcLen = isInline ? inlineCopy.size() : 0;
+            const std::uint64_t srcHash = isInline
+                ? FileSystem::HashString64(inlineCopy)
+                : FileSystem::HashString64(pathCopy);
 
             std::string fileCode;
-            const std::string& codeRef = isInline ? sc->inlineSource : fileCode;
             std::string chunkName = "inline";
             if (!isInline) {
-                const std::string resolved = FileSystem::ResolveAssetPath(sc->scriptPath);
+                const std::string resolved = FileSystem::ResolveAssetPath(pathCopy);
                 if (!FileSystem::ReadTextFile(resolved, fileCode)) {
                     m_lastError = "无法读取脚本文件: " + resolved;
                     ++m_errorCount;
+                    m_impl->failedScriptHashes[e.Pack()] = srcHash;
                     VIPTERRA_LOG_ERROR("Lua", m_lastError);
                     continue;
                 }
                 chunkName = resolved;
             }
 
+            const std::string& codeRef = isInline ? inlineCopy : fileCode;
             sol::protected_function_result loadRes = m_impl->lua.safe_script(codeRef, sol::script_pass_on_error, chunkName);
             if (!loadRes.valid()) {
                 sol::error err = loadRes;
                 m_lastError = err.what();
                 ++m_errorCount;
+                m_impl->failedScriptHashes[e.Pack()] = srcHash;
                 VIPTERRA_LOG_ERROR("Lua", "Failed to load script (", chunkName, "): ", m_lastError);
                 continue;
             }
 
-            if (loadRes.get_type() == sol::type::table) {
-                inst.self = loadRes.get<sol::table>();
-            } else {
-                inst.self = m_impl->lua.create_table();
-            }
-            inst.self["entity"] = e;
-            inst.isInline = isInline;
-            inst.sourceLen = srcLen;
-            inst.sourceHash = srcHash;
-            inst.sourcePathCached = isInline ? std::string{} : sc->scriptPath;
-            inst.created = true;
-            inst.started = false;
-            sc->started = true;
+            const std::uint64_t key = e.Pack();
+            if (!world.IsAlive(e)) continue;
+            auto* scNow = world.GetComponent<ScriptComponent>(e);
+            if (!scNow || !scNow->enabled) continue;
 
-            m_impl->RefreshHookCache(inst);
-            m_impl->CallDynamicHook(inst, "on_create", *this);
-            // 关键：on_create 内部可能动态绑定生命周期钩子，调用后立即刷新
-            m_impl->RefreshHookCache(inst);
-            m_impl->CallDynamicHook(inst, "on_start", *this);
-            inst.started = true;
-            m_impl->RefreshHookCache(inst);
+            Impl::ScriptInstance newInst;
+            if (loadRes.get_type() == sol::type::table) {
+                newInst.self = loadRes.get<sol::table>();
+            } else {
+                newInst.self = m_impl->lua.create_table();
+            }
+            newInst.self["entity"] = e;
+            newInst.isInline = isInline;
+            newInst.sourceLen = srcLen;
+            newInst.sourceHash = srcHash;
+            newInst.sourcePathCached = pathCopy;
+            newInst.created = true;
+            newInst.started = false;
+            scNow->started = true;
+            m_impl->failedScriptHashes.erase(key);
+
+            m_impl->RefreshHookCache(newInst);
+            m_impl->instances[key] = std::move(newInst);
+            if (auto itCreate = m_impl->instances.find(key); itCreate != m_impl->instances.end()) {
+                m_impl->CallDynamicHook(itCreate->second, "on_create", *this);
+            }
+            if (!m_ctx.world || !m_ctx.world->IsAlive(e)) continue;
+            auto itAfterCreate = m_impl->instances.find(key);
+            if (itAfterCreate == m_impl->instances.end()) continue;
+            // 关键：on_create 内部可能动态绑定生命周期钩子，调用后立即刷新（防止回调内部销毁/重建实体导致引用失效）
+            m_impl->RefreshHookCache(itAfterCreate->second);
+            m_impl->CallDynamicHook(itAfterCreate->second, "on_start", *this);
+            if (!m_ctx.world || !m_ctx.world->IsAlive(e)) continue;
+            auto itAfterStart = m_impl->instances.find(key);
+            if (itAfterStart == m_impl->instances.end()) continue;
+            itAfterStart->second.started = true;
+            m_impl->RefreshHookCache(itAfterStart->second);
         }
     }
 
@@ -1884,7 +2222,11 @@ void ScriptEngine::OnUpdate(float deltaTime) {
         auto it = m_impl->instances.find(key);
         if (it == m_impl->instances.end()) continue;
         const Entity e = Entity::Unpack(key);
-        if (m_ctx.world && !m_ctx.world->IsAlive(e)) continue;
+        if (m_ctx.world) {
+            if (!m_ctx.world->IsAlive(e)) continue;
+            const auto* sc = m_ctx.world->GetComponent<ScriptComponent>(e);
+            if (!sc || !sc->enabled) continue;
+        }
         m_impl->CallCachedFn(it->second, it->second.fnUpdate, "on_update", *this, dtArg);
     }
     --m_impl->iterDepth;
@@ -1908,7 +2250,11 @@ void ScriptEngine::OnFixedUpdate(float fixedDeltaTime) {
         auto it = m_impl->instances.find(key);
         if (it == m_impl->instances.end()) continue;
         const Entity e = Entity::Unpack(key);
-        if (m_ctx.world && !m_ctx.world->IsAlive(e)) continue;
+        if (m_ctx.world) {
+            if (!m_ctx.world->IsAlive(e)) continue;
+            const auto* sc = m_ctx.world->GetComponent<ScriptComponent>(e);
+            if (!sc || !sc->enabled) continue;
+        }
         m_impl->CallCachedFn(it->second, it->second.fnFixedUpdate, "on_fixed_update", *this, dtArg);
     }
     --m_impl->iterDepth;
@@ -1923,10 +2269,16 @@ void ScriptEngine::DispatchPhysicsEvents(const std::vector<PhysicsContactEvent>&
 
     for (const auto& ev : events) {
         if (auto itA = m_impl->instances.find(ev.entityA.Pack()); itA != m_impl->instances.end()) {
-            m_impl->CallPhysicsHook(itA->second, ev.type, *this, ev.entityB, ev.contactPoint, ev.contactNormal);
+            const auto* scA = m_ctx.world ? m_ctx.world->GetComponent<ScriptComponent>(ev.entityA) : nullptr;
+            if (!m_ctx.world || (m_ctx.world->IsAlive(ev.entityA) && scA && scA->enabled)) {
+                m_impl->CallPhysicsHook(itA->second, ev.type, *this, ev.entityB, ev.contactPoint, ev.contactNormal);
+            }
         }
         if (auto itB = m_impl->instances.find(ev.entityB.Pack()); itB != m_impl->instances.end()) {
-            m_impl->CallPhysicsHook(itB->second, ev.type, *this, ev.entityA, ev.contactPoint, -ev.contactNormal);
+            const auto* scB = m_ctx.world ? m_ctx.world->GetComponent<ScriptComponent>(ev.entityB) : nullptr;
+            if (!m_ctx.world || (m_ctx.world->IsAlive(ev.entityB) && scB && scB->enabled)) {
+                m_impl->CallPhysicsHook(itB->second, ev.type, *this, ev.entityA, ev.contactPoint, -ev.contactNormal);
+            }
         }
     }
 }
@@ -1935,11 +2287,13 @@ void ScriptEngine::NotifyEntityDestroyed(Entity entity) {
     if (!m_initialized) return;
     auto it = m_impl->instances.find(entity.Pack());
     if (it != m_impl->instances.end()) {
-        if (it->second.fnDestroy.valid()) {
-            m_impl->CallCachedFn(it->second, it->second.fnDestroy, "on_destroy", *this);
-        }
+        // 先移除索引条目再派发 on_destroy，防止脚本回调内重入销毁/创建实体导致迭代器失效或重复触发
+        auto inst = std::move(it->second);
         m_impl->instances.erase(it);
         m_impl->hookListsDirty = true;
+        if (inst.fnDestroy.valid()) {
+            m_impl->CallCachedFn(inst, inst.fnDestroy, "on_destroy", *this);
+        }
     }
 }
 
@@ -1973,8 +2327,8 @@ Result ScriptEngine::ExecuteFile(const std::string& path) {
 std::string ScriptEngine::GetGlobalString(const std::string& varName) const {
     if (!m_initialized) return {};
     sol::object obj = m_impl->lua[varName];
-    if (!obj.valid() || obj == sol::nil) return {};
-    return m_impl->lua["tostring"](obj).get<std::string>();
+    if (!obj.valid() || obj == sol::lua_nil) return {};
+    return m_impl->SafeToString(obj);
 }
 
 bool ScriptEngine::GetGlobalBool(const std::string& varName, bool fallback) const {
@@ -1994,15 +2348,19 @@ double ScriptEngine::GetGlobalNumber(const std::string& varName, double fallback
 void ScriptEngine::ResetInstances() {
     if (!m_initialized) return;
     m_impl->instances.clear();
+    m_impl->failedScriptHashes.clear();
     m_impl->updateKeys.clear();
     m_impl->fixedUpdateKeys.clear();
     m_impl->physicsHookCount = 0;
     m_impl->hookListsDirty = false;
+    m_impl->lua.collect_garbage();
 }
 
 void ScriptEngine::Shutdown() {
     if (!m_initialized) return;
     ResetInstances();
+    m_ctx = ScriptContext{};
+    m_impl->lua = sol::state{};
     m_initialized = false;
 }
 

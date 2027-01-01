@@ -55,10 +55,12 @@ public:
     static Ray BuildPickingRay(const Vec2& viewportUv, const Mat4& view, const Mat4& proj);
 
     /// 检测射线命中的 Gizmo 轴（X / Y / Z / None）
-    GizmoAxis PickAxis(const Ray& ray, const TransformComponent& tf, float gizmoRadius = 1.15f) const;
+    GizmoAxis PickAxis(const Ray& ray, const TransformComponent& tf, float gizmoRadius = 1.15f,
+                       const Mat4& parentWorld = Mat4(1.0f)) const;
 
     /// 将当前 Gizmo 可视化手柄绘制到 DebugDraw 穿透层
-    void Draw(DebugDraw& debugDraw, const TransformComponent& tf, const Vec3& cameraPos) const;
+    void Draw(DebugDraw& debugDraw, const TransformComponent& tf, const Vec3& cameraPos,
+              const Mat4& parentWorld = Mat4(1.0f)) const;
 
     /// 在鼠标按下/拖拽/松开时交互式修改目标实体变换；当一次拖拽结束时返回 true
     bool UpdateInteraction(
@@ -68,11 +70,13 @@ public:
         bool mouseJustReleased,
         TransformComponent& tf,
         const Vec3& cameraPos,
-        TransformComponent* outStartTransform = nullptr
+        TransformComponent* outStartTransform = nullptr,
+        const Mat4& parentWorld = Mat4(1.0f)
     );
 
     /// 程序化直接施加增量变换（供 AI JSON-RPC gizmo.apply_delta 与单元测试调用）
-    static void ApplyDelta(TransformComponent& tf, GizmoMode mode, GizmoSpace space, const Vec3& delta);
+    static void ApplyDelta(TransformComponent& tf, GizmoMode mode, GizmoSpace space, const Vec3& delta,
+                           const Mat4& parentWorld = Mat4(1.0f));
 
 private:
     GizmoMode m_mode = GizmoMode::Translate;
@@ -86,6 +90,7 @@ private:
     float m_scaleSnap = 0.1f;
 
     bool m_dragging = false;
+    bool m_dragStartHitValid = false;
     Vec3 m_dragPlanePoint{0.0f};
     Vec3 m_dragPlaneNormal{0.0f, 1.0f, 0.0f};
     Vec3 m_dragStartHit{0.0f};

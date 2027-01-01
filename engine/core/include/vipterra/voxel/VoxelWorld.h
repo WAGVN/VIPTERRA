@@ -21,6 +21,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -611,6 +612,11 @@ public:
 
     std::size_t GetChunkCount() const noexcept;
 
+    /// 获取区块结构共享读锁（供后台体素寻路等并发只读访问已加载区块）
+    std::shared_lock<std::shared_mutex> LockChunksRead() const {
+        return std::shared_lock<std::shared_mutex>(m_chunksMutex);
+    }
+
     /// 注册资源管理器与渲染器，确保区块卸载或清空时同步释放 CPU/GPU 网格缓存
     void SetCleanupTargets(AssetManager* assets, SceneRenderer* renderer) noexcept {
         m_cleanupAssets = assets;
@@ -637,7 +643,42 @@ private:
 
     static std::uint64_t PackChunkKey(int cx, int cz) noexcept;
 
+    struct ChunkPersistKey {
+        int dimension = 0;
+        int cx = 0;
+        int cz = 0;
+        bool operator==(const ChunkPersistKey& o) const noexcept {
+            return dimension == o.dimension && cx == o.cx && cz == o.cz;
+        }
+    };
+    struct ChunkPersistKeyHash {
+        std::size_t operator()(const ChunkPersistKey& k) const noexcept {
+            std::uint64_t h = 14695981039346656037ULL;
+            auto mix = [&](int v) noexcept {
+                h ^= static_cast<std::uint64_t>(static_cast<std::uint32_t>(v)) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            };
+            mix(k.dimension);
+            mix(k.cx);
+            mix(k.cz);
+            return static_cast<std::size_t>(h);
+        }
+    };
+
+    static void GenerateChunkTerrainWithProfile(VoxelChunk& ch, std::uint32_t seed, const VoxelTerrainProfile& profile);
     void GenerateChunkTerrainInto(VoxelChunk& ch, std::uint32_t seed) const;
+    VoxelChunk& GetOrCreateChunkUnlocked(int cx, int cz);
+    void ClearCurrentDimUnlocked(World* ecsWorld);
+    void EndBulkEditUnlocked(bool relightAll);
+    std::vector<std::uint8_t> SerializeChunkRleDirect(const VoxelChunk& ch) const;
+    bool DeserializeChunkRleUnlocked(
+        const std::uint8_t* data,
+        std::size_t size,
+        int* outCx,
+        int* outCz,
+        bool deferLighting,
+        bool markModified
+    );
+    void EnqueueChunkAsyncSave(const ChunkPersistKey& cacheKey, const std::string& filePath, std::vector<std::uint8_t> bytes);
     void CancelAndDrainAsyncChunks();
     void DestroyChunkEntities(VoxelChunk& ch, World* ecsWorld);
     void MarkChunkRingDirty(int cx, int cz) noexcept;
@@ -649,7 +690,9 @@ private:
     void SetSunLightRaw(int wx, int wy, int wz, std::uint8_t v) noexcept;
     void SetBlockLightRaw(int wx, int wy, int wz, std::uint8_t v) noexcept;
     void MarkChunkAndNeighborsDirty(int wx, int wz, bool markCollision = false) noexcept;
+    void PropagateLightUpdateUnlocked(int wx, int wy, int wz, BlockId oldId, BlockId newId);
     void PropagateLightUpdate(int wx, int wy, int wz, BlockId oldId, BlockId newId);
+    void RecomputeLightingForBatchUnlocked(const std::vector<IVec2>& coords);
     VoxelTickResult StepSimulationTickInternal(std::uint32_t randomTicksPerSection, bool collectRandomEvents);
 
     std::unordered_map<BlockId, BlockDef> m_registry;
@@ -665,10 +708,20 @@ private:
     std::vector<std::uint64_t> m_bulkTouchedChunks;
     std::string m_persistenceDir;
     std::size_t m_lastPersistenceBytes = 0;
-    mutable std::mutex m_persistMutex;
-    std::unordered_map<std::uint64_t, std::vector<std::uint8_t>> m_pendingSavedChunks;
+    struct PendingSavedChunk {
+        std::vector<std::uint8_t> bytes;
+        std::uint64_t seq = 0;
+    };
+    struct PersistState {
+        std::mutex mutex;
+        std::unordered_map<ChunkPersistKey, PendingSavedChunk, ChunkPersistKeyHash> pendingSavedChunks;
+        std::unordered_map<ChunkPersistKey, std::shared_ptr<std::mutex>, ChunkPersistKeyHash> keyWriteMutexes;
+        std::uint64_t nextSaveSeq = 1;
+    };
+    std::shared_ptr<PersistState> m_persistState = std::make_shared<PersistState>();
     std::vector<std::future<Result>> m_pendingSaveFutures;
-    std::uint64_t m_cacheEpoch = 1;
+    std::atomic<std::uint64_t> m_cacheEpoch{1};
+    mutable std::shared_mutex m_chunksMutex;
     bool m_defaultAtlasBuilt = false;
     bool m_hasSyncedPhysicsCollision = false;
     glm::dvec3 m_worldOriginOffset{0.0};
@@ -694,6 +747,7 @@ private:
     };
     mutable std::mutex m_asyncMutex;
     std::unordered_set<std::uint64_t> m_inFlightAsyncKeys;
+    std::unordered_set<std::uint64_t> m_readyAsyncKeys;
     std::vector<AsyncReadyChunk> m_readyAsyncChunks;
     std::atomic<int> m_inFlightAsyncJobs{0};
     std::atomic<std::uint64_t> m_asyncGeneration{1};

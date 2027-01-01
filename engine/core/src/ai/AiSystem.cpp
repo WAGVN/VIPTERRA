@@ -115,11 +115,21 @@ BtStatus BtParallel::Tick(World& world, Entity self, Blackboard& bb, float delta
         else if (st == BtStatus::Failure) ++failureCount;
     }
     if (m_policy == Policy::RequireOne) {
-        if (successCount > 0) return BtStatus::Success;
+        if (successCount > 0) {
+            for (const auto& c : m_children) {
+                if (c) c->Reset(bb);
+            }
+            return BtStatus::Success;
+        }
         if (failureCount == m_children.size()) return BtStatus::Failure;
         return BtStatus::Running;
     }
-    if (failureCount > 0) return BtStatus::Failure;
+    if (failureCount > 0) {
+        for (const auto& c : m_children) {
+            if (c) c->Reset(bb);
+        }
+        return BtStatus::Failure;
+    }
     if (successCount == m_children.size()) return BtStatus::Success;
     return BtStatus::Running;
 }
@@ -133,8 +143,9 @@ void BtParallel::Reset(Blackboard& bb) const {
 
 BtStatus BtRepeater::Tick(World& world, Entity self, Blackboard& bb, float deltaTime) {
     if (!m_child) return BtStatus::Failure;
-    auto& mem = bb.GetBtState().GetOrCreate(this);
+    (void)bb.GetBtState().GetOrCreate(this);
     const BtStatus st = m_child->Tick(world, self, bb, deltaTime);
+    auto& mem = bb.GetBtState().GetOrCreate(this);
     if (st == BtStatus::Failure) {
         mem.counter = 0;
         return BtStatus::Failure;
@@ -157,16 +168,16 @@ void BtRepeater::Reset(Blackboard& bb) const {
 
 BtStatus BtTimeout::Tick(World& world, Entity self, Blackboard& bb, float deltaTime) {
     if (!m_child) return BtStatus::Failure;
-    auto& mem = bb.GetBtState().GetOrCreate(this);
-    mem.timer += std::max(0.0f, deltaTime);
-    if (mem.timer > m_timeoutSec) {
-        mem.timer = 0.0f;
+    float elapsed = bb.GetBtState().GetOrCreate(this).timer + std::max(0.0f, deltaTime);
+    if (elapsed > m_timeoutSec) {
+        bb.GetBtState().GetOrCreate(this).timer = 0.0f;
         m_child->Reset(bb);
         return BtStatus::Failure;
     }
+    bb.GetBtState().GetOrCreate(this).timer = elapsed;
     const BtStatus st = m_child->Tick(world, self, bb, deltaTime);
     if (st != BtStatus::Running) {
-        mem.timer = 0.0f;
+        bb.GetBtState().GetOrCreate(this).timer = 0.0f;
     }
     return st;
 }
@@ -184,10 +195,16 @@ void AiSystem::RegisterSchedule(const std::string& role, std::vector<AiScheduleE
     m_schedules[role] = std::move(entries);
 }
 
+void AiSystem::AppendScheduleEntry(const std::string& role, AiScheduleEntry entry) {
+    m_schedules[role].push_back(std::move(entry));
+}
+
 std::string AiSystem::QueryScheduleActivity(const std::string& role, float timeOfDay01) const {
     auto it = m_schedules.find(role);
     if (it == m_schedules.end()) return {};
-    const float t = timeOfDay01 - std::floor(timeOfDay01);
+    if (!std::isfinite(timeOfDay01)) return {};
+    float t = std::fmod(timeOfDay01, 1.0f);
+    if (t < 0.0f) t += 1.0f;
     for (const auto& e : it->second) {
         if (e.startTime01 <= e.endTime01) {
             if (t >= e.startTime01 && t < e.endTime01) return e.activity;
@@ -258,9 +275,13 @@ void AiSystem::Update(World& world, float deltaTime, float timeOfDay01, const Ph
             for (auto it = m_spatialEntries.begin(); it != m_spatialEntries.end(); ) {
                 const Entity e = it->second.entity;
                 const auto* tag = world.GetComponent<TagComponent>(e);
-                if (!world.IsAlive(e) || !tag || !tag->active) {
-                    auto& vec = m_spatialCells[it->second.cellKey];
-                    vec.erase(std::remove(vec.begin(), vec.end(), it->first), vec.end());
+                const auto* eTf = world.GetComponent<TransformComponent>(e);
+                if (!world.IsAlive(e) || !tag || !tag->active || !eTf) {
+                    const std::uint64_t oldCellKey = it->second.cellKey;
+                    if (auto cIt = m_spatialCells.find(oldCellKey); cIt != m_spatialCells.end()) {
+                        cIt->second.erase(std::remove(cIt->second.begin(), cIt->second.end(), it->first), cIt->second.end());
+                        if (cIt->second.empty()) m_spatialCells.erase(cIt);
+                    }
                     it = m_spatialEntries.erase(it);
                 } else {
                     ++it;
@@ -268,7 +289,9 @@ void AiSystem::Update(World& world, float deltaTime, float timeOfDay01, const Ph
             }
             world.ForEach<TransformComponent, TagComponent>([&](Entity cand, TransformComponent& tf, TagComponent& cTag) {
                 if (!cTag.active) return;
-                const Vec3 cPos = tf.GetWorldPosition();
+                const Vec3 cPos = tf.dirty
+                    ? Vec3(TransformSystem::ComputeWorldMatrix(world, cand)[3])
+                    : tf.GetWorldPosition();
                 const int gx = static_cast<int>(std::floor(cPos.x / kGridCellSize));
                 const int gz = static_cast<int>(std::floor(cPos.z / kGridCellSize));
                 const std::uint64_t ck = packCell(gx, gz);
@@ -281,8 +304,11 @@ void AiSystem::Update(World& world, float deltaTime, float timeOfDay01, const Ph
                     it->second.pos = cPos;
                     it->second.tag = cTag.tag;
                     if (it->second.cellKey != ck) {
-                        auto& oldVec = m_spatialCells[it->second.cellKey];
-                        oldVec.erase(std::remove(oldVec.begin(), oldVec.end(), pk), oldVec.end());
+                        const std::uint64_t oldCk = it->second.cellKey;
+                        if (auto cIt = m_spatialCells.find(oldCk); cIt != m_spatialCells.end()) {
+                            cIt->second.erase(std::remove(cIt->second.begin(), cIt->second.end(), pk), cIt->second.end());
+                            if (cIt->second.empty()) m_spatialCells.erase(cIt);
+                        }
                         it->second.cellKey = ck;
                         m_spatialCells[ck].push_back(pk);
                     }
@@ -296,11 +322,14 @@ void AiSystem::Update(World& world, float deltaTime, float timeOfDay01, const Ph
             const auto* selfTag = world.GetComponent<TagComponent>(e);
             if (selfTag && !selfTag->active) return;
 
+            const Vec3 myPos = tf->dirty
+                ? Vec3(TransformSystem::ComputeWorldMatrix(world, e)[3])
+                : tf->GetWorldPosition();
             if (!ai->hasHome) {
-                ai->homePosition = tf->position;
+                ai->homePosition = myPos;
                 ai->hasHome = true;
             }
-            ai->outOfLeash = (glm::length2(tf->position - ai->homePosition) > (ai->leashDistance * ai->leashDistance));
+            ai->outOfLeash = (glm::length2(myPos - ai->homePosition) > (ai->leashDistance * ai->leashDistance));
             if (ai->outOfLeash) {
                 ai->threatTable.clear();
                 ai->primaryTarget = Entity::Null();
@@ -324,7 +353,6 @@ void AiSystem::Update(World& world, float deltaTime, float timeOfDay01, const Ph
             if (doPerceptionScan) {
                 ensureSpatialIndex();
                 ai->visibleEntities.clear();
-                const Vec3 myPos = tf->GetWorldPosition();
                 const Vec3 myFwd = tf->GetForward();
                 const float cosHalfFov = std::cos(glm::radians(std::clamp(ai->sightFovDeg * 0.5f, 1.0f, 180.0f)));
                 const float cosSq = cosHalfFov * cosHalfFov;
@@ -383,11 +411,16 @@ void AiSystem::Update(World& world, float deltaTime, float timeOfDay01, const Ph
                         }
                     }
                 }
+            } else {
+                ai->visibleEntities.erase(
+                    std::remove_if(ai->visibleEntities.begin(), ai->visibleEntities.end(),
+                        [&](Entity ve) { return !world.IsAlive(ve); }),
+                    ai->visibleEntities.end()
+                );
             }
 
             // 声音刺激事件感知
             if (!m_soundStimuli.empty() && ai->hearingRange > 0.01f) {
-                const Vec3 myPos = tf->GetWorldPosition();
                 for (const auto& stim : m_soundStimuli) {
                     if (stim.source == e) continue;
                     const float effRadius = std::min(ai->hearingRange, stim.radius);

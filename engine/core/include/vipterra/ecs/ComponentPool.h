@@ -31,6 +31,7 @@ public:
     virtual void Clear() = 0;
     virtual std::size_t Size() const = 0;
     virtual std::uint64_t StructureVersion() const noexcept = 0;
+    virtual void EnsureStructureVersionAbove(std::uint64_t minVersion) noexcept = 0;
     virtual std::unique_ptr<IComponentPool> Clone() const = 0;
     virtual std::unique_ptr<IComponentPool> CloneEmpty() const = 0;
     virtual void CopyToPool(Entity src, IComponentPool& dstPool, Entity dst) const = 0;
@@ -113,6 +114,11 @@ public:
 
     std::size_t Size() const override { return m_dense.size(); }
     std::uint64_t StructureVersion() const noexcept override { return m_structureVersion; }
+    void EnsureStructureVersionAbove(std::uint64_t minVersion) noexcept override {
+        if (m_structureVersion <= minVersion) {
+            m_structureVersion = minVersion + 1u;
+        }
+    }
 
     std::unique_ptr<IComponentPool> Clone() const override {
         auto copy = std::make_unique<ComponentPool<T>>();
@@ -130,8 +136,9 @@ public:
     void CopyToPool(Entity src, IComponentPool& dstPool, Entity dst) const override {
         const T* srcVal = Get(src);
         if (!srcVal) return;
+        T copy(*srcVal);
         auto& typedDst = static_cast<ComponentPool<T>&>(dstPool);
-        typedDst.Emplace(dst, *srcVal);
+        typedDst.Emplace(dst, std::move(copy));
     }
 
     const std::vector<Entity>& Entities() const noexcept { return m_entities; }
